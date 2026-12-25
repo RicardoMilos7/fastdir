@@ -1,0 +1,1196 @@
+// In-app updater: asks GitHub Releases for a newer version, downloads the
+// matching asset (verifying its SHA-256) and applies it.
+//
+// Everything the updater creates lives in `%TEMP%\FastDir-update\` or next to
+// the executable as `<exe>.old` / `<exe>.new`, and `cleanup` removes all of
+// it on every startup.
+
+use std.atomic.{AtomicBool, AtomicU64}
+use std.encoding.hex_encode
+use std.env
+use std.fs
+use std.fs.File
+use std.io.{IoError, IoErrorKind}
+use std.path.Path
+use std.process.Command
+use std.target.{Os, os}
+use std.thread
+use std.time.{Duration, sleep}
+
+use archive.ZipArchive
+use crypto.Sha256
+use fastdir_locale.{io_text}
+use http
+use http.{Client, HttpError}
+use json.{Document, Value}
+use semver.Version
+use tempfile.temp_dir
+
+priv const LATEST_URL: str = "https://api.github.com/repos/enekocm7/fastdir/releases/latest"
+priv const RELEASES_URL: str = "https://api.github.com/repos/enekocm7/fastdir/releases?per_page=20"
+priv const SUMS_NAME: str = "SHA256SUMS.txt"
+priv const UPDATE_DIR: str = "FastDir-update"
+
+/// Version of the running package.
+const CURRENT_VERSION: str = "0.4.1"
+
+priv fn user_agent(): String {
+    "FastDir/{CURRENT_VERSION}"
+}
+
+// ----------------------------------------------------------------------
+// Errors
+// ----------------------------------------------------------------------
+
+error enum UpdateError : Clone, Debug {
+    /// No network (DNS failure, connection refused, timeout…).
+    Offline "no internet connection",
+    /// GitHub answered 403 / 429.
+    RateLimited "GitHub rate limit reached, try again later",
+    Cancelled "cancelled",
+    HashMismatch "the downloaded file is corrupted (SHA-256 mismatch) and was deleted",
+    Other(String) "{0}",
+}
+
+priv fn from_io(err: IoError): UpdateError {
+    UpdateError.Other(io_text(&err))
+}
+
+priv fn from_http(err: HttpError): UpdateError {
+    if err.is_connection_failure() {
+        return UpdateError.Offline
+    }
+    UpdateError.Other("{err}")
+}
+
+priv fn check_status(status: u16): Result<(), UpdateError> {
+    if status == 403 || status == 429 {
+        return Result.Err(UpdateError.RateLimited)
+    }
+    if status == 404 {
+        return Result.Err(UpdateError.Other("release not found".to_string()))
+    }
+    if status >= 200 && status < 300 {
+        return Result.Ok(())
+    }
+    Result.Err(UpdateError.Other("GitHub returned HTTP {status}"))
+}
+
+// ----------------------------------------------------------------------
+// Release metadata
+// ----------------------------------------------------------------------
+
+struct Asset : Clone, Eq, Debug {
+    name: String,
+    url: String,
+}
+
+struct Release : Clone, Debug {
+    version: Version,
+    notes: String,
+    assets: List<Asset>,
+}
+
+priv struct RawRelease {
+    tag_name: String,
+    body: Option<String>,
+    draft: bool,
+    prerelease: bool,
+    assets: List<RawAsset>,
+}
+
+priv struct RawAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+/// `v1.2.3` / `1.2.3` -> `Version`.
+fn parse_version(tag: str): Option<Version> {
+    let trimmed = tag.trim()
+    let mut start: usize = 0
+    let bytes = trimmed.as_bytes()
+    while start < bytes.len() && (bytes[start] == 118 || bytes[start] == 86) {
+        start = start + 1
+    }
+    match Version.parse(trimmed[start..trimmed.len()]) {
+        Result.Ok(v) => Option.Some(v),
+        Result.Err(_) => Option.None,
+    }
+}
+
+/// True when `candidate` is strictly newer than `current`.
+fn is_newer(current: str, candidate: str): bool {
+    match (parse_version(current), parse_version(candidate)) {
+        (Option.Some(cur), Option.Some(cand)) => cand > cur,
+        _ => false,
+    }
+}
+
+/// Which releases the update check looks at.
+enum Channel : Copy, Clone, Eq, Debug {
+    /// Finished releases only (GitHub's `releases/latest`).
+    Stable,
+    /// Also offer pre-releases (the newest tag wins, drafts excluded).
+    Prerelease,
+}
+
+/// Parses the `releases/latest` payload. Drafts, pre-releases and tags that
+/// are not valid semver yield `None`.
+fn parse_release(json_text: str): Result<Option<Release>, UpdateError> {
+    parse_release_inner(json_text, false)
+}
+
+/// Like `parse_release`, but keeps pre-releases.
+fn parse_release_allowing_prerelease(json_text: str): Result<Option<Release>, UpdateError> {
+    parse_release_inner(json_text, true)
+}
+
+priv fn parse_release_inner(json_text: str, allow_prerelease: bool): Result<Option<Release>, UpdateError> {
+    let doc = match Document.parse(json_text) {
+        Result.Ok(d) => d,
+        Result.Err(e) => return Result.Err(UpdateError.Other("bad release data: {e}")),
+    }
+    let raw = parse_raw_release(doc.root())?
+    if raw.draft || (!allow_prerelease && raw.prerelease) {
+        return Result.Ok(Option.None)
+    }
+    let version = match parse_version(raw.tag_name.as_str()) {
+        Option.Some(v) => v,
+        Option.None => return Result.Ok(Option.None),
+    }
+    Result.Ok(Option.Some(raw_to_release(&raw, version)))
+}
+
+priv fn parse_raw_releases(json_text: str): Result<List<RawRelease>, UpdateError> {
+    let doc = match Document.parse(json_text) {
+        Result.Ok(d) => d,
+        Result.Err(e) => return Result.Err(UpdateError.Other("bad release data: {e}")),
+    }
+    let items = match doc.root().as_array() {
+        Option.Some(arr) => arr,
+        Option.None => return Result.Err(UpdateError.Other("bad release data: expected an array".to_string())),
+    }
+    let mut out = List<RawRelease>.with_capacity(items.len())
+    for item in items.iter() {
+        out.push(parse_raw_release(&item)?)
+    }
+    Result.Ok(out)
+}
+
+priv fn parse_raw_release(val: &Value): Result<RawRelease, UpdateError> {
+    if val.as_object().is_none() {
+        return Result.Err(UpdateError.Other("bad release data: expected an object".to_string()))
+    }
+    let tag_val = match val.get("tag_name") {
+        Option.Some(v) => v,
+        Option.None => return Result.Err(UpdateError.Other("bad release data: missing field `tag_name`".to_string())),
+    }
+    let tag_name = match tag_val.as_str() {
+        Option.Some(s) => s.to_string(),
+        Option.None => return Result.Err(
+            UpdateError.Other("bad release data: `tag_name` must be a string".to_string()),
+        ),
+    }
+    let body: Option<String> = match val.get("body") {
+        Option.Some(v) => if v.is_null() {
+            Option.None
+        } else {
+            match v.as_str() {
+                Option.Some(s) => Option.Some(s.to_string()),
+                Option.None => return Result.Err(
+                    UpdateError.Other("bad release data: `body` must be a string or null".to_string()),
+                ),
+            }
+        }
+        Option.None => Option.None,
+    }
+    let draft = match val.get("draft") {
+        Option.Some(v) => match v.as_bool() {
+            Option.Some(b) => b,
+            Option.None => return Result.Err(UpdateError.Other("bad release data: `draft` must be a bool".to_string())),
+        }
+        Option.None => false,
+    }
+    let prerelease = match val.get("prerelease") {
+        Option.Some(v) => match v.as_bool() {
+            Option.Some(b) => b,
+            Option.None => return Result.Err(
+                UpdateError.Other("bad release data: `prerelease` must be a bool".to_string()),
+            ),
+        }
+        Option.None => false,
+    }
+    let mut assets = List<RawAsset>.new()
+    if let Option.Some(assets_val) = val.get("assets") {
+        let arr = match assets_val.as_array() {
+            Option.Some(a) => a,
+            Option.None => return Result.Err(
+                UpdateError.Other("bad release data: `assets` must be an array".to_string()),
+            ),
+        }
+        for item in arr.iter() {
+            let name_val = match item.get("name") {
+                Option.Some(v) => v,
+                Option.None => return Result.Err(
+                    UpdateError.Other("bad release data: missing asset field `name`".to_string()),
+                ),
+            }
+            let url_val = match item.get("browser_download_url") {
+                Option.Some(v) => v,
+                Option.None => return Result.Err(
+                    UpdateError.Other("bad release data: missing asset field `browser_download_url`".to_string()),
+                ),
+            }
+            let name = match name_val.as_str() {
+                Option.Some(s) => s.to_string(),
+                Option.None => return Result.Err(
+                    UpdateError.Other("bad release data: asset `name` must be a string".to_string()),
+                ),
+            }
+            let url = match url_val.as_str() {
+                Option.Some(s) => s.to_string(),
+                Option.None => return Result.Err(
+                    UpdateError.Other("bad release data: asset `browser_download_url` must be a string".to_string()),
+                ),
+            }
+            assets.push(RawAsset { name, browser_download_url: url })
+        }
+    }
+    Result.Ok(RawRelease { tag_name, body, draft, prerelease, assets })
+}
+
+priv fn raw_to_release(raw: &RawRelease, version: Version): Release {
+    let raw_notes = match raw.body {
+        Option.Some(s) => s.as_str(),
+        Option.None => "",
+    }
+    let notes = raw_notes.replace("\r\n", "\n")
+    let mut assets = List<Asset>.with_capacity(raw.assets.len())
+    for a in raw.assets.iter() {
+        assets.push(Asset { name: a.name.clone(), url: a.browser_download_url.clone() })
+    }
+    Release { version, notes, assets }
+}
+
+Release {
+    fn is_newer_than_current(&self): bool {
+        let ver_str = "{self.version}"
+        is_newer(CURRENT_VERSION, ver_str.as_str())
+    }
+
+    /// The asset to download for this kind of install. `None` for installs
+    /// FastDir does not update itself (see `InstallKind.self_updates`).
+    fn asset_for(&self, kind: InstallKind): Option<&Asset> {
+        let suffix = match kind {
+            InstallKind.Installed { all_users: _ } => "-setup-x64.exe",
+            InstallKind.Portable => "-portable-x64.zip",
+            InstallKind.AppImage => "-x86_64.AppImage",
+            InstallKind.PackageManager => return Option.None,
+            InstallKind.Manual => return Option.None,
+        }
+        let mut i: usize = 0
+        while i < self.assets.len() {
+            let name = self.assets[i].name.as_str()
+            if name.starts_with("FastDir-") && name.ends_with(suffix) {
+                return Option.Some(&self.assets[i])
+            }
+            i = i + 1
+        }
+        Option.None
+    }
+
+    priv fn sums_asset(&self): Option<&Asset> {
+        let mut i: usize = 0
+        while i < self.assets.len() {
+            if self.assets[i].name.as_str() == SUMS_NAME {
+                return Option.Some(&self.assets[i])
+            }
+            i = i + 1
+        }
+        Option.None
+    }
+}
+
+priv fn is_ascii_whitespace(b: u8): bool {
+    b == 32 || b == 9 || b == 13 || b == 10 || b == 11 || b == 12
+}
+
+priv fn is_ascii_hexdigit(b: u8): bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+/// Finds the hash for `file` in a `sha256sum`-style listing
+/// (`<hex>  <name>` or `<hex> *<name>`).
+fn hash_for(sums: str, file: str): Option<String> {
+    for line in sums.lines() {
+        let trimmed = line.trim()
+        let bytes = trimmed.as_bytes()
+        let mut split_at: Option<usize> = Option.None
+        let mut i: usize = 0
+        while i < bytes.len() {
+            if is_ascii_whitespace(bytes[i]) {
+                split_at = Option.Some(i)
+                break
+            }
+            i = i + 1
+        }
+        if let Option.Some(idx) = split_at {
+            let hash = trimmed[0..idx]
+            let rest = trimmed[idx..trimmed.len()].trim()
+            let name = if rest.starts_with("*") { rest[1..rest.len()] } else { rest }
+            if name == file && hash.len() == 64 {
+                let mut valid = true
+                for b in hash.as_bytes() {
+                    if !is_ascii_hexdigit(b) {
+                        valid = false
+                        break
+                    }
+                }
+                if valid {
+                    return Option.Some(hash.to_ascii_lowercase())
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn make_client(timeouts: bool): Client {
+    let mut client = Client.new()
+    client.user_agent = user_agent()
+    client.connect_timeout = Option.Some(Duration.from_secs(15))
+    if timeouts {
+        client.total_timeout = Option.Some(Duration.from_secs(20))
+    }
+    client
+}
+
+priv fn ensure_https(url: str): Result<(), UpdateError> {
+    if url.starts_with("https://") {
+        return Result.Ok(())
+    }
+    Result.Err(UpdateError.Other("refusing non-https URL: {url}"))
+}
+
+/// Asks GitHub for the newest release on `channel`. `Ok(None)` means there is
+/// no usable release (draft / pre-release on the stable channel / odd tag).
+fn fetch_channel(channel: Channel): Result<Option<Release>, UpdateError> {
+    match channel {
+        Channel.Stable => fetch_latest(),
+        Channel.Prerelease => fetch_latest_including_prereleases(),
+    }
+}
+
+/// Asks GitHub for the latest stable release. `Ok(None)` means there is no
+/// usable release (draft / pre-release / odd tag).
+fn fetch_latest(): Result<Option<Release>, UpdateError> {
+    ensure_https(LATEST_URL)?
+    let client = make_client(true)
+    let req = http.Request.get(LATEST_URL).map_err(from_http)?.header("Accept", "application/vnd.github+json")
+    let mut response = client.send(&req).map_err(from_http)?
+    // The repo has no published release yet.
+    if response.status == 404 {
+        return Result.Ok(Option.None)
+    }
+    check_status(response.status)?
+    let body = response.text().map_err(from_http)?
+    parse_release(body.as_str())
+}
+
+/// Newest release including pre-releases (drafts still excluded). Used by
+/// the "pre-release" update channel.
+fn fetch_latest_including_prereleases(): Result<Option<Release>, UpdateError> {
+    ensure_https(RELEASES_URL)?
+    let client = make_client(true)
+    let req = http.Request.get(RELEASES_URL).map_err(from_http)?.header("Accept", "application/vnd.github+json")
+    let mut response = client.send(&req).map_err(from_http)?
+    if response.status == 404 {
+        return Result.Ok(Option.None)
+    }
+    check_status(response.status)?
+    let body = response.text().map_err(from_http)?
+    let raws = parse_raw_releases(body.as_str())?
+    Result.Ok(pick_newest(raws.as_slice()))
+}
+
+/// Newest non-draft release in a `releases` listing, pre-releases included.
+priv fn pick_newest(raws: [RawRelease]): Option<Release> {
+    let mut best_idx: Option<usize> = Option.None
+    let mut best_ver: Option<Version> = Option.None
+    let mut i: usize = 0
+    while i < raws.len() {
+        let r = &raws[i]
+        if !r.draft {
+            if let Option.Some(version) = parse_version(r.tag_name.as_str()) {
+                let is_better = match best_ver.clone() {
+                    Option.Some(current) => version > current,
+                    Option.None => true,
+                }
+                if is_better {
+                    best_idx = Option.Some(i)
+                    best_ver = Option.Some(version)
+                }
+            }
+        }
+        i = i + 1
+    }
+    match (best_idx, best_ver) {
+        (Option.Some(idx), Option.Some(ver)) => Option.Some(raw_to_release(&raws[idx], ver)),
+        _ => Option.None,
+    }
+}
+
+// ----------------------------------------------------------------------
+// Install kind
+// ----------------------------------------------------------------------
+
+enum InstallKind : Copy, Clone, Eq, Debug {
+    /// Installed by the Inno Setup installer (Windows).
+    Installed { all_users: bool },
+    /// Loose exe (unzipped Windows portable build).
+    Portable,
+    /// Linux AppImage: the file at `$APPIMAGE` is replaced in place.
+    AppImage,
+    /// Owned by a package manager (deb, rpm, AUR, Nix, Flatpak, Snap,
+    /// Homebrew). FastDir never overwrites these binaries; the user updates
+    /// through the package manager instead.
+    PackageManager,
+    /// Unpacked Linux / macOS tarball: no self-update, the user downloads the
+    /// new release by hand.
+    Manual,
+}
+
+InstallKind {
+    /// Whether "Update now" can download and apply the update itself.
+    fn self_updates(self): bool {
+        match self {
+            InstallKind.PackageManager => false,
+            InstallKind.Manual => false,
+            InstallKind.Installed { all_users: _ } => true,
+            InstallKind.Portable => true,
+            InstallKind.AppImage => true,
+        }
+    }
+}
+
+priv fn eq_ascii_icase(a: str, b: str): bool {
+    let ab = a.as_bytes()
+    let bb = b.as_bytes()
+    if ab.len() != bb.len() {
+        return false
+    }
+    let mut i: usize = 0
+    while i < ab.len() {
+        let mut x = ab[i]
+        let mut y = bb[i]
+        if x >= 65 && x <= 90 {
+            x = x + 32
+        }
+        if y >= 65 && y <= 90 {
+            y = y + 32
+        }
+        if x != y {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Component-aware path prefix check (mirrors Rust's `Path::starts_with`).
+priv fn path_starts_with(path: &Path, base: &Path): bool {
+    if path.is_absolute() != base.is_absolute() {
+        return false
+    }
+    let win = path.is_windows || base.is_windows
+    if win {
+        match (path.drive(), base.drive()) {
+            (Option.Some(pd), Option.Some(bd)) => {
+                if !eq_ascii_icase(pd.as_str(), bd.as_str()) {
+                    return false
+                }
+            }
+            (Option.None, Option.None) => {}
+            _ => return false,
+        }
+    }
+    let pc = path.components()
+    let bc = base.components()
+    if bc.len() > pc.len() {
+        return false
+    }
+    let mut i: usize = 0
+    while i < bc.len() {
+        let equal = if win { eq_ascii_icase(pc[i].as_str(), bc[i].as_str()) } else { pc[i].as_str() == bc[i].as_str() }
+        if !equal {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn env_non_empty(name: str): Option<String> {
+    match env.get(name) {
+        Option.Some(v) => if v.len() > 0 { Option.Some(v) } else { Option.None }
+        Option.None => Option.None,
+    }
+}
+
+/// Returns the path of the running executable, or `None` if unavailable.
+priv fn current_exe(): Option<String> {
+    env.current_exe().ok()
+}
+
+fn detect_kind(): InstallKind {
+    if os == Os.Windows {
+        let exe_text = match current_exe() {
+            Option.Some(s) => s,
+            Option.None => return InstallKind.Portable,
+        }
+        let exe = Path.new(exe_text.as_str())
+        let dir = match exe.parent() {
+            Option.Some(d) => d,
+            Option.None => return InstallKind.Portable,
+        }
+        // Inno Setup always drops its uninstaller (`unins000.exe`) in the app dir.
+        let uninstaller = dir.join("unins000.exe")
+        if !fs.exists(uninstaller.as_str()) {
+            return InstallKind.Portable
+        }
+        match fs.metadata(uninstaller.as_str()) {
+            Result.Ok(m) => {
+                if !m.is_file() {
+                    return InstallKind.Portable
+                }
+            }
+            Result.Err(_) => return InstallKind.Portable,
+        }
+        let mut all_users = false
+        for name in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+            if let Option.Some(pf) = env.get(name) {
+                let pf_path = Path.new(pf.as_str())
+                if path_starts_with(&dir, &pf_path) {
+                    all_users = true
+                    break
+                }
+            }
+        }
+        return InstallKind.Installed { all_users }
+    }
+    let appimage = match env_non_empty("APPIMAGE") {
+        Option.Some(s) => Option.Some(Path.unix(s.as_str())),
+        Option.None => Option.None,
+    }
+    let sandboxed = env_non_empty("FLATPAK_ID").is_some() || env_non_empty("SNAP").is_some()
+    let exe = match current_exe() {
+        Option.Some(raw) => {
+            let resolved = match fs.canonicalize(raw.as_str()) {
+                Result.Ok(c) => c,
+                Result.Err(_) => raw,
+            }
+            Option.Some(Path.unix(resolved.as_str()))
+        }
+        Option.None => Option.None,
+    }
+    match (exe, appimage) {
+        (Option.Some(e), Option.Some(a)) => classify_unix(Option.Some(&e), Option.Some(&a), sandboxed),
+        (Option.Some(e), Option.None) => classify_unix(Option.Some(&e), Option.None, sandboxed),
+        (Option.None, Option.Some(a)) => classify_unix(Option.None, Option.Some(&a), sandboxed),
+        (Option.None, Option.None) => classify_unix(Option.None, Option.None, sandboxed),
+    }
+}
+
+/// Install kind of a non-Windows build from where it runs. `appimage` is the
+/// `$APPIMAGE` variable the AppImage runtime sets; `sandboxed` is true inside
+/// Flatpak or Snap.
+priv fn classify_unix(exe: Option<&Path>, appimage: Option<&Path>, sandboxed: bool): InstallKind {
+    if os == Os.Linux {
+        if let Option.Some(img) = appimage {
+            if img.is_absolute() {
+                return InstallKind.AppImage
+            }
+        }
+    }
+    if sandboxed {
+        return InstallKind.PackageManager
+    }
+    let exe_path = match exe {
+        Option.Some(p) => p,
+        Option.None => return InstallKind.Manual,
+    }
+    // Directories owned by dpkg / rpm / pacman, Nix, Snap and Homebrew.
+    // `/usr/local` (outside Homebrew's Cellar) and `/opt` are where people
+    // unpack tarballs by hand.
+    let usr_local = Path.unix("/usr/local")
+    let cellar = Path.unix("/usr/local/Cellar")
+    let by_hand = path_starts_with(exe_path, &usr_local) && !path_starts_with(exe_path, &cellar)
+    if by_hand {
+        return InstallKind.Manual
+    }
+    for root in [
+        "/usr",
+        "/nix/store",
+        "/run/current-system",
+        "/snap",
+        "/opt/homebrew",
+        "/home/linuxbrew/.linuxbrew",
+    ] {
+        let root_path = Path.unix(root)
+        if path_starts_with(exe_path, &root_path) {
+            return InstallKind.PackageManager
+        }
+    }
+    InstallKind.Manual
+}
+
+// ----------------------------------------------------------------------
+// Cleanup
+// ----------------------------------------------------------------------
+
+priv fn update_dir(): Path {
+    Path.new(temp_dir().as_str()).join(UPDATE_DIR)
+}
+
+priv fn sibling(exe: &Path, suffix: str): Path {
+    let mut text = exe.as_str().to_string()
+    text.push_str(suffix)
+    Path { text, is_windows: exe.is_windows }
+}
+
+priv fn remove_leftovers(exe: &Option<Path>): bool {
+    let mut clean = true
+    let dir = update_dir()
+    if fs.exists(dir.as_str()) {
+        if fs.remove_dir_all(dir.as_str()).is_err() {
+            clean = false
+        }
+    }
+    match *exe {
+        Option.Some(exe_path) => {
+            for suffix in [".old", ".new"] {
+                let p = sibling(&exe_path, suffix)
+                if fs.exists(p.as_str()) {
+                    if fs.remove_file(p.as_str()).is_err() {
+                        clean = false
+                    }
+                }
+            }
+        }
+        Option.None => {}
+    }
+    clean
+}
+
+/// Removes everything a previous update left behind. Call first thing on
+/// startup. The previous process (or the installer) may still be shutting
+/// down, so anything that is still locked is retried in the background.
+fn cleanup() {
+    let exe_text = current_exe()
+    let exe_opt: Option<Path> = match exe_text {
+        Option.Some(s) => Option.Some(Path.new(s.as_str())),
+        Option.None => Option.None,
+    }
+    if remove_leftovers(&exe_opt) {
+        return
+    }
+    let _ = thread.spawn(|| {
+        let mut attempt = 0
+        while attempt < 15 {
+            sleep(Duration.from_secs(2))
+            if remove_leftovers(&exe_opt) {
+                break
+            }
+            attempt = attempt + 1
+        }
+    })
+}
+
+/// Deletes the whole update directory (used after cancel / failure).
+fn discard_downloads() {
+    let dir = update_dir()
+    let _ = fs.remove_dir_all(dir.as_str())
+}
+
+// ----------------------------------------------------------------------
+// Download
+// ----------------------------------------------------------------------
+
+struct DownloadProgress {
+    downloaded: AtomicU64,
+    total: AtomicU64,
+    cancel: AtomicBool,
+}
+
+DownloadProgress {
+    fn new(): DownloadProgress {
+        DownloadProgress {
+            downloaded: AtomicU64.new(0),
+            total: AtomicU64.new(0),
+            cancel: AtomicBool.new(false),
+        }
+    }
+
+    /// 0..=100, or `None` while the size is unknown.
+    fn percent(&self): Option<f32> {
+        let total = self.total.load()
+        if total == 0 {
+            return Option.None
+        }
+        let pct = (self.downloaded.load() as f32 / total as f32) * 100.0
+        Option.Some(if pct > 100.0 { 100.0 } else { pct })
+    }
+}
+
+priv fn hex(bytes: [u8]): String {
+    hex_encode(bytes)
+}
+
+/// Downloads the asset for `kind` into `%TEMP%\FastDir-update\`, checking its
+/// SHA-256 against the release's `SHA256SUMS.txt`. Data goes to a `.part`
+/// file that is renamed only after the hash matches. On any failure nothing
+/// is left on disk.
+fn download(release: &Release, kind: InstallKind, progress: &DownloadProgress): Result<Path, UpdateError> {
+    let result = download_inner(release, kind, progress)
+    if result.is_err() {
+        discard_downloads()
+    }
+    result
+}
+
+priv fn download_inner(release: &Release, kind: InstallKind, progress: &DownloadProgress): Result<Path, UpdateError> {
+    let asset = match release.asset_for(kind) {
+        Option.Some(a) => a,
+        Option.None => return Result.Err(
+            UpdateError.Other("this release has no download for your install type".to_string()),
+        ),
+    }
+    let sums_asset = match release.sums_asset() {
+        Option.Some(a) => a,
+        Option.None => return Result.Err(UpdateError.Other("this release has no SHA256SUMS.txt".to_string())),
+    }
+
+    ensure_https(sums_asset.url.as_str())?
+    ensure_https(asset.url.as_str())?
+
+    let http_client = make_client(false)
+    let sums_request = http.Request.get(sums_asset.url.as_str()).map_err(from_http)?
+    let mut sums_response = http_client.send(&sums_request).map_err(from_http)?
+    check_status(sums_response.status)?
+    let sums = sums_response.text().map_err(from_http)?
+    let expected = match hash_for(sums.as_str(), asset.name.as_str()) {
+        Option.Some(h) => h,
+        Option.None => return Result.Err(UpdateError.Other("no checksum listed for {asset.name}")),
+    }
+
+    let dir = update_dir()
+    let _ = fs.remove_dir_all(dir.as_str())
+    fs.create_dir_all(dir.as_str()).map_err(from_io)?
+    let final_path = dir.join(asset.name.as_str())
+    let part_name = "{asset.name}.part"
+    let part_path = dir.join(part_name.as_str())
+
+    let asset_request = http.Request.get(asset.url.as_str()).map_err(from_http)?
+    let mut response = http_client.send(&asset_request).map_err(from_http)?
+    check_status(response.status)?
+    let total_len: u64 = match response.header("content-length") {
+        Option.Some(v) => u64.parse(v.as_str().trim()) orelse 0,
+        Option.None => 0,
+    }
+    progress.total.store(total_len)
+    progress.downloaded.store(0)
+
+    let mut file = File.create(part_path.as_str()).map_err(from_io)?
+    let mut hasher = Sha256.new()
+    let mut buf = List<u8>.with_capacity(64 * 1024)
+    loop {
+        if progress.cancel.load() {
+            let _ = file.close()
+            return Result.Err(UpdateError.Cancelled)
+        }
+        buf.clear()
+        let n = match response.body.read_http(&mut buf, 64 * 1024) {
+            Result.Ok(count) => count,
+            Result.Err(e) => {
+                let _ = file.close()
+                return Result.Err(UpdateError.Other("download interrupted: {e}"))
+            }
+        }
+        if n == 0 {
+            break
+        }
+        hasher.update(buf.as_slice())
+        if let Result.Err(e) = file.write_all(buf.as_slice()) {
+            let _ = file.close()
+            return Result.Err(from_io(e))
+        }
+        progress.downloaded.fetch_add(n as u64)
+    }
+    if let Result.Err(e) = file.flush() {
+        let _ = file.close()
+        return Result.Err(from_io(e))
+    }
+    let _ = file.close()
+
+    let digest = hasher.finish()
+    if hex(digest.as_slice()) != expected {
+        return Result.Err(UpdateError.HashMismatch)
+    }
+    fs.rename(part_path.as_str(), final_path.as_str()).map_err(from_io)?
+    Result.Ok(final_path)
+}
+
+// ----------------------------------------------------------------------
+// Apply
+// ----------------------------------------------------------------------
+
+priv const DETACHED_PROCESS: u32 = 0x00000008
+priv const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200
+
+priv fn spawn_detached(program: str, args: [str]): Result<(), IoError> {
+    let mut cmd = Command.new(program)
+    for arg in args {
+        cmd.arg(arg)
+    }
+    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+    let _ = cmd.spawn()?
+    Result.Ok(())
+}
+
+/// Applies the verified download. On `Ok` the caller must exit right away: a
+/// new FastDir is (or is about to be) running.
+fn apply(downloaded: &Path, kind: InstallKind): Result<(), UpdateError> {
+    match kind {
+        InstallKind.Installed { all_users } => {
+            let scope = if all_users { "/ALLUSERS" } else { "/CURRENTUSER" }
+            let args: [str; 6] = [
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/CLOSEAPPLICATIONS",
+                scope,
+                "/RELAUNCH=1",
+            ]
+            spawn_detached(downloaded.as_str(), args[0..6]).map_err(from_io)?
+            // The installer runs from the update dir, so that dir is cleaned
+            // on the next launch (it can't be deleted while setup is running).
+            Result.Ok(())
+        }
+        InstallKind.Portable => {
+            apply_portable(downloaded)?
+            discard_downloads()
+            Result.Ok(())
+        }
+        InstallKind.AppImage => {
+            let target_text = match env_non_empty("APPIMAGE") {
+                Option.Some(s) => s,
+                Option.None => return Result.Err(UpdateError.Other("$APPIMAGE is not set".to_string())),
+            }
+            let target = Path.new(target_text.as_str())
+            replace_appimage(downloaded, &target)?
+            discard_downloads()
+            Result.Ok(())
+        }
+        InstallKind.PackageManager => Result.Err(
+            UpdateError.Other("this install is not updated by FastDir itself".to_string()),
+        ),
+        InstallKind.Manual => Result.Err(
+            UpdateError.Other("this install is not updated by FastDir itself".to_string()),
+        ),
+    }
+}
+
+/// Swaps the AppImage at `target` for the verified download and starts it.
+/// The running AppImage keeps its (now unlinked) file open, so replacing it
+/// with a rename is safe; on failure the old file is left untouched.
+priv fn replace_appimage(downloaded: &Path, target: &Path): Result<(), UpdateError> {
+    // Copy next to the target first: the download sits in the temp dir,
+    // often another file system, and only a same-directory rename is atomic.
+    let new = sibling(target, ".new")
+    let staged: Result<(), IoError> = match fs.copy_file(downloaded.as_str(), new.as_str()) {
+        Result.Ok(_) => match set_executable(&new) {
+            Result.Ok(_) => fs.rename(new.as_str(), target.as_str()),
+            Result.Err(e) => Result.Err(e),
+        }
+        Result.Err(e) => Result.Err(e),
+    }
+    if let Result.Err(e) = staged {
+        let _ = fs.remove_file(new.as_str())
+        return Result.Err(from_io(e))
+    }
+    let empty: [str; 0] = []
+    spawn_detached(target.as_str(), empty[0..0]).map_err(from_io)?
+    Result.Ok(())
+}
+
+priv fn set_executable(path: &Path): Result<(), IoError> {
+    if os != Os.Windows {
+        return fs.set_permissions(path.as_str(), 0o755)
+    }
+    Result.Ok(())
+}
+
+priv fn apply_portable(zip_path: &Path): Result<(), UpdateError> {
+    let exe_text = match current_exe() {
+        Option.Some(s) => s,
+        Option.None => return Result.Err(UpdateError.Other("cannot determine current executable path".to_string())),
+    }
+    let exe = Path.new(exe_text.as_str())
+    let new = sibling(&exe, ".new")
+    let old = sibling(&exe, ".old")
+
+    if let Result.Err(e) = extract_exe(zip_path, &new) {
+        let _ = fs.remove_file(new.as_str())
+        return Result.Err(e)
+    }
+    // FastDir works without it, only screen readers do not.
+    let _ = extract_speech(zip_path, &exe)
+
+    let _ = fs.remove_file(old.as_str())
+    // Windows lets us rename a running executable.
+    if let Result.Err(e) = fs.rename(exe.as_str(), old.as_str()) {
+        let _ = fs.remove_file(new.as_str())
+        return Result.Err(from_io(e))
+    }
+    if let Result.Err(e) = fs.rename(new.as_str(), exe.as_str()) {
+        let _ = fs.rename(old.as_str(), exe.as_str())
+        let _ = fs.remove_file(new.as_str())
+        return Result.Err(from_io(e))
+    }
+    let empty: [str; 0] = []
+    if let Result.Err(e) = spawn_detached(exe.as_str(), empty[0..0]) {
+        // Roll back so the user keeps a working copy.
+        let _ = fs.remove_file(exe.as_str())
+        let _ = fs.rename(old.as_str(), exe.as_str())
+        return Result.Err(from_io(e))
+    }
+    Result.Ok(())
+}
+
+/// Writes the `FastDir.exe` entry of the portable zip to `dest`.
+priv fn extract_exe(zip_path: &Path, dest: &Path): Result<(), UpdateError> {
+    let to = (*dest).clone()
+    extract(zip_path, |name: str|: bool { eq_ascii_icase(name, "fastdir.exe") }, |_name: str|: Option<Path> {
+        Option.Some(to.clone())
+    })
+}
+
+/// Puts the library behind screen reader support beside the program. Its version is part of its name, so one that
+/// is already there (and in use) is the right one.
+priv fn extract_speech(zip_path: &Path, exe: &Path): Result<(), UpdateError> {
+    let folder = match exe.parent() {
+        Option.Some(p) => p,
+        Option.None => return Result.Ok(()),
+    }
+    let wanted = |name: str|: bool { name.starts_with("accesskit-") && name.ends_with(".dll") }
+    extract(zip_path, wanted, |name: str|: Option<Path> {
+        let dest = folder.join(name)
+        if fs.exists(dest.as_str()) {
+            Option.None
+        } else {
+            Option.Some(dest)
+        }
+    })
+}
+
+/// Writes the first entry of a zip whose file name is `wanted` to the path `place` gives for it.
+priv fn extract(zip_path: &Path, wanted: Fn(str): bool, place: Fn(str): Option<Path>): Result<(), UpdateError> {
+    let file = File.open(zip_path.as_str()).map_err(from_io)?
+    let mut archive = match ZipArchive.new(file) {
+        Result.Ok(a) => a,
+        Result.Err(e) => return Result.Err(UpdateError.Other("bad zip: {e}")),
+    }
+    let mut found: Option<(usize, String)> = Option.None
+    let entries = archive.entries()
+    let mut i: usize = 0
+    while i < entries.len() {
+        let entry_path = Path.new(entries[i].name.as_str())
+        if let Option.Some(name) = entry_path.file_name() {
+            if wanted(name.as_str()) {
+                found = Option.Some((i, name.clone()))
+                break
+            }
+        }
+        i = i + 1
+    }
+    let (index, name) = match found {
+        Option.Some(entry) => entry,
+        Option.None => return Result.Err(UpdateError.Other("FastDir.exe is missing from the zip".to_string())),
+    }
+    let dest = match place(name.as_str()) {
+        Option.Some(path) => path,
+        Option.None => return Result.Ok(()),
+    }
+    let mut out = File.create(dest.as_str()).map_err(from_io)?
+    if let Result.Err(e) = archive.read_into(index, &mut out) {
+        let _ = out.close()
+        return Result.Err(UpdateError.Other("bad zip: {e}"))
+    }
+    if let Result.Err(e) = out.flush() {
+        let _ = out.close()
+        return Result.Err(from_io(e))
+    }
+    let _ = out.close()
+    Result.Ok(())
+}
+
+// ----------------------------------------------------------------------
+// Tests
+// ----------------------------------------------------------------------
+
+priv fn release_json(tag: str, draft: bool, prerelease: bool): String {
+    let d = if draft { "true" } else { "false" }
+    let p = if prerelease { "true" } else { "false" }
+    "{{\"tag_name\": \"{tag}\", \"draft\": {d}, \"prerelease\": {p}, \"body\": \"line1\\r\\nline2\", \"assets\": [{{\"name\": \"FastDir-0.2.0-setup-x64.exe\", \"browser_download_url\": \"https://x/setup.exe\"}}, {{\"name\": \"FastDir-0.2.0-portable-x64.zip\", \"browser_download_url\": \"https://x/p.zip\"}}, {{\"name\": \"FastDir-0.2.0-linux-x64.tar.gz\", \"browser_download_url\": \"https://x/l.tar.gz\"}}, {{\"name\": \"FastDir-0.2.0-amd64.deb\", \"browser_download_url\": \"https://x/f.deb\"}}, {{\"name\": \"FastDir-0.2.0-x86_64.AppImage\", \"browser_download_url\": \"https://x/f.AppImage\"}}, {{\"name\": \"SHA256SUMS.txt\", \"browser_download_url\": \"https://x/sums\"}}]}}"
+}
+
+test "version comparison" {
+    assert(is_newer("0.1.0", "v0.1.1"))?
+    assert(is_newer("0.1.9", "0.2.0"))?
+    assert(is_newer("0.9.0", "v0.10.0"))?
+    assert(!is_newer("0.1.0", "v0.1.0"))?
+    assert(!is_newer("0.2.0", "v0.1.9"))?
+    assert(!is_newer("0.1.0", "not-a-version"))?
+    // A stable release is newer than its own pre-release.
+    assert(is_newer("0.2.0-beta.1", "0.2.0"))?
+}
+
+test "parses release and selects assets" {
+    let rel = parse_release(release_json("v0.2.0", false, false).as_str()).unwrap().unwrap()
+    assert_eq(rel.version, Version.new(0, 2, 0))?
+    assert_eq(rel.notes.as_str(), "line1\nline2")?
+    assert_eq(
+        rel.asset_for(InstallKind.Installed { all_users: false }).unwrap().name.as_str(),
+        "FastDir-0.2.0-setup-x64.exe",
+    )?
+    assert_eq(
+        rel.asset_for(InstallKind.Installed { all_users: true }).unwrap().name.as_str(),
+        "FastDir-0.2.0-setup-x64.exe",
+    )?
+    assert_eq(rel.asset_for(InstallKind.Portable).unwrap().name.as_str(), "FastDir-0.2.0-portable-x64.zip")?
+    assert_eq(rel.asset_for(InstallKind.AppImage).unwrap().name.as_str(), "FastDir-0.2.0-x86_64.AppImage")?
+    // Packaged and hand-unpacked installs never download anything, in
+    // particular not the Windows zip.
+    assert(rel.asset_for(InstallKind.PackageManager).is_none())?
+    assert(rel.asset_for(InstallKind.Manual).is_none())?
+    assert_eq(rel.sums_asset().unwrap().name.as_str(), "SHA256SUMS.txt")?
+}
+
+test "self update support" {
+    assert(InstallKind.Installed { all_users: true }.self_updates())?
+    assert(InstallKind.Portable.self_updates())?
+    assert(InstallKind.AppImage.self_updates())?
+    assert(!InstallKind.PackageManager.self_updates())?
+    assert(!InstallKind.Manual.self_updates())?
+}
+
+test "package managed installs are never applied" {
+    let path = Path.new("unused")
+    assert(apply(&path, InstallKind.PackageManager).is_err())?
+    assert(apply(&path, InstallKind.Manual).is_err())?
+}
+
+test "classifies unix installs" {
+    let kind = |exe: str|: InstallKind {
+        let p = Path.unix(exe)
+        classify_unix(Option.Some(&p), Option.None, false)
+    }
+    // deb / rpm / AUR, Nix, Snap, Homebrew.
+    assert_eq(kind("/usr/bin/fastdir"), InstallKind.PackageManager)?
+    assert_eq(kind("/usr/lib/fastdir/fastdir"), InstallKind.PackageManager)?
+    assert_eq(kind("/nix/store/abc-fastdir-0.3.2/bin/fastdir"), InstallKind.PackageManager)?
+    assert_eq(kind("/snap/fastdir/12/bin/fastdir"), InstallKind.PackageManager)?
+    assert_eq(kind("/opt/homebrew/bin/fastdir"), InstallKind.PackageManager)?
+    assert_eq(kind("/usr/local/Cellar/fastdir/0.3.2/bin/fastdir"), InstallKind.PackageManager)?
+    // Unpacked by hand.
+    assert_eq(kind("/usr/local/bin/fastdir"), InstallKind.Manual)?
+    assert_eq(kind("/opt/fastdir/FastDir"), InstallKind.Manual)?
+    assert_eq(kind("/home/me/Downloads/FastDir"), InstallKind.Manual)?
+    assert_eq(kind("/usrlocal/FastDir"), InstallKind.Manual)?
+    assert_eq(classify_unix(Option.None, Option.None, false), InstallKind.Manual)?
+    // Flatpak / Snap sandboxes are package-managed wherever the exe is.
+    let app = Path.unix("/app/bin/fastdir")
+    assert_eq(classify_unix(Option.Some(&app), Option.None, true), InstallKind.PackageManager)?
+}
+
+test "appimage wins over the mount path on linux" {
+    if os == Os.Linux {
+        // Inside an AppImage the exe lives in the runtime's mount point.
+        let exe = Path.unix("/tmp/.mount_FastDiXyz/usr/bin/fastdir")
+        let image = Path.unix("/home/me/Apps/FastDir-0.3.2-x86_64.AppImage")
+        assert_eq(classify_unix(Option.Some(&exe), Option.Some(&image), false), InstallKind.AppImage)?
+        let rel = Path.unix("relative")
+        assert_eq(classify_unix(Option.Some(&exe), Option.Some(&rel), false), InstallKind.Manual)?
+    }
+}
+
+test "replaces appimage in place on unix" {
+    if os != Os.Windows {
+        let dir = Path.new(temp_dir().as_str()).join("fastdir-appimage-test")
+        fs.create_dir_all(dir.as_str()).unwrap()
+        // A tiny script stands in for the AppImage so the relaunch succeeds.
+        let script = "#!/bin/sh\nexit 0\n"
+        let dl = dir.join("download.AppImage")
+        fs.write(dl.as_str(), script.as_bytes()).unwrap()
+        let target = dir.join("FastDir.AppImage")
+        fs.write(target.as_str(), "old".as_bytes()).unwrap()
+        replace_appimage(&dl, &target).unwrap()
+        let bytes = fs.read(target.as_str()).unwrap()
+        assert_eq(String.from_utf8(bytes).unwrap().as_str(), script)?
+        let meta = fs.metadata(target.as_str()).unwrap()
+        assert_eq(meta.mode & 0o777, 0o755)?
+        assert(!fs.exists(sibling(&target, ".new").as_str()))?
+        let _ = fs.remove_dir_all(dir.as_str())
+    }
+}
+
+test "missing asset is none" {
+    let mut rel = parse_release(release_json("v0.2.0", false, false).as_str()).unwrap().unwrap()
+    rel.assets.retain(|a: &Asset|: bool { !a.name.ends_with(".zip") })
+    assert(rel.asset_for(InstallKind.Portable).is_none())?
+}
+
+test "ignores drafts prereleases and bad tags" {
+    assert(parse_release(release_json("v0.2.0", true, false).as_str()).unwrap().is_none())?
+    assert(parse_release(release_json("v0.2.0", false, true).as_str()).unwrap().is_none())?
+    assert(parse_release(release_json("nightly", false, false).as_str()).unwrap().is_none())?
+    assert(parse_release("{{").is_err())?
+}
+
+test "prerelease channel picks the newest tag" {
+    // The stable parser still rejects pre-releases…
+    assert(parse_release(release_json("v0.3.0-beta.1", false, true).as_str()).unwrap().is_none())?
+    // …while the opt-in parser keeps them.
+    assert(parse_release_allowing_prerelease(release_json("v0.3.0-beta.1", false, true).as_str()).unwrap().is_some())?
+    let r1 = release_json("v0.2.0", false, false)
+    let r2 = release_json("v0.3.0-beta.1", false, true)
+    let r3 = release_json("v9.9.9", true, false)
+    let list = "[{r1}, {r2}, {r3}]"
+    let raws = parse_raw_releases(list.as_str()).unwrap()
+    let newest = pick_newest(raws.as_slice()).unwrap()
+    // The draft (however high its tag) loses to the beta.
+    assert_eq(newest.version, Version.parse("0.3.0-beta.1").unwrap())?
+    let empty: [RawRelease; 0] = []
+    assert(pick_newest(empty[0..0]).is_none())?
+}
+
+test "parses sha256sums" {
+    let a = "a".repeat(64)
+    let b = "B".repeat(64)
+    let b_lower = "b".repeat(64)
+    let sums = "{a}  FastDir-0.2.0-setup-x64.exe\r\n{b} *FastDir-0.2.0-portable-x64.zip\n\ngarbage\n"
+    assert_eq(hash_for(sums.as_str(), "FastDir-0.2.0-setup-x64.exe"), Option.Some(a))?
+    assert_eq(hash_for(sums.as_str(), "FastDir-0.2.0-portable-x64.zip"), Option.Some(b_lower))?
+    assert(hash_for(sums.as_str(), "other.exe").is_none())?
+    assert(hash_for("abc  FastDir.exe", "FastDir.exe").is_none())?
+}
+
+test "hex encoding" {
+    let data: [u8; 3] = [0x00, 0xab, 0xff]
+    assert_eq(hex(data[0..3]).as_str(), "00abff")?
+}
+
+test "sibling appends suffix" {
+    let p = Path.windows("C:\\a\\FastDir.exe")
+    assert_eq(sibling(&p, ".old"), Path.windows("C:\\a\\FastDir.exe.old"))?
+}

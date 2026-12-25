@@ -1,0 +1,208 @@
+/// Opt-in use of the `[scan]` section of `config.toml` (`--config`).
+///
+/// Without `--config` the command line ignores the file entirely. With it,
+/// the configured scan options form the base; explicit flags then override
+/// them (`--threads`), add to them (`--exclude`) or switch things on
+/// (`--follow-junctions`, ...).
+
+use std.fs
+use std.path.Path
+
+use fastdir_core.scanner.ScanOptions
+use fastdir_settings.{ScanSettings, load_scan_settings}
+
+use args.{ConfigSource, ScanArgs}
+use jval.JsonVal
+
+/// Loads the `[scan]` settings named by `source`. Missing or invalid files
+/// are an error, never a silent fall back.
+fn load(source: &ConfigSource): Result<ScanSettings, String> {
+    match *source {
+        ConfigSource.Default => load_scan_settings(Option.None),
+        ConfigSource.File(p) => load_scan_settings(Option.Some(p.as_str())),
+    }
+}
+
+/// The scan options a config alone describes.
+fn options_from(s: &ScanSettings): ScanOptions {
+    let threads = match s.thread_count {
+        Option.Some(n) => Option.Some(n as usize),
+        Option.None => Option.None,
+    }
+    ScanOptions {
+        excluded_globs: s.excluded.clone(),
+        skip_hidden_system: s.skip_hidden_system,
+        follow_junctions: s.follow_junctions,
+        cross_volumes: s.cross_volumes,
+        threads: threads,
+        collect_owners: s.collect_owners,
+        skip_windows_dir: s.skip_windows_dir,
+        use_mft: s.use_mft,
+        count_streams: s.count_streams,
+    }
+}
+
+/// Layers explicit `over` options on top of `base`: exclusions are added,
+/// a thread count wins, and switches turn on if either side has them on.
+/// `mft` is the explicit `--mft` / `--no-mft` choice, which wins over `base`.
+fn layer(base: &ScanOptions, over: &ScanOptions, mft: Option<bool>): ScanOptions {
+    let mut excluded_globs = base.excluded_globs.clone()
+    for g in over.excluded_globs.iter() {
+        if !excluded_globs.contains(&g) {
+            excluded_globs.push(g.clone())
+        }
+    }
+    let threads = match over.threads {
+        Option.Some(n) => Option.Some(n),
+        Option.None => base.threads,
+    }
+    ScanOptions {
+        excluded_globs: excluded_globs,
+        skip_hidden_system: base.skip_hidden_system || over.skip_hidden_system,
+        follow_junctions: base.follow_junctions || over.follow_junctions,
+        cross_volumes: base.cross_volumes || over.cross_volumes,
+        threads: threads,
+        collect_owners: base.collect_owners || over.collect_owners,
+        skip_windows_dir: base.skip_windows_dir || over.skip_windows_dir,
+        use_mft: mft orelse base.use_mft,
+        count_streams: base.count_streams || over.count_streams,
+    }
+}
+
+/// Folds the configured scan settings into `args` (flags win).
+fn apply(args: &mut ScanArgs): Result<(), String> {
+    let Option.Some(source) = args.config.clone() else {
+        return Result.Ok(())
+    }
+    let loaded = load(&source)?
+    let merged = layer(&options_from(&loaded), &args.scan_options(), args.use_mft)
+    args.exclude = merged.excluded_globs
+    args.skip_hidden_system = merged.skip_hidden_system
+    args.follow_junctions = merged.follow_junctions
+    args.cross_volumes = merged.cross_volumes
+    args.threads = merged.threads
+    args.collect_owners = merged.collect_owners
+    args.skip_windows_dir = merged.skip_windows_dir
+    args.use_mft = Option.Some(merged.use_mft)
+    args.count_streams = merged.count_streams
+    Result.Ok(())
+}
+
+/// The effective options as JSON, for `fastdir config`.
+fn describe(opts: &ScanOptions, source: str): JsonVal {
+    let mut scan = JsonVal.obj()
+    scan.set("exclude", JsonVal.str_arr(opts.excluded_globs.as_slice()))
+    scan.set("skip_hidden_system", JsonVal.bool_val(opts.skip_hidden_system))
+    scan.set("follow_junctions", JsonVal.bool_val(opts.follow_junctions))
+    scan.set("cross_volumes", JsonVal.bool_val(opts.cross_volumes))
+    scan.set("threads", JsonVal.opt_usize(opts.threads))
+    scan.set("collect_owners", JsonVal.bool_val(opts.collect_owners))
+    scan.set("skip_windows_dir", JsonVal.bool_val(opts.skip_windows_dir))
+    scan.set("use_mft", JsonVal.bool_val(opts.use_mft))
+    scan.set("count_streams", JsonVal.bool_val(opts.count_streams))
+
+    let mut doc = JsonVal.obj()
+    doc.set("schema", JsonVal.str_val("fastdir.config"))
+    doc.set("version", JsonVal.uint(1))
+    doc.set("source", JsonVal.str_val(source))
+    doc.set("scan", scan)
+    doc
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn temp_config(name: str, text: str): Path {
+    let dir = Path.new("fastdir-cli-cfg-tmp")
+    fs.create_dir_all(dir.as_str()).unwrap()
+    let p = dir.join(name)
+    io.write_file(p.as_str(), text).unwrap()
+    p
+}
+
+priv fn mk_scan_args(config: Option<ConfigSource>): ScanArgs {
+    let mut ex = List<String>.new()
+    ex.push(String.from("flag"))
+    ScanArgs {
+        path: Path.new("."),
+        threads: Option.None,
+        exclude: ex,
+        follow_junctions: false,
+        cross_volumes: false,
+        skip_hidden_system: false,
+        skip_windows_dir: false,
+        collect_owners: false,
+        use_mft: Option.None,
+        count_streams: false,
+        quiet: true,
+        config: config,
+    }
+}
+
+test "config: layering_rules" {
+    let mut base = ScanOptions.default()
+    base.excluded_globs.push(String.from("*.tmp"))
+    base.follow_junctions = true
+    base.threads = Option.Some(8)
+
+    let mut over = ScanOptions.default()
+    over.excluded_globs.push(String.from("node_modules"))
+    over.excluded_globs.push(String.from("*.tmp"))
+    over.skip_hidden_system = true
+    over.threads = Option.Some(2)
+
+    let m = layer(&base, &over, Option.None)
+    assert_eq(m.excluded_globs.len(), 2)?
+    assert_eq(m.excluded_globs[0].as_str(), "*.tmp")?
+    assert_eq(m.excluded_globs[1].as_str(), "node_modules")?
+    assert(m.follow_junctions && m.skip_hidden_system)?
+    assert_eq(m.threads, Option.Some(2 as usize))?
+    let empty_over = ScanOptions.default()
+    assert_eq(layer(&base, &empty_over, Option.None).threads, Option.Some(8 as usize))?
+}
+
+test "config: apply_uses_config_and_flags_override" {
+    let p = temp_config(
+        "apply.toml",
+        "[scan]\nexcluded = [\"*.tmp\"]\nskip_hidden_system = true\nskip_windows_dir = true\nthread_count = 3\n",
+    )
+    let mut a = mk_scan_args(Option.Some(ConfigSource.File(p)))
+    apply(&mut a).unwrap()
+    assert_eq(a.exclude.len(), 2)?
+    assert_eq(a.exclude[0].as_str(), "*.tmp")?
+    assert_eq(a.exclude[1].as_str(), "flag")?
+    assert(a.skip_hidden_system)?
+    assert(a.skip_windows_dir)?
+    assert_eq(a.threads, Option.Some(3 as usize))?
+
+    let p2 = temp_config("apply2.toml", "[scan]\nthread_count = 3\n")
+    let mut a2 = mk_scan_args(Option.Some(ConfigSource.File(p2)))
+    a2.threads = Option.Some(5)
+    apply(&mut a2).unwrap()
+    assert_eq(a2.threads, Option.Some(5 as usize))?
+}
+
+test "config: without_config_nothing_changes" {
+    let mut a = mk_scan_args(Option.None)
+    let before = a.clone()
+    apply(&mut a).unwrap()
+    assert_eq(a, before)?
+}
+
+test "config: mft_flag_overrides_config" {
+    let mut base = ScanOptions.default()
+    base.use_mft = true
+    let none = ScanOptions.default()
+    assert(layer(&base, &none, Option.None).use_mft)?
+    assert(!layer(&base, &none, Option.Some(false)).use_mft)?
+    assert(layer(&none, &none, Option.Some(true)).use_mft)?
+}
+
+test "config: missing_or_invalid_config_is_an_error" {
+    let mut a = mk_scan_args(Option.Some(ConfigSource.File(Path.new("does-not-exist.toml"))))
+    assert(apply(&mut a).unwrap_err().contains("cannot read"))?
+    let p = temp_config("bad.toml", "[scan\n")
+    let mut a2 = mk_scan_args(Option.Some(ConfigSource.File(p)))
+    assert(apply(&mut a2).unwrap_err().contains("invalid"))?
+}

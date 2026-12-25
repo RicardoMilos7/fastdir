@@ -1,0 +1,332 @@
+/// Comparing the current scan with one saved earlier.
+
+use std.fs
+use std.mem
+
+use fastdir_core.diff
+use fastdir_core.diff.ScanDiff
+use fastdir_core.export.ImportedScan
+use fastdir_core.model.Tree
+use fastdir_core.scanfile
+use fastdir_locale.{io_text}
+use fastdir_settings.{SortColumn, TreemapColorMode}
+use radish.{DisplayList, Element, Kind, Rect}
+
+use app.{FastDir, Msg, act}
+use colors.{fade, over}
+use icon.Icon
+use kit.{Btn, Look, Size, leaf, tall}
+use lists.{ListTab, ROW_H}
+use overlay.Tone
+use paint.Ui
+use scroll.Place
+use voice.plain
+
+/// A finished comparison with the saved scan currently shown.
+struct Comparison {
+    diff: Shared<ScanDiff>,
+    /// Saved scan file the baseline was read from (JSON or `.fdscan`).
+    baseline: String,
+    /// Unix seconds reported by that document (`0` when unknown).
+    baseline_at: i64,
+    /// Indices into the removed items in the active sort order.
+    removed_order: List<usize>,
+}
+
+/// Read a saved scan document.
+fn read_scan(file: str): Result<ImportedScan, String> {
+    let source = match fs.File.open(file) {
+        Result.Ok(f) => f,
+        Result.Err(e) => return Result.Err("{io_text(&e)}"),
+    }
+    match scanfile.import_scan(source) {
+        Result.Ok(scan) => Result.Ok(scan),
+        Result.Err(e) => Result.Err("{e}"),
+    }
+}
+
+priv fn removed_sorted(d: &ScanDiff, sort: (SortColumn, bool)): List<usize> {
+    let removed = d.removed()
+    let (key, desc) = sort
+    let mut order = List<usize>.with_capacity(removed.len())
+    let mut names = List<String>.new()
+    for i in 0..removed.len() {
+        order.push(i)
+        if key == SortColumn.Name {
+            names.push(removed[i].path.to_lowercase())
+        }
+    }
+    order.sort_by(|i: &usize, j: &usize|: Ordering {
+        let (a, b) = (&removed[*i], &removed[*j])
+        let mut ord = match key {
+            SortColumn.Name => names[*i].cmp(&names[*j]),
+            SortColumn.Disk => a.disk_size.cmp(&b.disk_size),
+            SortColumn.Modified => a.modified.cmp(&b.modified),
+            // Every removed item is a loss, so "delta" and "size" agree.
+            _ => a.size.cmp(&b.size),
+        }
+        if ord == Ordering.Equal {
+            ord = a.path.cmp(&b.path)
+        }
+        if desc {
+            ord.reverse()
+        } else {
+            ord
+        }
+    })
+    order
+}
+
+FastDir {
+    fn compare_diff(&self): Option<Shared<ScanDiff>> {
+        match self.compare {
+            Option.Some(c) => Option.Some(c.diff.clone()),
+            Option.None => Option.None,
+        }
+    }
+
+    fn removed_count(&self): usize {
+        match self.compare {
+            Option.Some(c) => c.removed_order.len(),
+            Option.None => 0,
+        }
+    }
+
+    /// Pick a saved scan of the current folder and show what changed. The current tree is the
+    /// "new" side; the opened file is the baseline.
+    fn compare_with(&mut self) {
+        if !self.is_ready() || self.tree.is_none() || self.is_busy() {
+            return
+        }
+        let prompt = self.tr("compare.pick")
+        self.choose_path(false, prompt, |app: &mut FastDir, file: String| app.compare_with_file(file))
+    }
+
+    /// Compare the current tree with a saved scan.
+    fn compare_with_file(&mut self, file: str) {
+        // A scan can have started while the picker was open.
+        if !self.is_ready() || self.is_busy() {
+            return
+        }
+        let current = self.tree.clone() orelse return
+        self.busy = Option.Some(self.tr("compare.opening"))
+        let from = file.to_string()
+        self.work(
+            || {
+                let scan = read_scan(from)
+                (from, scan)
+            },
+            |app: &mut FastDir, got: (String, Result<ImportedScan, String>)| {
+                let (file, scan) = got
+                match scan {
+                    Result.Ok(s) => app.compute_comparison(s, file, current.clone()),
+                    Result.Err(problem) => {
+                        app.busy = Option.None
+                        let title = app.tr("compare.err_title")
+                        let text = app.tr_fmt("compare.err_body", [("path", file), ("error", problem)])
+                        app.notify_error(title, text)
+                    }
+                }
+            },
+        )
+    }
+
+    priv fn compute_comparison(&mut self, scan: ImportedScan, baseline: String, current: Shared<RwLock<Tree>>) {
+        self.busy = Option.Some(self.tr("compare.computing"))
+        let at = scan.scanned_at
+        let old = scan.tree
+        let new = current.clone()
+        self.work(|| new.get().read(|t: &Tree| diff.build(&old, t)), |app: &mut FastDir, d: ScanDiff| {
+            app.busy = Option.None
+            // A new scan or a different view may have replaced the tree meanwhile.
+            let same = match app.tree {
+                Option.Some(t) => Shared.ptr_eq(&t, &current),
+                Option.None => false,
+            }
+            if same {
+                app.install_comparison(d, baseline.clone(), at)
+            }
+        })
+    }
+
+    priv fn install_comparison(&mut self, d: ScanDiff, baseline: String, baseline_at: i64) {
+        let mismatch = !d.roots_match()
+        let old_root = self.display_fs_path(d.old_root().as_str())
+        let new_root = self.display_fs_path(d.new_root().as_str())
+        let totals = *d.totals()
+        let order = removed_sorted(&d, self.removed_sort)
+        self.removed_selected = if order.is_empty() { Option.None } else { Option.Some(0) }
+        self.compare = Option.Some(Comparison { diff: Shared.new(d), baseline, baseline_at, removed_order: order })
+
+        // "Grew the most" is the question that started the comparison.
+        self.sort = (SortColumn.Delta, true)
+        self.tab = ListTab.Tree
+        self.marked.clear()
+        self.selected = Option.None
+        self.rebuild_rows()
+        if self.selected.is_none() && !self.rows.is_empty() {
+            self.selected = Option.Some(0)
+        }
+        self.anchor = self.selected_path()
+        self.settings.treemap.color_mode = TreemapColorMode.Change
+        self.settings.save()
+        self.map_change_set()
+        self.map_invalidate()
+
+        let pct = if totals.old_size > 0 { self.signed_percent(totals.net(), totals.old_size) } else { "—".to_string() }
+        let mut text = self.tr_fmt("compare.done_body", [
+            ("old", old_root.clone()),
+            ("new", new_root),
+            ("delta", self.signed_bytes(totals.net())),
+            ("pct", pct),
+        ])
+        if mismatch {
+            text.push_str("\n")
+            text.push_str(self.tr_fmt("compare.mismatch", [("root", old_root)]))
+        }
+        let title = self.tr("compare.done_title")
+        self.notify(if mismatch { Tone.Warning } else { Tone.Info }, title, text)
+        self.focus_main()
+    }
+
+    /// Switch the treemap between change colours and the normal colours while comparing.
+    fn toggle_treemap_change_colors(&mut self) {
+        if self.compare.is_none() {
+            return
+        }
+        self.settings.treemap.color_mode = if self.settings.treemap.color_mode == TreemapColorMode.Change {
+            TreemapColorMode.Extension
+        } else {
+            TreemapColorMode.Change
+        }
+        self.settings.save()
+        self.map_invalidate()
+    }
+
+    /// Stop comparing, restoring the normal columns and treemap colours.
+    fn clear_comparison(&mut self) {
+        if self.compare.take().is_none() {
+            return
+        }
+        self.removed_selected = Option.None
+        self.ui.scroll_home("removed-rows")
+        if self.tab == ListTab.Removed {
+            self.tab = ListTab.Tree
+        }
+        self.map_change_set()
+        if self.settings.treemap.color_mode == TreemapColorMode.Change {
+            self.settings.treemap.color_mode = TreemapColorMode.Extension
+            self.settings.save()
+        }
+        if self.sort.0 == SortColumn.Delta || self.sort.0 == SortColumn.Status {
+            self.sort = (SortColumn.Size, true)
+            self.settings.list.sort.column = SortColumn.Size
+            self.settings.list.sort.descending = true
+            self.settings.save()
+        }
+        self.rebuild_rows()
+    }
+
+    /// Header click in the "Removed" tab.
+    fn set_removed_sort(&mut self, key: SortColumn) {
+        self.removed_sort = if self.removed_sort.0 == key {
+            (key, !self.removed_sort.1)
+        } else {
+            (key, key != SortColumn.Name)
+        }
+        if let Option.Some(d) = self.compare_diff() {
+            let order = removed_sorted(d.get(), self.removed_sort)
+            if let Option.Some(mut c) = self.compare.take() {
+                c.removed_order = order
+                self.compare = Option.Some(c)
+            }
+        }
+        if let Option.Some(ix) = self.removed_selected {
+            self.ui.reveal("removed-rows", ix, self.ui.s(ROW_H), self.removed_count(), Place.Center)
+        }
+    }
+
+    fn select_removed_row(&mut self, at: usize) {
+        let count = self.removed_count()
+        if count == 0 {
+            return
+        }
+        let ix = at.min(count - 1)
+        self.removed_selected = Option.Some(ix)
+        self.marked.clear()
+        self.anchor = Option.None
+        self.ui.reveal("removed-rows", ix, self.ui.s(ROW_H), count, Place.Top)
+    }
+
+    /// A strip above the results: lines of small text and buttons at the right.
+    fn banner(&self, width: f64, tint: u32, lines: List<(String, u32)>, buttons: List<Btn>): Element<Msg> {
+        let ui = &self.ui
+        let bg = over(tint, ui.c.background)
+        let pad = ui.s(12.0)
+        let mut stack = Element<Msg>.new(Kind.Stack)
+        let mut built = List<Element<Msg>>.new()
+        let mut right = pad
+        let mut high = 0.0
+        for b in buttons.into_iter() {
+            let el = b.over(bg).build()
+            right += el.preferred_width + pad
+            high = high.max(tall(&el))
+            built.push(el)
+        }
+        let each = ui.line_height(ui.style(12.0, 0, bg).size)
+        let words = each * (lines.len() as f64) + ui.s(4.0) * ((lines.len().max(1) - 1) as f64)
+        let inner = high.max(words)
+        let height = inner + 2.0 * ui.s(4.0) + ui.hair()
+        let mut named = String.new()
+        for (text, _) in lines.iter() {
+            named.push_str(text)
+            named.push_str(" ")
+        }
+        let room = (width - pad - right).max(0.0)
+        let paint_ui = self.ui.clone()
+        stack.children.push(plain(leaf(width, height, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                    let ui = &paint_ui
+                    f.rect(r.x, r.y, r.width, r.height, 0.0, bg)
+                    ui.rule_below(f, r, ui.c.border)
+                    let mut y = r.y + ui.s(4.0) + (inner - words) / 2.0
+                    for (text, color) in lines.iter() {
+                        let _ = ui.text(f, Rect.new(r.x + pad, y, room, each), text, &ui.style(12.0, color, bg))
+                        y += each + ui.s(4.0)
+                    }
+                }).named(named)).at(0.0, 0.0))
+        let mut x = width - right + pad
+        for el in built.into_iter() {
+            let (w, h) = (el.preferred_width, tall(&el))
+            stack.children.push(el.at(x, ui.s(4.0) + ui.px((inner - h) / 2.0)))
+            x += w + pad
+        }
+        stack.width(width).height(height)
+    }
+
+    /// What the current tree is compared with, the root-mismatch warning and a button to stop.
+    fn compare_banner(&self, width: f64): Option<Element<Msg>> {
+        let ui = &self.ui
+        let (d, baseline, at) = match self.compare {
+            Option.Some(c) => (c.diff.clone(), self.display_fs_path(c.baseline), c.baseline_at),
+            Option.None => return Option.None,
+        }
+        let when = if at > 0 { self.date(at) } else { "—".to_string() }
+        let mut lines = List<(String, u32)>.new()
+        lines.push((self.tr_fmt("compare.banner", [("path", baseline), ("when", when)]), ui.c.foreground))
+        if !d.get().roots_match() {
+            let root = self.display_fs_path(d.get().old_root().as_str())
+            lines.push((self.tr_fmt("compare.mismatch", [("root", root)]), ui.c.warning))
+        }
+        let mut buttons = List<Btn>.new()
+        buttons.push(
+            ui
+                .button("compare-clear")
+                .size(Size.Small)
+                .look(Look.Outline)
+                .icon(Icon.Close)
+                .label(self.tr("compare.clear"))
+                .on(act(|app: &mut FastDir| app.clear_comparison())),
+        )
+        Option.Some(self.banner(width, fade(ui.c.primary, 0.08), lines, buttons))
+    }
+}

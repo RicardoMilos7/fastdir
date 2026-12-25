@@ -1,0 +1,237 @@
+/// Theme tokens of the FastDir interface: the neutral light and dark palettes, the blue accent,
+/// the WCAG contrast corrections and the Windows high-contrast overrides.
+///
+/// Colours are straight-alpha `0xRRGGBBAA`.
+
+use fastdir_core.sysprefs
+
+/// Every colour the interface reads.
+struct Colors : Copy, Clone, Eq, Debug {
+    dark: bool,
+    background: u32,
+    foreground: u32,
+    border: u32,
+    input: u32,
+    muted: u32,
+    muted_fg: u32,
+    accent: u32,
+    popover: u32,
+    popover_fg: u32,
+    secondary: u32,
+    secondary_hover: u32,
+    secondary_active: u32,
+    list_even: u32,
+    list_head: u32,
+    list_hover: u32,
+    list_active: u32,
+    list_active_border: u32,
+    row_border: u32,
+    title_bar: u32,
+    tab_bar: u32,
+    tab_fg: u32,
+    tab_active_fg: u32,
+    primary: u32,
+    primary_fg: u32,
+    button_primary: u32,
+    button_primary_hover: u32,
+    button_primary_active: u32,
+    button_primary_fg: u32,
+    ring: u32,
+    link: u32,
+    danger: u32,
+    success: u32,
+    warning: u32,
+    info: u32,
+    switch: u32,
+    slider_bar: u32,
+    scroll_thumb: u32,
+    scroll_thumb_hover: u32,
+    selection: u32,
+    overlay: u32,
+}
+
+Colors {
+    /// The background of the cards in the Settings dialog.
+    fn group_box(&self): u32 {
+        if self.dark {
+            self.background
+        } else {
+            0xf5f5f5ff
+        }
+    }
+
+    fn dark_theme(): Colors {
+        Colors {
+            dark: true,
+            background: 0x0a0a0aff,
+            foreground: 0xfafafaff,
+            border: 0x262626ff,
+            input: 0x2f2f2fff,
+            muted: 0x262626ff,
+            muted_fg: 0xa3a3a3ff,
+            accent: 0x262626ff,
+            popover: 0x0a0a0aff,
+            popover_fg: 0xfafafaff,
+            secondary: 0x262626ff,
+            secondary_hover: 0x292929ff,
+            secondary_active: 0x212121ff,
+            list_even: 0x17171766,
+            list_head: 0x17171766,
+            list_hover: 0x26262699,
+            list_active: 0x3b82f638,
+            list_active_border: 0x3b82f6ff,
+            row_border: 0x262626b3,
+            title_bar: 0x171717ff,
+            tab_bar: 0x171717ff,
+            tab_fg: 0xd4d4d4ff,
+            tab_active_fg: 0xfafafaff,
+            primary: 0x3b82f6ff,
+            primary_fg: 0xffffffff,
+            button_primary: 0x2563ebff,
+            button_primary_hover: 0x1d4ed8ff,
+            button_primary_active: 0x1e40afff,
+            button_primary_fg: 0xffffffff,
+            ring: 0x3b82f6ff,
+            link: 0xfafafaff,
+            danger: 0xf87171ff,
+            success: 0x4ade80ff,
+            warning: 0xfacc15ff,
+            info: 0x22d3eeff,
+            switch: 0x404040ff,
+            slider_bar: 0xfafafaff,
+            scroll_thumb: 0x525252e6,
+            scroll_thumb_hover: 0x525252ff,
+            selection: 0x1d4ed84d,
+            overlay: 0x00000033,
+        }
+    }
+
+    fn light_theme(): Colors {
+        Colors {
+            dark: false,
+            background: 0xffffffff,
+            foreground: 0x0a0a0aff,
+            border: 0xe5e5e5ff,
+            input: 0xe5e5e5ff,
+            muted: 0xf5f5f5ff,
+            muted_fg: 0x525252ff,
+            accent: 0xf5f5f5ff,
+            popover: 0xffffffff,
+            popover_fg: 0x0a0a0aff,
+            secondary: 0xe5e5e5ff,
+            secondary_hover: 0xe5e5e580,
+            secondary_active: 0xd4d4d4ff,
+            list_even: 0xfafafaff,
+            list_head: 0xfafafaff,
+            list_hover: 0xf5f5f5ff,
+            list_active: 0x2563eb24,
+            list_active_border: 0x2563ebff,
+            row_border: 0xe5e5e5b3,
+            title_bar: 0xf8f8f8ff,
+            tab_bar: 0xf5f5f5ff,
+            tab_fg: 0x404040ff,
+            tab_active_fg: 0x0a0a0aff,
+            primary: 0x2563ebff,
+            primary_fg: 0xffffffff,
+            button_primary: 0x2563ebff,
+            button_primary_hover: 0x1d4ed8ff,
+            button_primary_active: 0x1e40afff,
+            button_primary_fg: 0xffffffff,
+            ring: 0x2563ebff,
+            link: 0x0a0a0aff,
+            danger: 0xb91c1cff,
+            success: 0x22c55eff,
+            warning: 0xeab308ff,
+            info: 0x06b6d4ff,
+            switch: 0xd4d4d4ff,
+            slider_bar: 0x171717ff,
+            scroll_thumb: 0xa3a3a3e6,
+            scroll_thumb_hover: 0xa3a3a3ff,
+            selection: 0x55a0fc4d,
+            overlay: 0x0000000d,
+        }
+    }
+
+    /// The palette for a mode. An active Windows high-contrast theme replaces the window, text and
+    /// selection colours, and every border becomes a visible line.
+    fn resolve(dark: bool): Colors {
+        let mut c = if dark { Colors.dark_theme() } else { Colors.light_theme() }
+        if let Option.Some(hc) = sysprefs.high_contrast_colors() {
+            c.apply_high_contrast(&hc)
+        }
+        c
+    }
+
+    priv fn apply_high_contrast(&mut self, hc: &sysprefs.HighContrastColors) {
+        let window = rgb(hc.window)
+        let text = rgb(hc.text)
+        let highlight = rgb(hc.highlight)
+        let highlight_text = rgb(hc.highlight_text)
+        let hot = rgb(hc.hotlight)
+        self.background = window
+        self.foreground = text
+        self.popover = window
+        self.popover_fg = text
+        self.muted = window
+        self.muted_fg = text
+        self.border = text
+        self.input = text
+        self.list_even = window
+        self.list_head = window
+        self.list_hover = highlight
+        self.list_active = highlight
+        self.list_active_border = highlight_text
+        self.primary = highlight
+        self.primary_fg = highlight_text
+        self.button_primary = highlight
+        self.button_primary_fg = highlight_text
+        self.ring = hot
+        self.link = hot
+    }
+}
+
+/// An opaque colour from its channels.
+fn rgb(v: (u8, u8, u8)): u32 {
+    ((v.0 as u32) << 24) | ((v.1 as u32) << 16) | ((v.2 as u32) << 8) | 255
+}
+
+/// Multiply a colour's alpha.
+fn fade(color: u32, opacity: f64): u32 {
+    let a = ((color & 255) as f64 * opacity).round().clamp(0.0, 255.0) as u32
+    (color & 0xffffff00) | a
+}
+
+/// Composite a translucent colour over an opaque one.
+fn over(top: u32, below: u32): u32 {
+    let a = top & 255
+    if a == 255 {
+        return top
+    }
+    if a == 0 {
+        return below
+    }
+    let mut out: u32 = 0
+    for shift in [24, 16, 8] {
+        let s = shift as u32
+        let t = (top >> s) & 255
+        let b = (below >> s) & 255
+        out |= ((t * a + b * (255 - a) + 127) / 255) << s
+    }
+    out | (below & 255)
+}
+
+/// Interpolate two opaque colours, `t` of the way from `a` to `b`.
+fn mix(a: u32, b: u32, t: f64): u32 {
+    over(fade(b | 255, t.clamp(0.0, 1.0)), a)
+}
+
+test "over_composites_to_the_pixels_measured_in_the_original" {
+    let c = Colors.dark_theme()
+    let bg = c.background
+    // Selected row and even stripe, as measured in a screenshot of the GPUI build.
+    assert_eq(over(c.list_active, bg), 0x15243eff as u32)?
+    assert_eq(over(c.list_even, bg), 0x0f0f0fff as u32)?
+    assert_eq(over(0xffffff00, bg), bg)?
+    let half: u32 = 0xffffff80
+    assert_eq(fade(0xffffffff, 0.5), half)?
+}

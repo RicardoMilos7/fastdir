@@ -1,0 +1,331 @@
+/// The export dialog: write the scan, or the selected folder, to a CSV, JSON or HTML file.
+
+use std.path
+
+use fastdir_core.export
+use fastdir_core.export.{ExportError, ExportFormat, ExportOptions}
+use fastdir_core.history.now_unix
+use fastdir_core.model.{NodePath, Tree}
+use fastdir_locale.{io_text}
+use fastdir_treemap.report
+use fastdir_treemap.report.ReportOptions
+use radish.{Element, Kind}
+
+use app.{FastDir, Msg, act}
+use icon.Icon
+use kit.{Look, Size, tall, vflex}
+use overlay.Dialog
+use paint.Ui
+
+/// The file format picked in the dialog.
+enum ExportFileFormat : Copy, Clone, Eq, Debug {
+    Csv,
+    Json,
+    /// One self-contained page: summary, treemap, largest files and folder tree, for sharing with
+    /// someone who has no FastDir.
+    Html,
+}
+
+ExportFileFormat {
+    priv fn extension(self): str {
+        match self {
+            ExportFileFormat.Csv => "csv",
+            ExportFileFormat.Json => "json",
+            ExportFileFormat.Html => "html",
+        }
+    }
+}
+
+/// The dialog's draft.
+struct ExportForm : Copy {
+    /// Export the selected folder instead of the whole scan.
+    selected: bool,
+    format: ExportFileFormat,
+    include_files: bool,
+}
+
+ExportForm {
+    fn new(): ExportForm {
+        ExportForm { selected: false, format: ExportFileFormat.Csv, include_files: true }
+    }
+}
+
+FastDir {
+    fn open_export(&mut self) {
+        if !self.is_ready() || self.tree.is_none() || self.is_busy() {
+            return
+        }
+        self.export_form = ExportForm.new()
+        self.export_form.selected = self.export_selection_valid()
+        self.ui.set_field("export-depth", "")
+        let title = self.tr("exp.title")
+        self.open_dialog(
+            Dialog.new(title, 520.0).body(|app: &FastDir, w: f64| app.export_body(w)).footer(|app: &FastDir, w: f64| {
+                    let ui = &app.ui
+                    app.buttons(w, List.from([
+                            ui
+                                .button("export-cancel")
+                                .look(Look.Outline)
+                                .label(app.tr("action.cancel"))
+                                .on(act(|app: &mut FastDir| app.close_dialog())),
+                            ui
+                                .button("export-ok")
+                                .look(Look.Primary)
+                                .icon(Icon.Download)
+                                .label(app.tr("exp.ok"))
+                                .on(act(|app: &mut FastDir| app.do_export())),
+                        ]))
+                }),
+        )
+    }
+
+    /// Whether "Selected folder" currently points at something exportable.
+    priv fn export_selection_valid(&self): bool {
+        if self.is_multi() || self.selected_is_special() {
+            return false
+        }
+        match self.selected_path() {
+            Option.Some(p) => !p.is_empty(),
+            Option.None => false,
+        }
+    }
+
+    priv fn export_body(&self, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let bg = ui.c.background
+        let muted = ui.style(12.0, ui.c.muted_fg, bg)
+        let form = self.export_form
+        let gap = ui.s(12.0)
+        let mut selected = self.tr("exp.selected")
+        if let Option.Some((_, fs, _)) = self.selected_fs_path() {
+            selected = fs
+        }
+        let mut scope = List<Element<Msg>>.new()
+        scope.push(
+            ui.choice(
+                "export-scope-whole",
+                true,
+                !form.selected,
+                false,
+                self.tr("exp.whole"),
+                false,
+                bg,
+                act(|app: &mut FastDir| { app.export_form.selected = false }),
+            ),
+        )
+        scope.push(
+            ui.choice(
+                "export-scope-selected",
+                true,
+                form.selected,
+                !self.export_selection_valid(),
+                selected,
+                false,
+                bg,
+                act(|app: &mut FastDir| { app.export_form.selected = true }),
+            ),
+        )
+        let mut formats = List<Element<Msg>>.new()
+        let kinds: [(str, str, ExportFileFormat); 3] = [
+            ("export-format-csv", "exp.csv", ExportFileFormat.Csv),
+            ("export-format-json", "exp.json", ExportFileFormat.Json),
+            ("export-format-html", "exp.html", ExportFileFormat.Html),
+        ]
+        for (id, label, kind) in kinds {
+            formats.push(
+                ui.choice(
+                    id,
+                    true,
+                    form.format == kind,
+                    false,
+                    self.tr(label),
+                    false,
+                    bg,
+                    act(|app: &mut FastDir| { app.export_form.format = kind }),
+                ),
+            )
+        }
+        let hint = if form.format == ExportFileFormat.Html { self.tr("exp.html_hint") } else { String.new() }
+        vflex(List.from([
+                ui.paragraph(self.tr("exp.scope"), muted, width),
+                ui.wrap_row(scope, width, gap).width(width + 16.0),
+                ui.paragraph(self.tr("exp.format"), muted, width),
+                ui.wrap_row(formats, width, gap),
+                ui.paragraph(hint, muted, width),
+                self.switch_row(
+                    "export-include-files",
+                    form.include_files,
+                    self.tr("exp.include_files"),
+                    self.tr("exp.files_hint"),
+                    width,
+                    bg,
+                    act(|app: &mut FastDir| { app.export_form.include_files = !app.export_form.include_files }),
+                ),
+                ui.paragraph(self.tr("exp.max_depth"), muted, width),
+                ui
+                    .field("export-depth", width)
+                    .called(self.tr("exp.max_depth"))
+                    .size(Size.Small)
+                    .hint(self.tr("exp.depth_ph"))
+                    .flush()
+                    .build(),
+            ]), gap)
+    }
+
+    /// A title and an explanation at the left, a switch at the right.
+    fn switch_row(
+        &self,
+        id: str,
+        on: bool,
+        title: str,
+        about: str,
+        width: f64,
+        below: u32,
+        msg: Msg,
+        off: bool = false,
+    ): Element<Msg> {
+        let ui = &self.ui
+        let switch = ui.switch(id, on, off, "", "", Size.Medium, below, msg, about: title)
+        let (sw, sh) = (switch.preferred_width, tall(&switch))
+        let room = (width - ui.s(16.0) - sw).max(0.0)
+        let mut words = List<Element<Msg>>.new()
+        words.push(ui.paragraph(title, ui.style(12.0, ui.c.foreground, below), room))
+        if !about.is_empty() {
+            words.push(ui.paragraph(about, ui.style(12.0, ui.c.muted_fg, below), room))
+        }
+        let text = vflex(words, ui.s(4.0))
+        let th = tall(&text)
+        let height = th.max(sh)
+        let mut row = Element<Msg>.new(Kind.Stack)
+        row.children.push(text.width(room).at(0.0, ui.px((height - th) / 2.0)))
+        row.children.push(switch.at(width - sw, ui.px((height - sh) / 2.0)))
+        row.width(width).height(height)
+    }
+
+    /// Validate the dialog, close it and ask for a folder; the file is written in the background.
+    priv fn do_export(&mut self) {
+        let typed = self.ui.field_text("export-depth")
+        let mut max_depth: Option<usize> = Option.None
+        if !typed.trim().is_empty() {
+            match usize.parse(typed.trim()) {
+                Result.Ok(n) => max_depth = Option.Some(n),
+                Result.Err(_) => {
+                    let (title, text) = (self.tr("exp.err_title"), self.tr("exp.err_depth"))
+                    self.notify_warning(title, text)
+                    return
+                }
+            }
+        }
+        let form = self.export_form
+        let tree = match self.tree.clone() {
+            Option.Some(t) => t,
+            Option.None => {
+                self.close_dialog()
+                return
+            }
+        }
+        let mut scope = NodePath.new()
+        if form.selected {
+            if !self.export_selection_valid() {
+                let (title, text) = (self.tr("exp.err_title"), self.tr("exp.err_select"))
+                self.notify_warning(title, text)
+                return
+            }
+            scope = self.selected_path() orelse NodePath.new()
+        }
+        let place = &scope
+        let base = tree.get().read(|t: &Tree| {
+                if form.selected {
+                    match t.get(place.as_slice()) {
+                        Option.Some(n) => t.name(n).to_string(),
+                        Option.None => "folder".to_string(),
+                    }
+                } else {
+                    t.root_path.file_name() orelse "scan".to_string()
+                }
+            })
+        self.close_dialog()
+        let prompt = self.tr("exp.destination")
+        self.choose_path(true, prompt, |app: &mut FastDir, dir: String| {
+            let dest = path.Path.new(dir).join(export_filename(base, form.format.extension()))
+            let (tree, scope) = (tree.clone(), scope.clone())
+            let shown = dest.as_str().to_string()
+            app.work(
+                || tree.get().read(|t: &Tree| write_export(t, scope.as_slice(), form, max_depth, &dest)),
+                |app: &mut FastDir, done: Result<usize, ExportError>| {
+                    match done {
+                        Result.Ok(rows) => {
+                            let key = if rows == 1 { "exp.done_one" } else { "exp.done_many" }
+                            let text = app.tr_fmt(key, [("n", app.count(rows as u64)), ("dest", shown.clone())])
+                            app.notify_success("", text)
+                        }
+                        Result.Err(e) => {
+                            let title = app.tr("exp.failed")
+                            app.notify_error(title, "{e}")
+                        }
+                    }
+                },
+            )
+        })
+    }
+}
+
+/// Write a scan to a file. Returns how many rows it has.
+priv fn write_export(tree: &Tree, scope: [u32], form: ExportForm, max_depth: Option<usize>, dest: &path.Path): Result<
+    usize,
+    ExportError,
+> {
+    let options = ExportOptions { max_depth, include_files: form.include_files }
+    match form.format {
+        ExportFileFormat.Csv => export.export_to_file(tree, scope, ExportFormat.Csv, &options, dest),
+        ExportFileFormat.Json => export.export_to_file(tree, scope, ExportFormat.Json, &options, dest),
+        ExportFileFormat.Html => {
+            let mut page = ReportOptions.default()
+            page.max_depth = max_depth
+            page.include_files = form.include_files
+            report.export_html_to_file(tree, scope, &page, dest)
+        }
+    }
+}
+
+/// `fastdir-<folder>-<unix>.<extension>`, safe for file systems.
+priv fn export_filename(base: str, extension: str): String {
+    let mut stem = String.new()
+    for ch in base.chars() {
+        if stem.len() >= 60 {
+            break
+        }
+        stem.push(if ch.is_alphanumeric() || ch == '-' || ch == '_' { ch } else { '-' })
+    }
+    if stem.is_empty() {
+        stem = "scan".to_string()
+    }
+    "fastdir-{stem}-{now_unix()}.{extension}"
+}
+
+Ui {
+    /// Elements side by side that continue on the next line when the width is used up.
+    fn wrap_row(&self, items: List<Element<Msg>>, width: f64, gap: f64): Element<Msg> {
+        let mut row = Element<Msg>.new(Kind.Stack)
+        let (mut x, mut y, mut line) = (0.0, 0.0, 0.0)
+        for el in items.into_iter() {
+            let (w, h) = (el.preferred_width.min(width), tall(&el))
+            if x > 0.0 && x + w > width {
+                x = 0.0
+                y += line + gap
+                line = 0.0
+            }
+            row.children.push(el.width(w).at(x, y))
+            x += w + gap
+            line = line.max(h)
+        }
+        row.width(width).height(y + line)
+    }
+}
+
+test "export file names are safe" {
+    let name = export_filename("a b/c:d", "csv")
+    assert(name.starts_with("fastdir-a-b-c-d-"))?
+    assert(name.ends_with(".csv"))?
+    assert(export_filename("", "json").starts_with("fastdir-scan-"))?
+}

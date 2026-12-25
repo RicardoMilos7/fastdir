@@ -1,0 +1,2122 @@
+/// A Model Context Protocol server over stdio (`fastdir mcp`).
+///
+/// Messages are newline-delimited JSON-RPC 2.0, as the MCP stdio transport
+/// specifies. Scans are kept in memory (the most recent few roots), so an
+/// agent can scan once and then drill down with `get_children`, `search` and
+/// friends without rescanning. Any tool given a path outside every cached
+/// scan scans that folder first.
+///
+/// Only read-only tools are offered by default. `recycle_path` and
+/// `delete_path` exist only when the server is started with
+/// `--allow-destructive`.
+
+use std.path.Path
+use std.rw.{BufWriter, Write}
+
+use fastdir_core
+use fastdir_core.diff as core_diff
+use fastdir_core.duplicates
+use fastdir_core.duplicates.{DuplicateOptions, DuplicateProgress}
+use fastdir_core.export.{ExportOptions, export_csv}
+use fastdir_core.filter.{Filter, parse_modified, parse_size}
+use fastdir_core.fsops
+use fastdir_core.model.{Node, NodeKind, NodePath, Tree}
+use fastdir_core.scanfile
+use fastdir_core.scanner
+use fastdir_core.scanner.{Progress, ScanOptions}
+use fastdir_core.windows_apps
+use fastdir_locale.{io_text}
+use fastdir_treemap.{ReportOptions, export_html}
+use json
+
+use args
+use cli.{CliError, Scanned, make_absolute, resolve_root}
+use config
+use diff as diff_doc
+use jval.JsonVal
+use schema.{ScanMeta, TreeShape, entry_summary, write_scan_json}
+
+/// MCP protocol revisions this server speaks, newest first.
+const PROTOCOL_VERSIONS: [str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"]
+/// How many scanned roots stay in memory.
+const MAX_CACHED_SCANS: usize = 4
+/// Upper bound for every `limit` argument.
+const MAX_LIMIT: usize = 1000
+
+const INSTRUCTIONS: str = "FastDir analyzes disk usage. Call scan_path on a folder or drive first (it can take a while on a whole drive), then use get_children to drill down, largest_files for cleanup candidates (optionally filtered by name, size, extension or date), search to find entries by name or glob, find_duplicates for groups of identical files, and path_info for one entry. compare_scans shows what changed since a cached scan or a saved scan (JSON or binary .fdscan). Results come from the in-memory scan; call scan_path again to refresh. Sizes are bytes; `disk_size` is the allocated size on disk."
+
+// JSON-RPC error codes.
+const PARSE_ERROR: i64 = -32700
+const INVALID_REQUEST: i64 = -32600
+const METHOD_NOT_FOUND: i64 = -32601
+const INVALID_PARAMS: i64 = -32602
+
+/// Run the server until stdin closes.
+fn serve(allow_destructive: bool, defaults: ScanOptions): Result<(), io.IoError> {
+    let mut server = Server.new(allow_destructive).with_scan_defaults(defaults)
+    let mut stdin = io.stdin()
+    let mut stdout = BufWriter.with_capacity(65536, io.stdout())
+    while let Option.Some(line) = stdin.read_line()? {
+        if line.trim().is_empty() {
+            continue
+        }
+        let reply: Option<JsonVal> = match json.Document.parse(line) {
+            Result.Ok(doc) => server.handle(doc.root()),
+            Result.Err(e) => Option.Some(rpc_error(JsonVal.null(), PARSE_ERROR, "parse error: {e}")),
+        }
+        if let Option.Some(r) = reply {
+            let mut text = r.to_compact()
+            text.push('\n')
+            stdout.write_all(text.as_bytes())?
+            stdout.flush()?
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn json_value_to_jval(v: &json.Value): JsonVal {
+    if v.is_null() {
+        return JsonVal.null()
+    }
+    if let Option.Some(b) = v.as_bool() {
+        return JsonVal.bool_val(b)
+    }
+    if let Option.Some(num) = v.as_number() {
+        if let Option.Some(u) = num.as_u64() {
+            return JsonVal.uint(u)
+        }
+        if let Option.Some(i) = num.as_i64() {
+            return JsonVal.int(i)
+        }
+        if let Option.Some(f) = num.as_f64() {
+            return JsonVal.float(f)
+        }
+    }
+    if let Option.Some(s) = v.as_str() {
+        return JsonVal.str_val(s)
+    }
+    if let Option.Some(arr) = v.as_array() {
+        let mut out = JsonVal.arr()
+        for item in arr {
+            out.push(json_value_to_jval(&item))
+        }
+        return out
+    }
+    if let Option.Some(obj) = v.as_object() {
+        let mut out = JsonVal.obj()
+        for pair in obj {
+            out.set(pair.0.as_str(), json_value_to_jval(&pair.1))
+        }
+        return out
+    }
+    JsonVal.null()
+}
+
+priv fn rpc_error(id: JsonVal, code: i64, message: str): JsonVal {
+    let mut err_obj = JsonVal.obj()
+    err_obj.set("code", JsonVal.int(code))
+    err_obj.set("message", JsonVal.str_val(message))
+
+    let mut out = JsonVal.obj()
+    out.set("jsonrpc", JsonVal.str_val("2.0"))
+    out.set("id", id)
+    out.set("error", err_obj)
+    out
+}
+
+priv fn rpc_result(id: JsonVal, result: JsonVal): JsonVal {
+    let mut out = JsonVal.obj()
+    out.set("jsonrpc", JsonVal.str_val("2.0"))
+    out.set("id", id)
+    out.set("result", result)
+    out
+}
+
+/// A tool failure, reported to the model as an `isError` result.
+priv struct ToolError {
+    msg: String,
+}
+
+ToolError {
+    fn new(msg: str): ToolError {
+        ToolError { msg: msg.to_string() }
+    }
+}
+
+priv fn tool_err<T>(msg: str): Result<T, ToolError> {
+    Result.Err(ToolError.new(msg))
+}
+
+/// The server state: cached scans, most recently used last.
+struct Server {
+    scans: List<Scanned>,
+    allow_destructive: bool,
+    /// Scan settings from `--config`; every scan starts from these.
+    scan_defaults: ScanOptions,
+}
+
+Server {
+    fn new(allow_destructive: bool): Server {
+        let mut defaults = ScanOptions.default()
+        defaults.use_mft = true
+        Server {
+            scans: List<Scanned>.new(),
+            allow_destructive: allow_destructive,
+            scan_defaults: defaults,
+        }
+    }
+
+    /// Base options for every scan (per-call arguments are layered on top).
+    fn with_scan_defaults(self, defaults: ScanOptions): Server {
+        let mut s = self
+        s.scan_defaults = defaults
+        s
+    }
+
+    /// Handle one JSON-RPC message; `None` for notifications.
+    fn handle(&mut self, msg: &json.Value): Option<JsonVal> {
+        if msg.as_object().is_none() {
+            return Option.Some(rpc_error(JsonVal.null(), INVALID_REQUEST, "expected a JSON-RPC object"))
+        }
+        let Option.Some(id_val) = msg.get("id") else {
+            return Option.None
+        }
+        let Option.Some(method_val) = msg.get("method") else {
+            return Option.None
+        }
+        let Option.Some(method) = method_val.as_str() else {
+            // Notifications and stray responses need no reply.
+            return Option.None
+        }
+        let id = json_value_to_jval(&id_val)
+        let params_opt = msg.get("params")
+
+        let reply = match method {
+            "initialize" => {
+                let requested: Option<String> = match params_opt {
+                    Option.Some(p) => match p.get("protocolVersion") {
+                        Option.Some(v) => match v.as_str() {
+                            Option.Some(s) => Option.Some(s.to_string()),
+                            Option.None => Option.None,
+                        }
+                        Option.None => Option.None,
+                    }
+                    Option.None => Option.None,
+                }
+                let mut version = PROTOCOL_VERSIONS[0]
+                if let Option.Some(req) = requested {
+                    for pv in PROTOCOL_VERSIONS.iter() {
+                        if pv == req.as_str() {
+                            version = pv
+                            break
+                        }
+                    }
+                }
+                let mut tools_cap = JsonVal.obj()
+                tools_cap.set("listChanged", JsonVal.bool_val(false))
+                let mut caps = JsonVal.obj()
+                caps.set("tools", tools_cap)
+                let mut info = JsonVal.obj()
+                info.set("name", JsonVal.str_val("fastdir"))
+                info.set("version", JsonVal.str_val(fastdir_core.version()))
+                let mut res = JsonVal.obj()
+                res.set("protocolVersion", JsonVal.str_val(version))
+                res.set("capabilities", caps)
+                res.set("serverInfo", info)
+                res.set("instructions", JsonVal.str_val(INSTRUCTIONS))
+                rpc_result(id, res)
+            }
+            "ping" => rpc_result(id, JsonVal.obj()),
+            "tools/list" => {
+                let mut res = JsonVal.obj()
+                res.set("tools", self.tool_list())
+                rpc_result(id, res)
+            }
+            "tools/call" => {
+                let name_opt: Option<String> = match params_opt {
+                    Option.Some(p) => match p.get("name") {
+                        Option.Some(v) => match v.as_str() {
+                            Option.Some(s) => Option.Some(s.to_string()),
+                            Option.None => Option.None,
+                        }
+                        Option.None => Option.None,
+                    }
+                    Option.None => Option.None,
+                }
+                let Option.Some(name) = name_opt else {
+                    return Option.Some(rpc_error(id, INVALID_PARAMS, "missing tool name"))
+                }
+                let args_opt = match msg.get("params") {
+                    Option.Some(p) => p.get("arguments"),
+                    Option.None => Option.None,
+                }
+                let call_res = match args_opt {
+                    Option.Some(a) => self.call(name.as_str(), &a),
+                    Option.None => {
+                        let empty_doc = json.Document.parse(r#"{}"#).unwrap()
+                        self.call(name.as_str(), empty_doc.root())
+                    }
+                }
+                match call_res {
+                    Option.None => rpc_error(id, INVALID_PARAMS, "unknown tool: {name}"),
+                    Option.Some(Result.Ok(value)) => {
+                        let mut item = JsonVal.obj()
+                        item.set("type", JsonVal.str_val("text"))
+                        item.set("text", JsonVal.string(value.to_compact()))
+                        let mut content = JsonVal.arr()
+                        content.push(item)
+                        let mut res = JsonVal.obj()
+                        res.set("content", content)
+                        res.set("isError", JsonVal.bool_val(false))
+                        rpc_result(id, res)
+                    }
+                    Option.Some(Result.Err(err)) => {
+                        let mut item = JsonVal.obj()
+                        item.set("type", JsonVal.str_val("text"))
+                        item.set("text", JsonVal.str_val(err.msg.as_str()))
+                        let mut content = JsonVal.arr()
+                        content.push(item)
+                        let mut res = JsonVal.obj()
+                        res.set("content", content)
+                        res.set("isError", JsonVal.bool_val(true))
+                        rpc_result(id, res)
+                    }
+                }
+            }
+            _ => rpc_error(id, METHOD_NOT_FOUND, "method not found: {method}"),
+        }
+        Option.Some(reply)
+    }
+
+    priv fn tool_list(&self): JsonVal {
+        let mut tools = JsonVal.arr()
+
+        // 1. scan_path
+        {
+            let mut props = JsonVal.obj()
+            props.set("path", path_schema())
+            props.set("limit", limit_schema(50))
+            props.set("exclude", string_array_schema("Names or globs to skip, e.g. node_modules or *.tmp"))
+            props.set("follow_junctions", bool_schema(false, ""))
+            props.set("skip_hidden", bool_schema(false, "Skip hidden and system entries"))
+            props.set(
+                "skip_windows",
+                bool_schema(false, "Skip the Windows folder (%SystemRoot%) for a faster system-drive scan"),
+            )
+            props.set(
+                "mft",
+                bool_schema(
+                    true,
+                    "Read the NTFS Master File Table directly (much faster; needs administrator rights, otherwise a normal scan runs). Pass false to always walk the folders",
+                ),
+            )
+            props.set(
+                "streams",
+                bool_schema(
+                    false,
+                    "Measure NTFS alternate data streams, reported per folder as an <Alternate streams> item of kind streams (free with mft, slower otherwise)",
+                ),
+            )
+            let mut threads = JsonVal.obj()
+            threads.set("type", JsonVal.str_val("integer"))
+            threads.set("minimum", JsonVal.uint(1))
+            threads.set("maximum", JsonVal.uint(64))
+            props.set("threads", threads)
+            tools.push(
+                tool_def(
+                    "scan_path",
+                    "Scan a folder or drive and cache the result. Returns the totals and the largest entries directly inside it. Rescans if the folder was scanned before.",
+                    props,
+                    ["path"][0..1],
+                    read_only_annotations(),
+                ),
+            )
+        }
+
+        // 2. get_children
+        {
+            let mut props = JsonVal.obj()
+            props.set("path", path_schema())
+            props.set("limit", limit_schema(50))
+            props.set("include_files", bool_schema(true, ""))
+            tools.push(
+                tool_def(
+                    "get_children",
+                    "List the entries directly inside a scanned folder, largest first.",
+                    props,
+                    ["path"][0..1],
+                    read_only_annotations(),
+                ),
+            )
+        }
+
+        // 3. largest_files
+        {
+            let mut props = JsonVal.obj()
+            props.set("path", path_schema())
+            props.set("limit", limit_schema(20))
+            props.set(
+                "query",
+                str_default_schema(
+                    "",
+                    "Name substring, or a glob when it contains * or ? (matched against the whole name)",
+                ),
+            )
+            props.set(
+                "min_size",
+                size_schema("Only files at least this large: bytes, or a size such as 500MB or 1.5 GB (binary units)"),
+            )
+            props.set(
+                "extension",
+                ext_schema("Only files with one of these extensions, e.g. .iso or [\".iso\", \".img\"]"),
+            )
+            props.set(
+                "newer_than",
+                str_schema("Only files modified on/after this date (2026-01-01) or within this age (30d, 6m, 1y)"),
+            )
+            props.set("older_than", str_schema("Only files modified on/before this date or older than this age"))
+            tools.push(
+                tool_def(
+                    "largest_files",
+                    "The largest files anywhere under a folder, largest first. Hard links are counted once. Optional filters choose which files are ranked.",
+                    props,
+                    ["path"][0..1],
+                    read_only_annotations(),
+                ),
+            )
+        }
+
+        // 4. search
+        {
+            let mut props = JsonVal.obj()
+            props.set("path", path_schema())
+            props.set("query", str_default_schema("", ""))
+            props.set("min_size", size_schema("Bytes, or a size such as 500MB or 1.5 GB (binary units)"))
+            props.set(
+                "extension",
+                ext_schema("Only files with one of these extensions, e.g. .iso or [\".iso\", \".img\"]"),
+            )
+            props.set(
+                "newer_than",
+                str_schema("Only entries modified on/after this date (2026-01-01) or within this age (30d, 6m, 1y)"),
+            )
+            props.set("older_than", str_schema("Only entries modified on/before this date or older than this age"))
+            let mut type_p = JsonVal.obj()
+            type_p.set("type", JsonVal.str_val("string"))
+            let mut type_enum = JsonVal.arr()
+            type_enum.push(JsonVal.str_val("any"))
+            type_enum.push(JsonVal.str_val("file"))
+            type_enum.push(JsonVal.str_val("dir"))
+            type_p.set("enum", type_enum)
+            type_p.set("default", JsonVal.str_val("any"))
+            props.set("type", type_p)
+            props.set("limit", limit_schema(50))
+            tools.push(
+                tool_def(
+                    "search",
+                    "Find files and folders under a folder by name. `query` is a case-insensitive substring, or a glob when it contains * or ? (matched against the whole name). Results are largest first.",
+                    props,
+                    ["path"][0..1],
+                    read_only_annotations(),
+                ),
+            )
+        }
+
+        // 5. path_info
+        {
+            let mut props = JsonVal.obj()
+            props.set("path", path_schema())
+            tools.push(
+                tool_def(
+                    "path_info",
+                    "Size, item counts and last change of one file or folder, plus its share of its parent and of the scan.",
+                    props,
+                    ["path"][0..1],
+                    read_only_annotations(),
+                ),
+            )
+        }
+
+        // 6. find_duplicates
+        {
+            let mut props = JsonVal.obj()
+            props.set("path", path_schema())
+            let about = "Smallest file to hash in bytes, or a size such as 500MB or 1 GiB (default: 1 MB). Zero-byte files are skipped."
+            let min_sz = size_schema(about, Option.Some(duplicates.DEFAULT_MIN_SIZE))
+            props.set("min_size", min_sz)
+            props.set("extensions", string_array_schema("Only files with one of these extensions, e.g. [\".mp4\"]"))
+            props.set("limit", limit_schema(100))
+            tools.push(
+                tool_def(
+                    "find_duplicates",
+                    "Groups of byte-identical files under a folder, largest waste first. Reuses the cached scan for size grouping; only files that can still match are hashed.",
+                    props,
+                    ["path"][0..1],
+                    read_only_annotations(),
+                ),
+            )
+        }
+
+        // 7. compare_scans
+        {
+            let mut props = JsonVal.obj()
+            props.set(
+                "old",
+                str_schema(
+                    "Root of a scan cached in this session, or a saved scan file (fastdir.scan JSON or binary .fdscan)",
+                ),
+            )
+            props.set(
+                "new",
+                str_schema("Folder or drive to scan now, or a saved scan file (fastdir.scan JSON or binary .fdscan)"),
+            )
+            props.set(
+                "min_change",
+                size_schema("Hide changes smaller than this: bytes, or a size such as 20GB (binary units)"),
+            )
+            let mut md = JsonVal.obj()
+            md.set("type", JsonVal.str_val("integer"))
+            md.set("minimum", JsonVal.uint(0))
+            md.set(
+                "description",
+                JsonVal.str_val("Only entries up to this many levels below the root (0 = the root row)"),
+            )
+            props.set("max_depth", md)
+            props.set("limit", limit_schema(50))
+            tools.push(
+                tool_def(
+                    "compare_scans",
+                    "Show what changed between two scans of the same folder: added, removed, grown and shrunk paths with their old and new sizes, largest absolute change first. `old` is a cached scan root or a saved scan file (JSON or binary .fdscan); `new` is a saved scan file or a folder to scan now.",
+                    props,
+                    ["old", "new"][0..2],
+                    read_only_annotations(),
+                ),
+            )
+        }
+
+        // 8. export_scan
+        {
+            let mut props = JsonVal.obj()
+            props.set("path", path_schema())
+            props.set("output", str_schema("File to write"))
+            let mut fmt_p = JsonVal.obj()
+            fmt_p.set("type", JsonVal.str_val("string"))
+            let mut fmt_enum = JsonVal.arr()
+            fmt_enum.push(JsonVal.str_val("json"))
+            fmt_enum.push(JsonVal.str_val("csv"))
+            fmt_enum.push(JsonVal.str_val("bin"))
+            fmt_enum.push(JsonVal.str_val("html"))
+            fmt_p.set("enum", fmt_enum)
+            fmt_p.set("default", JsonVal.str_val("json"))
+            props.set("format", fmt_p)
+            let mut md = JsonVal.obj()
+            md.set("type", JsonVal.str_val("integer"))
+            md.set("minimum", JsonVal.uint(0))
+            props.set("max_depth", md)
+            props.set("include_files", bool_schema(true, ""))
+            let mut ann = JsonVal.obj()
+            ann.set("readOnlyHint", JsonVal.bool_val(false))
+            ann.set("destructiveHint", JsonVal.bool_val(false))
+            ann.set("openWorldHint", JsonVal.bool_val(false))
+            tools.push(
+                tool_def(
+                    "export_scan",
+                    "Write a scanned folder (or a subfolder) to a JSON (fastdir.scan schema), CSV or compact binary (.fdscan) file, or to one self-contained HTML report with a summary, treemap, largest files and folder tree. The binary format keeps hard-link markers and loads faster.",
+                    props,
+                    ["path", "output"][0..2],
+                    ann,
+                ),
+            )
+        }
+
+        if self.allow_destructive {
+            // 9. recycle_path
+            let mut props1 = JsonVal.obj()
+            props1.set("path", path_schema())
+            tools.push(
+                tool_def(
+                    "recycle_path",
+                    "Move a file or folder to the Recycle Bin / trash. The cached scan is updated.",
+                    props1,
+                    ["path"][0..1],
+                    destructive_annotations(),
+                ),
+            )
+
+            // 10. delete_path
+            let mut props2 = JsonVal.obj()
+            props2.set("path", path_schema())
+            let mut conf = JsonVal.obj()
+            conf.set("type", JsonVal.str_val("boolean"))
+            props2.set("confirm", conf)
+            tools.push(
+                tool_def(
+                    "delete_path",
+                    "Permanently delete a file or folder (cannot be undone). Requires confirm: true.",
+                    props2,
+                    ["path", "confirm"][0..2],
+                    destructive_annotations(),
+                ),
+            )
+        }
+        tools
+    }
+
+    /// Dispatch a tool; `None` when `name` is not offered.
+    priv fn call(&mut self, name: str, args: &json.Value): Option<Result<JsonVal, ToolError>> {
+        match name {
+            "scan_path" => Option.Some(self.scan_path(args)),
+            "get_children" => Option.Some(self.get_children(args)),
+            "largest_files" => Option.Some(self.largest_files(args)),
+            "search" => Option.Some(self.search(args)),
+            "path_info" => Option.Some(self.path_info(args)),
+            "find_duplicates" => Option.Some(self.find_duplicates(args)),
+            "compare_scans" => Option.Some(self.compare_scans(args)),
+            "export_scan" => Option.Some(self.export_scan(args)),
+            "recycle_path" => {
+                if self.allow_destructive {
+                    Option.Some(self.remove_path(args, false))
+                } else {
+                    Option.None
+                }
+            }
+            "delete_path" => {
+                if self.allow_destructive {
+                    let confirmed = match args.get("confirm") {
+                        Option.Some(v) => v.as_bool() == Option.Some(true),
+                        Option.None => false,
+                    }
+                    if !confirmed {
+                        Option.Some(tool_err("delete_path permanently deletes; pass confirm: true to proceed"))
+                    } else {
+                        Option.Some(self.remove_path(args, true))
+                    }
+                } else {
+                    Option.None
+                }
+            }
+            _ => Option.None,
+        }
+    }
+
+    // --- scans and lookup ---------------------------------------------------
+
+    priv fn scan(&mut self, p: &Path, options: &ScanOptions): Result<usize, ToolError> {
+        let scanned = scan_folder(p, options)?
+        let root = scanned.meta.root.clone()
+        self.scans.retain(|s: &Scanned|: bool { !same_path(&s.meta.root, &root) })
+        if self.scans.len() >= MAX_CACHED_SCANS {
+            let _ = self.scans.remove(0)
+        }
+        self.scans.push(scanned)
+        Result.Ok(self.scans.len() - 1)
+    }
+
+    /// The cached scan holding `path` (deepest root wins) and the node's
+    /// index path in it, scanning `path` first when no scan covers it.
+    priv fn locate(&mut self, p: &Path): Result<(usize, NodePath, bool), ToolError> {
+        let target_p = absolute(p)?
+        if let Option.Some((i, node)) = self.find_cached(&target_p) {
+            // Mark as most recently used.
+            let s = self.scans.remove(i)
+            self.scans.push(s)
+            return Result.Ok((self.scans.len() - 1, node, false))
+        }
+        if let Result.Ok(meta) = fs.metadata(target_p.as_str()) {
+            if meta.is_file() {
+                return tool_err(
+                    "{target_p.as_str()} is not inside a scanned folder; call scan_path on its folder first",
+                )
+            }
+        }
+        let defaults = self.scan_defaults.clone()
+        let i = self.scan(&target_p, &defaults)?
+        Result.Ok((i, NodePath.new(), true))
+    }
+
+    priv fn find_cached(&self, target_p: &Path): Option<(usize, NodePath)> {
+        let mut best_idx: usize = 0
+        let mut best_node = NodePath.new()
+        let mut best_depth: usize = 0
+        let mut found = false
+        for (i, s) in self.scans.iter().enumerate() {
+            if let Option.Some(node) = find_in(&s.tree, target_p) {
+                let depth = s.meta.root.components().len()
+                if !found || depth > best_depth {
+                    found = true
+                    best_idx = i
+                    best_node = node
+                    best_depth = depth
+                }
+            }
+        }
+        if found {
+            Option.Some((best_idx, best_node))
+        } else {
+            Option.None
+        }
+    }
+
+    // --- tools --------------------------------------------------------------
+
+    priv fn scan_path(&mut self, args_val: &json.Value): Result<JsonVal, ToolError> {
+        let p = arg_path(args_val)?
+        let limit = arg_limit(args_val, 50)?
+        let threads: Option<usize> = match args_val.get("threads") {
+            Option.None => Option.None,
+            Option.Some(v) => {
+                if v.is_null() {
+                    Option.None
+                } else {
+                    match opt_json_u64(&v) {
+                        Option.Some(n) => {
+                            if n >= 1 && n <= 64 {
+                                Option.Some(n as usize)
+                            } else {
+                                return tool_err("threads must be between 1 and 64")
+                            }
+                        }
+                        Option.None => return tool_err("threads must be between 1 and 64"),
+                    }
+                }
+            }
+        }
+        let mut exclude = List<String>.new()
+        match args_val.get("exclude") {
+            Option.None => {}
+            Option.Some(v) => {
+                if !v.is_null() {
+                    match v.as_array() {
+                        Option.Some(items) => {
+                            for item in items {
+                                match item.as_str() {
+                                    Option.Some(s) => exclude.push(s.to_string()),
+                                    Option.None => return tool_err("exclude must be a list of strings"),
+                                }
+                            }
+                        }
+                        Option.None => return tool_err("exclude must be a list of strings"),
+                    }
+                }
+            }
+        }
+        let explicit = ScanOptions {
+            excluded_globs: exclude,
+            skip_hidden_system: arg_bool(args_val, "skip_hidden", false)?,
+            follow_junctions: arg_bool(args_val, "follow_junctions", false)?,
+            cross_volumes: false,
+            threads: threads,
+            collect_owners: false,
+            skip_windows_dir: arg_bool(args_val, "skip_windows", false)?,
+            use_mft: true,
+            count_streams: arg_bool(args_val, "streams", false)?,
+        }
+        let options = config.layer(&self.scan_defaults, &explicit, arg_opt_bool(args_val, "mft")?)
+        let i = self.scan(&p, &options)?
+        let s = &self.scans[i]
+        let empty: [u32; 0] = []
+        let mut out = children_reply(&s.tree, empty[0..0], limit, true)
+        add_meta(&mut out, &s.meta)
+        Result.Ok(out)
+    }
+
+    priv fn get_children(&mut self, args_val: &json.Value): Result<JsonVal, ToolError> {
+        let p = arg_path(args_val)?
+        let limit = arg_limit(args_val, 50)?
+        let include_files = arg_bool(args_val, "include_files", true)?
+        let (i, node, scanned) = self.locate(&p)?
+        let s = &self.scans[i]
+        let is_dir = match s.tree.get(node.as_slice()) {
+            Option.Some(n) => n.is_dir(),
+            Option.None => false,
+        }
+        if !is_dir {
+            return tool_err("{p.as_str()} is a file, not a folder")
+        }
+        let mut out = children_reply(&s.tree, node.as_slice(), limit, include_files)
+        out.set("scanned_now", JsonVal.bool_val(scanned))
+        Result.Ok(out)
+    }
+
+    priv fn largest_files(&mut self, args_val: &json.Value): Result<JsonVal, ToolError> {
+        let p = arg_path(args_val)?
+        let limit = arg_limit(args_val, 20)?
+        let filter = mcp_filter(args_val)?
+        let (i, node, scanned) = self.locate(&p)?
+        let s = &self.scans[i]
+        let files = s.tree.top_files_in_where(node.as_slice(), limit, |n: &Node, name: str, ext: Option<str>|: bool {
+            filter.matches(name, n, ext)
+        })
+        let mut arr = JsonVal.arr()
+        for f in files.iter() {
+            arr.push(schema.file_entry(&s.tree, &f))
+        }
+        let fp = s.tree.fs_path(node.as_slice()) orelse Path.new("")
+        let mut out = JsonVal.obj()
+        out.set("path", JsonVal.str_val(fp.as_str()))
+        out.set("scanned_now", JsonVal.bool_val(scanned))
+        out.set("files", arr)
+        Result.Ok(out)
+    }
+
+    priv fn search(&mut self, args_val: &json.Value): Result<JsonVal, ToolError> {
+        let p = arg_path(args_val)?
+        let limit = arg_limit(args_val, 50)?
+        let filter = mcp_filter(args_val)?
+        let kind: Option<NodeKind> = match arg_str(args_val, "type")? {
+            Option.None => Option.None,
+            Option.Some(t) => match t.as_str() {
+                "any" => Option.None,
+                "file" => Option.Some(NodeKind.File),
+                "dir" => Option.Some(NodeKind.Dir),
+                other => return tool_err("type must be any, file or dir, got {other}"),
+            }
+        }
+        let (i, node, scanned) = self.locate(&p)?
+        let tree = &self.scans[i].tree
+        let (total, hits) = search_tree(tree, node.as_slice(), &filter, kind, limit)
+        let mut results = JsonVal.arr()
+        for hp in hits.iter() {
+            if let Option.Some(n) = tree.get(hp.as_slice()) {
+                let fp = tree.fs_path(hp.as_slice()) orelse Path.new("")
+                results.push(entry_summary(tree, n, &fp, tree.owner_at(hp.as_slice())))
+            }
+        }
+        let root_fp = tree.fs_path(node.as_slice()) orelse Path.new("")
+        let mut out = JsonVal.obj()
+        out.set("path", JsonVal.str_val(root_fp.as_str()))
+        out.set("scanned_now", JsonVal.bool_val(scanned))
+        out.set("total_matches", JsonVal.uint(total))
+        out.set("results", results)
+        Result.Ok(out)
+    }
+
+    priv fn path_info(&mut self, args_val: &json.Value): Result<JsonVal, ToolError> {
+        let p = arg_path(args_val)?
+        let (i, node_path, scanned) = self.locate(&p)?
+        let s = &self.scans[i]
+        let tree = &s.tree
+        let node = tree.get(node_path.as_slice()).unwrap()
+        let fp = tree.fs_path(node_path.as_slice()) orelse Path.new("")
+        let mut out = entry_summary(tree, node, &fp, tree.owner_at(node_path.as_slice()))
+        if !node_path.is_empty() {
+            let parent_slice = node_path[0..(node_path.len() - 1)]
+            if let Option.Some(parent) = tree.get(parent_slice) {
+                out.set("percent_of_parent", JsonVal.float(share_pct(node.size, parent.size)))
+            }
+        }
+        out.set("percent_of_scan", JsonVal.float(share_pct(node.size, tree.root().size)))
+        out.set("scan_root", JsonVal.str_val(s.meta.root.as_str()))
+        out.set("scanned_at", JsonVal.str_val(s.meta.scanned_at.as_str()))
+        out.set("scanned_now", JsonVal.bool_val(scanned))
+        if node.is_dir() {
+            out.set("direct_children", JsonVal.uint(tree.children(node).len() as u64))
+        }
+        Result.Ok(out)
+    }
+
+    priv fn compare_scans(&mut self, args_val: &json.Value): Result<JsonVal, ToolError> {
+        let old_arg = arg_named_path(args_val, "old")?
+        let new_arg = arg_named_path(args_val, "new")?
+        let min_change = arg_size(args_val, "min_change")?
+        let max_depth: Option<usize> = match args_val.get("max_depth") {
+            Option.None => Option.None,
+            Option.Some(v) => {
+                if v.is_null() {
+                    Option.None
+                } else {
+                    match opt_json_u64(&v) {
+                        Option.Some(n) => Option.Some(n as usize),
+                        Option.None => return tool_err("max_depth must be a whole number"),
+                    }
+                }
+            }
+        }
+        let limit = arg_limit(args_val, 50)?
+        let old = self.load_old_side(&old_arg)?
+        let new = self.load_new_side(&new_arg)?
+        let old_tree = old.tree(self.scans.as_slice())
+        let new_tree = new.tree(self.scans.as_slice())
+        let d = core_diff.build(old_tree, new_tree)
+        let old_side = old.side()
+        let new_side = new.side()
+        let doc = diff_doc.document(&d, new_tree, &old_side, &new_side, min_change, max_depth, Option.Some(limit))
+        Result.Ok(doc.to_json())
+    }
+
+    /// `old` is a saved scan file or a cached scan root; a folder that is not
+    /// cached yet is scanned once and kept, so later calls can reuse it.
+    priv fn load_old_side(&mut self, p: &Path): Result<Side, ToolError> {
+        let abs = absolute(p)?
+        let meta = match fs.metadata(abs.as_str()) {
+            Result.Ok(m) => m,
+            Result.Err(e) => return tool_err("{abs.as_str()}: {io_text(&e)}"),
+        }
+        if meta.is_file() {
+            return load_saved_side(&abs)
+        }
+        if !meta.is_dir() {
+            return tool_err("{abs.as_str()}: not a file or folder")
+        }
+        let mut found_idx: Option<usize> = Option.None
+        for (i, s) in self.scans.iter().enumerate() {
+            if same_path(&s.meta.root, &abs) {
+                found_idx = Option.Some(i)
+            }
+        }
+        let idx = match found_idx {
+            Option.Some(i) => {
+                let s = self.scans.remove(i)
+                self.scans.push(s)
+                self.scans.len() - 1
+            }
+            Option.None => {
+                let defaults = self.scan_defaults.clone()
+                self.scan(&abs, &defaults)?
+            }
+        }
+        let s = &self.scans[idx]
+        Result.Ok(
+            Side.Cached(
+                s.meta.root.clone(),
+                diff_doc.DiffSide.new(s.meta.root.as_str(), Option.Some(s.meta.scanned_at.clone())),
+            ),
+        )
+    }
+
+    /// `new` is a saved scan file or a folder scanned now. A folder is not
+    /// cached, so the baseline cached under the same root stays intact.
+    priv fn load_new_side(&mut self, p: &Path): Result<Side, ToolError> {
+        let abs = absolute(p)?
+        let meta = match fs.metadata(abs.as_str()) {
+            Result.Ok(m) => m,
+            Result.Err(e) => return tool_err("{abs.as_str()}: {io_text(&e)}"),
+        }
+        if meta.is_file() {
+            return load_saved_side(&abs)
+        }
+        if !meta.is_dir() {
+            return tool_err("{abs.as_str()}: not a file or folder")
+        }
+        let scanned = scan_folder(&abs, &self.scan_defaults)?
+        let side = diff_doc.DiffSide.new(scanned.meta.root.as_str(), Option.Some(scanned.meta.scanned_at.clone()))
+        Result.Ok(Side.Local(Heap.new(scanned.tree), side))
+    }
+
+    priv fn find_duplicates(&mut self, args_val: &json.Value): Result<JsonVal, ToolError> {
+        let p = arg_path(args_val)?
+        let min_size: u64 = match args_val.get("min_size") {
+            Option.None => duplicates.DEFAULT_MIN_SIZE,
+            Option.Some(v) => {
+                if v.is_null() {
+                    duplicates.DEFAULT_MIN_SIZE
+                } else if let Option.Some(num) = v.as_number() {
+                    match num.as_u64() {
+                        Option.Some(n) => n,
+                        Option.None => return tool_err("min_size must be a whole number of bytes"),
+                    }
+                } else if let Option.Some(s) = v.as_str() {
+                    match parse_size(s) {
+                        Option.Some(n) => n,
+                        Option.None => {
+                            return tool_err(
+                                "min_size expects a number of bytes or a size such as 500MB, got \"{s}\"",
+                            )
+                        }
+                    }
+                } else {
+                    return tool_err("min_size must be a number of bytes or a size string")
+                }
+            }
+        }
+        let mut extensions = List<String>.new()
+        match args_val.get("extensions") {
+            Option.None => {}
+            Option.Some(v) => {
+                if !v.is_null() {
+                    if let Option.Some(one) = v.as_str() {
+                        extensions.push(one.to_string())
+                    } else if let Option.Some(items) = v.as_array() {
+                        for item in items {
+                            match item.as_str() {
+                                Option.Some(s) => extensions.push(s.to_string()),
+                                Option.None => return tool_err("extensions must be a list of strings"),
+                            }
+                        }
+                    } else {
+                        return tool_err("extensions must be a list of strings")
+                    }
+                }
+            }
+        }
+        let limit = arg_limit(args_val, 100)?
+        let (i, node, scanned) = self.locate(&p)?
+        let s = &self.scans[i]
+        let is_dir = match s.tree.get(node.as_slice()) {
+            Option.Some(n) => n.is_dir(),
+            Option.None => false,
+        }
+        if !is_dir {
+            return tool_err("{p.as_str()} is a file, not a folder")
+        }
+        let options = DuplicateOptions {
+            min_size: min_size,
+            extensions: extensions,
+            limit: Option.Some(limit),
+            threads: Option.None,
+        }
+        let report = duplicates.find(&s.tree, node.as_slice(), &options, Shared.new(DuplicateProgress.default()))
+        let mut groups = JsonVal.arr()
+        for group in report.groups.iter() {
+            let mut files = JsonVal.arr()
+            for file in group.files.iter() {
+                let mut fv = JsonVal.obj()
+                fv.set("path", JsonVal.str_val(file.path.as_str()))
+                fv.set("modified", JsonVal.opt_str(schema.iso_time(file.modified)))
+                files.push(fv)
+            }
+            let mut gv = JsonVal.obj()
+            gv.set("size", JsonVal.uint(group.size))
+            gv.set("hash", JsonVal.str_val(group.hash.as_str()))
+            gv.set("wasted", JsonVal.uint(group.wasted()))
+            gv.set("files", files)
+            groups.push(gv)
+        }
+        let fp = s.tree.fs_path(node.as_slice()) orelse Path.new("")
+        let mut out = JsonVal.obj()
+        out.set("path", JsonVal.str_val(fp.as_str()))
+        out.set("scanned_now", JsonVal.bool_val(scanned))
+        out.set("min_size", JsonVal.uint(min_size))
+        out.set("limit", JsonVal.uint(limit as u64))
+        out.set("candidates", JsonVal.uint(report.candidates))
+        out.set("total_groups", JsonVal.uint(report.total_groups as u64))
+        out.set("total_wasted", JsonVal.uint(report.total_wasted))
+        out.set("hashed_bytes", JsonVal.uint(report.bytes_hashed))
+        out.set("hash_errors", JsonVal.uint(report.hash_errors))
+        out.set("elapsed_ms", JsonVal.uint(report.elapsed.as_millis() as u64))
+        out.set("groups", groups)
+        Result.Ok(out)
+    }
+
+    priv fn export_scan(&mut self, args_val: &json.Value): Result<JsonVal, ToolError> {
+        let p = arg_path(args_val)?
+        let Option.Some(output_str) = arg_str(args_val, "output")? else {
+            return tool_err("missing output file")
+        }
+        let fmt = arg_str(args_val, "format")? orelse String.from("json")
+        let max_depth: Option<usize> = match args_val.get("max_depth") {
+            Option.None => Option.None,
+            Option.Some(v) => {
+                if v.is_null() {
+                    Option.None
+                } else {
+                    match opt_json_u64(&v) {
+                        Option.Some(n) => Option.Some(n as usize),
+                        Option.None => return tool_err("max_depth must be a whole number"),
+                    }
+                }
+            }
+        }
+        let include_files = arg_bool(args_val, "include_files", true)?
+        let (i, node, scanned) = self.locate(&p)?
+        let s = &self.scans[i]
+        let is_dir = match s.tree.get(node.as_slice()) {
+            Option.Some(n) => n.is_dir(),
+            Option.None => false,
+        }
+        if !is_dir {
+            return tool_err("{p.as_str()} is a file, not a folder")
+        }
+        let output = Path.new(output_str)
+        let file = match fs.File.create(output.as_str()) {
+            Result.Ok(f) => f,
+            Result.Err(e) => return tool_err("{output.as_str()}: {io_text(&e)}"),
+        }
+        let mut w = BufWriter.new(file)
+        let write_res: Result<(), String> = match fmt.as_str() {
+            "json" => {
+                let shape = TreeShape { max_depth: max_depth, include_files: include_files }
+                match write_scan_json(&mut w, &s.meta, &s.tree, node.as_slice(), shape, Option.None, false) {
+                    Result.Ok(()) => Result.Ok(()),
+                    Result.Err(e) => Result.Err("{io_text(&e)}"),
+                }
+            }
+            "csv" => {
+                let opts = ExportOptions { max_depth: max_depth, include_files: include_files }
+                match export_csv(&s.tree, node.as_slice(), &opts, &mut w) {
+                    Result.Ok(_) => Result.Ok(()),
+                    Result.Err(e) => Result.Err("{e}"),
+                }
+            }
+            "html" => {
+                let mut opts = ReportOptions.default()
+                opts.max_depth = max_depth
+                opts.include_files = include_files
+                match export_html(&s.tree, node.as_slice(), &opts, &mut w) {
+                    Result.Ok(_) => Result.Ok(()),
+                    Result.Err(e) => Result.Err("{e}"),
+                }
+            }
+            "bin" | "binary" | "fdscan" => {
+                let opts = ExportOptions { max_depth: max_depth, include_files: include_files }
+                let ts = schema.parse_iso(s.meta.scanned_at.as_str()) orelse 0
+                match scanfile.export_binary(&s.tree, node.as_slice(), &opts, ts, &mut w) {
+                    Result.Ok(_) => Result.Ok(()),
+                    Result.Err(e) => Result.Err("{e}"),
+                }
+            }
+            other => return tool_err("format must be json, csv, bin or html, got {other}"),
+        }
+        if let Result.Err(e) = write_res {
+            return tool_err("{output.as_str()}: {e}")
+        }
+        if let Result.Err(e) = w.flush() {
+            return tool_err("{output.as_str()}: {io_text(&e)}")
+        }
+        let abs_out = match make_absolute(&output) {
+            Result.Ok(a) => a,
+            Result.Err(_) => output,
+        }
+        let fp = s.tree.fs_path(node.as_slice()) orelse Path.new("")
+        let mut out = JsonVal.obj()
+        out.set("path", JsonVal.str_val(fp.as_str()))
+        out.set("output", JsonVal.str_val(abs_out.as_str()))
+        out.set("format", JsonVal.str_val(fmt.as_str()))
+        out.set("scanned_now", JsonVal.bool_val(scanned))
+        Result.Ok(out)
+    }
+
+    priv fn remove_path(&mut self, args_val: &json.Value, permanent: bool): Result<JsonVal, ToolError> {
+        let raw_p = arg_path(args_val)?
+        let p = absolute(&raw_p)?
+        if p.parent().is_none() {
+            return tool_err("refusing to remove a drive or file-system root")
+        }
+        if let Result.Err(e) = fs.metadata(p.as_str()) {
+            return tool_err("{p.as_str()}: {io_text(&e)}")
+        }
+        let freed: Option<u64> = match self.find_cached(&p) {
+            Option.Some((i, node)) => match self.scans[i].tree.get(node.as_slice()) {
+                Option.Some(n) => Option.Some(n.size),
+                Option.None => Option.None,
+            }
+            Option.None => Option.None,
+        }
+        if let Result.Err(e) = fsops.delete(p.as_str(), permanent) {
+            return tool_err("{p.as_str()}: {e}")
+        }
+        // Keep every cached scan in step: drop scans rooted at or below the
+        // removed path, and remove the node from scans containing it.
+        self.scans.retain(|s: &Scanned|: bool { !path_starts_with(&s.meta.root, &p) && !same_path(&s.meta.root, &p) })
+        for i in 0..self.scans.len() {
+            let found = find_in(&self.scans[i].tree, &p)
+            if let Option.Some(node) = found {
+                if !node.is_empty() {
+                    let _ = self.scans[i].tree.remove(node.as_slice())
+                }
+            }
+        }
+        let mut out = JsonVal.obj()
+        out.set("path", JsonVal.str_val(p.as_str()))
+        out.set("action", JsonVal.str_val(if permanent { "deleted" } else { "recycled" }))
+        out.set("freed_bytes", JsonVal.opt_u64(freed))
+        Result.Ok(out)
+    }
+}
+
+priv fn share_pct(part: u64, whole: u64): f64 {
+    if whole == 0 {
+        0.0
+    } else {
+        let pct = (part as f64) / (whole as f64) * 10000.0
+        pct.round() / 100.0
+    }
+}
+
+priv fn path_schema(): JsonVal {
+    let mut o = JsonVal.obj()
+    o.set("type", JsonVal.str_val("string"))
+    o.set("description", JsonVal.str_val("Absolute path of a folder, drive (e.g. C:\\) or file"))
+    o
+}
+
+priv fn limit_schema(default_val: usize): JsonVal {
+    let mut o = JsonVal.obj()
+    o.set("type", JsonVal.str_val("integer"))
+    o.set("minimum", JsonVal.uint(1))
+    o.set("maximum", JsonVal.uint(MAX_LIMIT as u64))
+    o.set("default", JsonVal.uint(default_val as u64))
+    o
+}
+
+priv fn bool_schema(default_val: bool, desc: str): JsonVal {
+    let mut o = JsonVal.obj()
+    o.set("type", JsonVal.str_val("boolean"))
+    o.set("default", JsonVal.bool_val(default_val))
+    if !desc.is_empty() {
+        o.set("description", JsonVal.str_val(desc))
+    }
+    o
+}
+
+priv fn str_schema(desc: str): JsonVal {
+    let mut o = JsonVal.obj()
+    o.set("type", JsonVal.str_val("string"))
+    if !desc.is_empty() {
+        o.set("description", JsonVal.str_val(desc))
+    }
+    o
+}
+
+priv fn str_default_schema(default_val: str, desc: str): JsonVal {
+    let mut o = JsonVal.obj()
+    o.set("type", JsonVal.str_val("string"))
+    o.set("default", JsonVal.str_val(default_val))
+    if !desc.is_empty() {
+        o.set("description", JsonVal.str_val(desc))
+    }
+    o
+}
+
+priv fn string_array_schema(desc: str): JsonVal {
+    let mut items = JsonVal.obj()
+    items.set("type", JsonVal.str_val("string"))
+    let mut o = JsonVal.obj()
+    o.set("type", JsonVal.str_val("array"))
+    o.set("items", items)
+    if !desc.is_empty() {
+        o.set("description", JsonVal.str_val(desc))
+    }
+    o
+}
+
+priv fn size_schema(desc: str, fallback: Option<u64> = Option.None): JsonVal {
+    let mut t = JsonVal.arr()
+    t.push(JsonVal.str_val("string"))
+    t.push(JsonVal.str_val("integer"))
+    let mut o = JsonVal.obj()
+    o.set("type", t)
+    if let Option.Some(v) = fallback {
+        o.set("default", JsonVal.uint(v))
+    }
+    o.set("description", JsonVal.str_val(desc))
+    o
+}
+
+priv fn ext_schema(desc: str): JsonVal {
+    let mut t = JsonVal.arr()
+    t.push(JsonVal.str_val("string"))
+    t.push(JsonVal.str_val("array"))
+    let mut items = JsonVal.obj()
+    items.set("type", JsonVal.str_val("string"))
+    let mut o = JsonVal.obj()
+    o.set("type", t)
+    o.set("items", items)
+    o.set("description", JsonVal.str_val(desc))
+    o
+}
+
+priv fn read_only_annotations(): JsonVal {
+    let mut o = JsonVal.obj()
+    o.set("readOnlyHint", JsonVal.bool_val(true))
+    o.set("openWorldHint", JsonVal.bool_val(false))
+    o
+}
+
+priv fn destructive_annotations(): JsonVal {
+    let mut o = JsonVal.obj()
+    o.set("readOnlyHint", JsonVal.bool_val(false))
+    o.set("destructiveHint", JsonVal.bool_val(true))
+    o.set("idempotentHint", JsonVal.bool_val(false))
+    o.set("openWorldHint", JsonVal.bool_val(false))
+    o
+}
+
+priv fn tool_def(name: str, desc: str, props: JsonVal, required: [str], annotations: JsonVal): JsonVal {
+    let mut req = JsonVal.arr()
+    for r in required {
+        req.push(JsonVal.str_val(r))
+    }
+    let mut schema_obj = JsonVal.obj()
+    schema_obj.set("type", JsonVal.str_val("object"))
+    schema_obj.set("properties", props)
+    schema_obj.set("required", req)
+
+    let mut t = JsonVal.obj()
+    t.set("name", JsonVal.str_val(name))
+    t.set("description", JsonVal.str_val(desc))
+    t.set("inputSchema", schema_obj)
+    t.set("annotations", annotations)
+    t
+}
+
+/// One side of a `compare_scans` comparison: a tree held here, or a tree in
+/// the server's scan cache (found by root when the diff is built).
+priv enum Side {
+    Local(Heap<Tree>, diff_doc.DiffSide),
+    Cached(Path, diff_doc.DiffSide),
+}
+
+Side {
+    fn side(&self): diff_doc.DiffSide {
+        match *self {
+            Side.Local(_, s) => s.clone(),
+            Side.Cached(_, s) => s.clone(),
+        }
+    }
+
+    fn tree(&self, scans: [Scanned]): &Tree {
+        match *self {
+            Side.Local(t, _) => &*t,
+            Side.Cached(root, _) => {
+                let mut found: Option<usize> = Option.None
+                for (i, s) in scans.iter().enumerate() {
+                    if same_path(&s.meta.root, &root) {
+                        found = Option.Some(i)
+                    }
+                }
+                &scans[found.unwrap()].tree
+            }
+        }
+    }
+}
+
+priv fn load_saved_side(p: &Path): Result<Side, ToolError> {
+    let file = match fs.File.open(p.as_str()) {
+        Result.Ok(f) => f,
+        Result.Err(e) => return tool_err("{p.as_str()}: {io_text(&e)}"),
+    }
+    let imported = match scanfile.import_scan(file) {
+        Result.Ok(imp) => imp,
+        Result.Err(e) => return tool_err("{p.as_str()}: {e}"),
+    }
+    let side = diff_doc.DiffSide.new(imported.tree.root_path.as_str(), schema.iso_time(imported.scanned_at))
+    Result.Ok(Side.Local(Heap.new(imported.tree), side))
+}
+
+/// Scan `path` without touching the cache.
+priv fn scan_folder(p: &Path, options: &ScanOptions): Result<Scanned, ToolError> {
+    let root = match resolve_root(p) {
+        Result.Ok(r) => r,
+        Result.Err(e) => return tool_err(e.message.as_str()),
+    }
+    let progress = Shared.new(Progress.default())
+    let scanned_at = schema.now_iso()
+    let mut result = scanner.scan(root.clone(), progress.clone(), options)
+    let _ = windows_apps.recover_packages(&mut result.tree, options, progress.get())
+    Result.Ok(Scanned {
+        tree: result.tree,
+        meta: ScanMeta {
+            root: root,
+            scanned_at: scanned_at,
+            elapsed_ms: result.elapsed.as_millis() as u64,
+            errors: progress.get().errors.load(),
+        },
+    })
+}
+
+/// `{ entry, children, total_children, omitted }` for the folder at `node`.
+priv fn children_reply(tree: &Tree, node: [u32], limit: usize, include_files: bool): JsonVal {
+    let dir = tree.get(node).unwrap()
+    let base = tree.fs_path(node) orelse Path.new("")
+    let all_kids = tree.children(dir)
+    let mut indices = List<usize>.new()
+    for (i, c) in all_kids.iter().enumerate() {
+        if include_files || c.is_dir() {
+            indices.push(i)
+        }
+    }
+    let show_count = if limit < indices.len() { limit } else { indices.len() }
+    let mut shown = JsonVal.arr()
+    for pos in 0..show_count {
+        let idx = indices[pos]
+        let c = &all_kids[idx]
+        let cp = base.join(tree.name(c))
+        shown.push(entry_summary(tree, c, &cp, tree.child_owner(dir, idx)))
+    }
+    let mut omitted_size: u64 = 0
+    for pos in show_count..indices.len() {
+        omitted_size += all_kids[indices[pos]].size
+    }
+    let mut omitted = JsonVal.obj()
+    omitted.set("count", JsonVal.uint((indices.len() - show_count) as u64))
+    omitted.set("size", JsonVal.uint(omitted_size))
+
+    let mut out = JsonVal.obj()
+    out.set("entry", entry_summary(tree, dir, &base, tree.owner_at(node)))
+    out.set("children", shown)
+    out.set("total_children", JsonVal.uint(indices.len() as u64))
+    out.set("omitted", omitted)
+    out
+}
+
+priv fn add_meta(out: &mut JsonVal, meta: &ScanMeta) {
+    out.set("root", JsonVal.str_val(meta.root.as_str()))
+    out.set("scanned_at", JsonVal.str_val(meta.scanned_at.as_str()))
+    out.set("elapsed_ms", JsonVal.uint(meta.elapsed_ms))
+    out.set("errors", JsonVal.uint(meta.errors))
+}
+
+priv struct SearchHit : Clone {
+    size: u64,
+    path: NodePath,
+}
+
+priv fn cmp_search_hit_desc(a: &SearchHit, b: &SearchHit): Ordering {
+    let ord = b.size.cmp(&a.size)
+    if ord != Ordering.Equal {
+        return ord
+    }
+    let min_len = if a.path.len() < b.path.len() { a.path.len() } else { b.path.len() }
+    for i in 0..min_len {
+        let iord = a.path[i].cmp(&b.path[i])
+        if iord != Ordering.Equal {
+            return iord
+        }
+    }
+    a.path.len().cmp(&b.path.len())
+}
+
+/// Every node under `root` (excluding `root`) that passes `filter`. Returns
+/// the match count and the `limit` largest matches, largest first.
+priv fn search_tree(
+    tree: &Tree,
+    root: [u32],
+    filter: &Filter,
+    kind: Option<NodeKind>,
+    limit: usize,
+): (u64, List<NodePath>) {
+    let Option.Some(start) = tree.get(root) else {
+        return (0, List<NodePath>.new())
+    }
+    let mut total: u64 = 0
+    let mut hits = List<SearchHit>.new()
+    let mut start_p = NodePath.new()
+    start_p.extend_from_slice(root)
+    let mut stack = List<(NodePath, Node)>.new()
+    stack.push((start_p, *start))
+
+    while let Option.Some((cur_p, dir)) = stack.pop() {
+        for (i, child) in tree.children(&dir).iter().enumerate() {
+            let mut child_p = cur_p.clone()
+            child_p.push(i as u32)
+            let kind_ok = match kind {
+                Option.Some(k) => child.kind() == k,
+                Option.None => true,
+            }
+            if kind_ok && filter.matches(tree.name(&child), &child, tree.ext_name(&child)) {
+                total += 1
+                hits.push(SearchHit { size: child.size, path: child_p.clone() })
+            }
+            if child.is_dir() {
+                stack.push((child_p, child))
+            }
+        }
+    }
+    hits.sort_by(|a: &SearchHit, b: &SearchHit|: Ordering { cmp_search_hit_desc(a, b) })
+    if hits.len() > limit {
+        hits.truncate(limit)
+    }
+    let mut paths = List<NodePath>.with_capacity(hits.len())
+    for h in hits {
+        paths.push(h.path.clone())
+    }
+    (total, paths)
+}
+
+priv fn absolute(p: &Path): Result<Path, ToolError> {
+    match make_absolute(p) {
+        Result.Ok(a) => Result.Ok(a),
+        Result.Err(e) => tool_err(e.message.as_str()),
+    }
+}
+
+priv fn path_starts_with(p: &Path, prefix: &Path): bool {
+    let pc = p.components()
+    let rc = prefix.components()
+    if pc.len() < rc.len() {
+        return false
+    }
+    let win = target.os == target.Os.Windows
+    for i in 0..rc.len() {
+        if win {
+            if !pc[i].as_str().bytes().eq_ignore_ascii_case(rc[i].as_str().bytes()) {
+                return false
+            }
+        } else if pc[i] != rc[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Paths compare case-insensitively on Windows, exactly elsewhere.
+priv fn same_path(a: &Path, b: &Path): bool {
+    let ac = a.components()
+    let bc = b.components()
+    if ac.len() != bc.len() {
+        return false
+    }
+    let win = target.os == target.Os.Windows
+    for i in 0..ac.len() {
+        if win {
+            if !ac[i].as_str().bytes().eq_ignore_ascii_case(bc[i].as_str().bytes()) {
+                return false
+            }
+        } else if ac[i] != bc[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// `Tree.find`, tolerating a different letter case in the root on Windows.
+priv fn find_in(tree: &Tree, target_p: &Path): Option<NodePath> {
+    if same_path(&tree.root_path, target_p) {
+        return Option.Some(NodePath.new())
+    }
+    if let Option.Some(found) = tree.find(target_p) {
+        return Option.Some(found)
+    }
+    if target.os == target.Os.Windows {
+        let root_l = tree.root_path.as_str().to_lowercase()
+        let t_str = target_p.as_str()
+        if t_str.to_lowercase().starts_with(root_l.as_str()) && t_str.is_char_boundary(root_l.len()) {
+            let mut rel = t_str[root_l.len()..t_str.len()]
+            while rel.starts_with("\\") || rel.starts_with("/") {
+                rel = rel[1..rel.len()]
+            }
+            return tree.find(&tree.root_path.join(rel))
+        }
+    }
+    Option.None
+}
+
+priv fn arg_str(args_val: &json.Value, name: str): Result<Option<String>, ToolError> {
+    match args_val.get(name) {
+        Option.None => Result.Ok(Option.None),
+        Option.Some(v) => {
+            if v.is_null() {
+                Result.Ok(Option.None)
+            } else if let Option.Some(s) = v.as_str() {
+                Result.Ok(Option.Some(s.to_string()))
+            } else {
+                tool_err("{name} must be a string")
+            }
+        }
+    }
+}
+
+priv fn arg_path(args_val: &json.Value): Result<Path, ToolError> {
+    match arg_str(args_val, "path")? {
+        Option.Some(p) => {
+            if !p.trim().is_empty() {
+                Result.Ok(args.normalize_path(p))
+            } else {
+                tool_err("missing path")
+            }
+        }
+        Option.None => tool_err("missing path"),
+    }
+}
+
+priv fn arg_named_path(args_val: &json.Value, name: str): Result<Path, ToolError> {
+    match arg_str(args_val, name)? {
+        Option.Some(p) => {
+            if !p.trim().is_empty() {
+                Result.Ok(args.normalize_path(p))
+            } else {
+                tool_err("missing {name}")
+            }
+        }
+        Option.None => tool_err("missing {name}"),
+    }
+}
+
+priv fn arg_size(args_val: &json.Value, name: str): Result<u64, ToolError> {
+    match args_val.get(name) {
+        Option.None => Result.Ok(0),
+        Option.Some(v) => {
+            if v.is_null() {
+                Result.Ok(0)
+            } else if let Option.Some(num) = v.as_number() {
+                match num.as_u64() {
+                    Option.Some(n) => Result.Ok(n),
+                    Option.None => tool_err("{name} must be a whole number of bytes"),
+                }
+            } else if let Option.Some(s) = v.as_str() {
+                match parse_size(s) {
+                    Option.Some(n) => Result.Ok(n),
+                    Option.None => tool_err("{name} must be a size such as 500MB or 1.5GB, got \"{s}\""),
+                }
+            } else {
+                tool_err("{name} must be a number of bytes or a size string")
+            }
+        }
+    }
+}
+
+priv fn mcp_filter(args_val: &json.Value): Result<Filter, ToolError> {
+    let mut query = String.new()
+    if let Option.Some(q) = arg_str(args_val, "query")? {
+        if !q.trim().is_empty() {
+            query = q
+        }
+    }
+    if query.is_empty() {
+        if let Option.Some(nm) = arg_str(args_val, "name")? {
+            query = nm
+        }
+    }
+    let min_size = arg_size(args_val, "min_size")?
+    let mut extensions = List<String>.new()
+    arg_string_list(args_val, "extension", &mut extensions)?
+    arg_string_list(args_val, "extensions", &mut extensions)?
+    arg_string_list(args_val, "ext", &mut extensions)?
+    let newer_than = arg_modified(args_val, "newer_than", false)?
+    let older_than = arg_modified(args_val, "older_than", true)?
+    if let Option.Some(after) = newer_than {
+        if let Option.Some(before) = older_than {
+            if after > before {
+                return tool_err("newer_than is later than older_than")
+            }
+        }
+    }
+    Result.Ok(Filter.with_extensions(query, min_size, extensions.as_slice(), newer_than, older_than))
+}
+
+priv fn arg_string_list(args_val: &json.Value, name: str, out: &mut List<String>): Result<(), ToolError> {
+    match args_val.get(name) {
+        Option.None => Result.Ok(()),
+        Option.Some(v) => {
+            if v.is_null() {
+                Result.Ok(())
+            } else if let Option.Some(one) = v.as_str() {
+                out.push(one.to_string())
+                Result.Ok(())
+            } else if let Option.Some(items) = v.as_array() {
+                for item in items {
+                    match item.as_str() {
+                        Option.Some(s) => out.push(s.to_string()),
+                        Option.None => return tool_err("{name} must be a string or a list of strings"),
+                    }
+                }
+                Result.Ok(())
+            } else {
+                tool_err("{name} must be a string or a list of strings")
+            }
+        }
+    }
+}
+
+priv fn arg_modified(args_val: &json.Value, name: str, end: bool): Result<Option<i64>, ToolError> {
+    match arg_str(args_val, name)? {
+        Option.Some(raw) => {
+            if raw.trim().is_empty() {
+                Result.Ok(Option.None)
+            } else {
+                match parse_modified(raw, end) {
+                    Option.Some(ts) => Result.Ok(Option.Some(ts)),
+                    Option.None => {
+                        tool_err(
+                            "{name} must be a date such as 2026-01-01 or an age such as 30d, 6m or 1y, got \"{raw}\"",
+                        )
+                    }
+                }
+            }
+        }
+        Option.None => Result.Ok(Option.None),
+    }
+}
+
+priv fn arg_bool(args_val: &json.Value, name: str, default_val: bool): Result<bool, ToolError> {
+    match args_val.get(name) {
+        Option.None => Result.Ok(default_val),
+        Option.Some(v) => {
+            if v.is_null() {
+                Result.Ok(default_val)
+            } else if let Option.Some(b) = v.as_bool() {
+                Result.Ok(b)
+            } else {
+                tool_err("{name} must be true or false")
+            }
+        }
+    }
+}
+
+priv fn arg_opt_bool(args_val: &json.Value, name: str): Result<Option<bool>, ToolError> {
+    match args_val.get(name) {
+        Option.None => Result.Ok(Option.None),
+        Option.Some(v) => {
+            if v.is_null() {
+                Result.Ok(Option.None)
+            } else if let Option.Some(b) = v.as_bool() {
+                Result.Ok(Option.Some(b))
+            } else {
+                tool_err("{name} must be true or false")
+            }
+        }
+    }
+}
+
+priv fn opt_json_u64(v: &json.Value): Option<u64> {
+    match v.as_number() {
+        Option.Some(n) => n.as_u64(),
+        Option.None => Option.None,
+    }
+}
+
+priv fn arg_limit(args_val: &json.Value, default_val: usize): Result<usize, ToolError> {
+    match args_val.get("limit") {
+        Option.None => Result.Ok(default_val),
+        Option.Some(v) => {
+            if v.is_null() {
+                Result.Ok(default_val)
+            } else {
+                match opt_json_u64(&v) {
+                    Option.Some(n) => {
+                        if n >= 1 {
+                            let u = n as usize
+                            Result.Ok(if u < MAX_LIMIT { u } else { MAX_LIMIT })
+                        } else {
+                            tool_err("limit must be a whole number of at least 1")
+                        }
+                    }
+                    Option.None => tool_err("limit must be a whole number of at least 1"),
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn make_mcp_fixture(tag: str): Path {
+    let dir = Path.new("fastdir-mcp-{tag}")
+    let _ = fs.remove_dir_all(dir.as_str())
+    fs.create_dir_all(dir.join("docs").as_str()).unwrap()
+    let mut a_bytes = List<u8>.with_capacity(100)
+    for _ in 0..100 {
+        a_bytes.push(97)
+    }
+    fs.write(dir.join("docs").join("a.txt").as_str(), a_bytes.as_slice()).unwrap()
+    let mut b_bytes = List<u8>.with_capacity(50)
+    for _ in 0..50 {
+        b_bytes.push(98)
+    }
+    fs.write(dir.join("docs").join("b.md").as_str(), b_bytes.as_slice()).unwrap()
+    let mut iso_bytes = List<u8>.with_capacity(1000)
+    for _ in 0..1000 {
+        iso_bytes.push(0)
+    }
+    fs.write(dir.join("big.iso").as_str(), iso_bytes.as_slice()).unwrap()
+    make_absolute(&dir).unwrap()
+}
+
+priv fn mcp_call(server: &mut Server, name: str, args_json: JsonVal): (bool, String) {
+    let mut params = JsonVal.obj()
+    params.set("name", JsonVal.str_val(name))
+    params.set("arguments", args_json)
+    let mut req = JsonVal.obj()
+    req.set("jsonrpc", JsonVal.str_val("2.0"))
+    req.set("id", JsonVal.uint(7))
+    req.set("method", JsonVal.str_val("tools/call"))
+    req.set("params", params)
+    let doc = json.Document.parse(req.to_compact()).unwrap()
+    let reply = server.handle(doc.root()).unwrap()
+    let rdoc = json.Document.parse(reply.to_compact()).unwrap()
+    assert(rdoc.pointer("/id").unwrap().unwrap().as_number().unwrap().as_u64() == Option.Some(7 as u64))
+    let text = rdoc.pointer("/result/content/0/text").unwrap().unwrap().as_str().unwrap().to_string()
+    let is_err = rdoc.pointer("/result/isError").unwrap().unwrap().as_bool().unwrap()
+    (is_err, text)
+}
+
+priv fn mcp_ok(server: &mut Server, name: str, args_json: JsonVal): json.Document {
+    let (is_err, text) = mcp_call(server, name, args_json)
+    if is_err {
+        panic("{name} failed: {text}")
+    }
+    json.Document.parse(text).unwrap()
+}
+
+test "mcp: handshake_and_tool_list" {
+    let mut s = Server.new(false)
+    let init_doc = json.Document
+        .parse(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+        )
+        .unwrap()
+    let init_r = json.Document.parse(s.handle(init_doc.root()).unwrap().to_compact()).unwrap()
+    assert_eq(init_r.pointer("/result/protocolVersion").unwrap().unwrap().as_str(), Option.Some("2025-03-26"))?
+    assert_eq(init_r.pointer("/result/serverInfo/name").unwrap().unwrap().as_str(), Option.Some("fastdir"))?
+    assert(init_r.pointer("/result/capabilities/tools").unwrap().unwrap().as_object().is_some())?
+
+    let unk_doc = json.Document
+        .parse(
+            r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#,
+        )
+        .unwrap()
+    let unk_r = json.Document.parse(s.handle(unk_doc.root()).unwrap().to_compact()).unwrap()
+    assert_eq(unk_r.pointer("/result/protocolVersion").unwrap().unwrap().as_str(), Option.Some(PROTOCOL_VERSIONS[0]))?
+
+    let notif = json.Document.parse(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).unwrap()
+    assert(s.handle(notif.root()).is_none())?
+
+    let ping_doc = json.Document.parse(r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#).unwrap()
+    let ping_r = json.Document.parse(s.handle(ping_doc.root()).unwrap().to_compact()).unwrap()
+    assert(ping_r.pointer("/result").unwrap().unwrap().as_object().is_some())?
+
+    let list_doc = json.Document.parse(r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#).unwrap()
+    let list_r = json.Document.parse(s.handle(list_doc.root()).unwrap().to_compact()).unwrap()
+    let tools = list_r.pointer("/result/tools").unwrap().unwrap().as_array().unwrap()
+    let expected = [
+        "scan_path",
+        "get_children",
+        "largest_files",
+        "search",
+        "path_info",
+        "find_duplicates",
+        "compare_scans",
+        "export_scan",
+    ]
+    assert_eq(tools.len(), expected.len())?
+    for i in 0..expected.len() {
+        assert_eq(tools[i].get("name").unwrap().as_str(), Option.Some(expected[i]))?
+    }
+
+    let miss_doc = json.Document.parse(r#"{"jsonrpc":"2.0","id":5,"method":"nope"}"#).unwrap()
+    let miss_r = json.Document.parse(s.handle(miss_doc.root()).unwrap().to_compact()).unwrap()
+    assert_eq(
+        miss_r.pointer("/error/code").unwrap().unwrap().as_number().unwrap().as_i64(),
+        Option.Some(METHOD_NOT_FOUND),
+    )?
+
+    let tool_doc = json.Document
+        .parse(
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"recycle_path","arguments":{"path":"x"}}}"#,
+        )
+        .unwrap()
+    let tool_r = json.Document.parse(s.handle(tool_doc.root()).unwrap().to_compact()).unwrap()
+    assert_eq(
+        tool_r.pointer("/error/code").unwrap().unwrap().as_number().unwrap().as_i64(),
+        Option.Some(INVALID_PARAMS),
+    )?
+}
+
+test "mcp: destructive_tools_are_opt_in" {
+    let s = Server.new(true)
+    let raw = s.tool_list().to_compact()
+    assert(raw.contains("\"recycle_path\""))?
+    assert(raw.contains("\"delete_path\""))?
+}
+
+test "mcp: read_only_tools" {
+    let dir = make_mcp_fixture("ro")
+    let root = dir.as_str()
+    let mut s = Server.new(false)
+
+    let mut scan_args = JsonVal.obj()
+    scan_args.set("path", JsonVal.str_val(root))
+    scan_args.set("limit", JsonVal.uint(1))
+    let scan = mcp_ok(&mut s, "scan_path", scan_args)
+    assert_eq(scan.pointer("/entry/size").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1150 as u64))?
+    assert_eq(scan.pointer("/entry/files").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(3 as u64))?
+    assert_eq(scan.pointer("/children").unwrap().unwrap().as_array().unwrap().len(), 1)?
+    assert_eq(scan.pointer("/children/0/name").unwrap().unwrap().as_str(), Option.Some("big.iso"))?
+    assert_eq(scan.pointer("/total_children").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(2 as u64))?
+    assert_eq(scan.pointer("/omitted/count").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1 as u64))?
+    assert_eq(scan.pointer("/omitted/size").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(150 as u64))?
+
+    let docs_p = dir.join("docs")
+    let docs = docs_p.as_str()
+    let mut ch_args = JsonVal.obj()
+    ch_args.set("path", JsonVal.str_val(docs))
+    let children = mcp_ok(&mut s, "get_children", ch_args)
+    assert_eq(children.pointer("/scanned_now").unwrap().unwrap().as_bool(), Option.Some(false))?
+    assert_eq(children.pointer("/children/0/name").unwrap().unwrap().as_str(), Option.Some("a.txt"))?
+    assert_eq(children.pointer("/children/0/extension").unwrap().unwrap().as_str(), Option.Some(".txt"))?
+
+    let mut top_args = JsonVal.obj()
+    top_args.set("path", JsonVal.str_val(root))
+    top_args.set("limit", JsonVal.uint(2))
+    let top = mcp_ok(&mut s, "largest_files", top_args)
+    let tf = top.pointer("/files").unwrap().unwrap().as_array().unwrap()
+    assert_eq(tf.len(), 2)?
+    assert_eq(tf[0].get("name").unwrap().as_str(), Option.Some("big.iso"))?
+    assert_eq(tf[1].get("name").unwrap().as_str(), Option.Some("a.txt"))?
+
+    let mut td_args = JsonVal.obj()
+    td_args.set("path", JsonVal.str_val(docs))
+    let top_docs = mcp_ok(&mut s, "largest_files", td_args)
+    assert_eq(top_docs.pointer("/files").unwrap().unwrap().as_array().unwrap().len(), 2)?
+
+    let mut iso_args = JsonVal.obj()
+    iso_args.set("path", JsonVal.str_val(root))
+    iso_args.set("extension", JsonVal.str_val(".iso"))
+    iso_args.set("min_size", JsonVal.str_val("500"))
+    let top_iso = mcp_ok(&mut s, "largest_files", iso_args)
+    assert_eq(top_iso.pointer("/files").unwrap().unwrap().as_array().unwrap().len(), 1)?
+    assert_eq(top_iso.pointer("/files/0/name").unwrap().unwrap().as_str(), Option.Some("big.iso"))?
+
+    let mut two_ext = JsonVal.arr()
+    two_ext.push(JsonVal.str_val(".iso"))
+    two_ext.push(JsonVal.str_val(".md"))
+    let mut two_args = JsonVal.obj()
+    two_args.set("path", JsonVal.str_val(root))
+    two_args.set("extension", two_ext)
+    let top_two = mcp_ok(&mut s, "largest_files", two_args)
+    assert_eq(top_two.pointer("/files/0/name").unwrap().unwrap().as_str(), Option.Some("big.iso"))?
+    assert_eq(top_two.pointer("/files/1/name").unwrap().unwrap().as_str(), Option.Some("b.md"))?
+
+    let mut q_args = JsonVal.obj()
+    q_args.set("path", JsonVal.str_val(root))
+    q_args.set("query", JsonVal.str_val("*.md"))
+    let top_md = mcp_ok(&mut s, "largest_files", q_args)
+    assert_eq(top_md.pointer("/files/0/name").unwrap().unwrap().as_str(), Option.Some("b.md"))?
+
+    let mut new_args = JsonVal.obj()
+    new_args.set("path", JsonVal.str_val(root))
+    new_args.set("newer_than", JsonVal.str_val("2000-01-01"))
+    assert_eq(
+        mcp_ok(&mut s, "largest_files", new_args).pointer("/files").unwrap().unwrap().as_array().unwrap().len(),
+        3,
+    )?
+
+    let mut old_args = JsonVal.obj()
+    old_args.set("path", JsonVal.str_val(root))
+    old_args.set("older_than", JsonVal.str_val("1y"))
+    assert_eq(
+        mcp_ok(&mut s, "largest_files", old_args).pointer("/files").unwrap().unwrap().as_array().unwrap().len(),
+        0,
+    )?
+
+    let mut bad_date = JsonVal.obj()
+    bad_date.set("path", JsonVal.str_val(root))
+    bad_date.set("newer_than", JsonVal.str_val("soon"))
+    assert(mcp_call(&mut s, "largest_files", bad_date).0)?
+
+    let mut s_args = JsonVal.obj()
+    s_args.set("path", JsonVal.str_val(root))
+    s_args.set("query", JsonVal.str_val("*.md"))
+    let found = mcp_ok(&mut s, "search", s_args)
+    assert_eq(found.pointer("/total_matches").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1 as u64))?
+    assert_eq(found.pointer("/results/0/name").unwrap().unwrap().as_str(), Option.Some("b.md"))?
+
+    let mut d_args = JsonVal.obj()
+    d_args.set("path", JsonVal.str_val(root))
+    d_args.set("type", JsonVal.str_val("dir"))
+    assert_eq(
+        mcp_ok(&mut s, "search", d_args).pointer("/total_matches").unwrap().unwrap().as_number().unwrap().as_u64(),
+        Option.Some(1 as u64),
+    )?
+
+    let mut b_args = JsonVal.obj()
+    b_args.set("path", JsonVal.str_val(root))
+    b_args.set("min_size", JsonVal.uint(500))
+    assert_eq(
+        mcp_ok(&mut s, "search", b_args).pointer("/total_matches").unwrap().unwrap().as_number().unwrap().as_u64(),
+        Option.Some(1 as u64),
+    )?
+
+    let mut info_args = JsonVal.obj()
+    info_args.set("path", JsonVal.str_val(dir.join("big.iso").as_str()))
+    let info = mcp_ok(&mut s, "path_info", info_args)
+    assert_eq(info.pointer("/size").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1000 as u64))?
+    assert_eq(info.pointer("/type").unwrap().unwrap().as_str(), Option.Some("file"))?
+    assert_eq(info.pointer("/percent_of_parent").unwrap().unwrap().as_number().unwrap().as_f64(), Option.Some(86.96))?
+
+    let out_p = dir.join("export.json")
+    let mut exp_args = JsonVal.obj()
+    exp_args.set("path", JsonVal.str_val(docs))
+    exp_args.set("output", JsonVal.str_val(out_p.as_str()))
+    let _ = mcp_ok(&mut s, "export_scan", exp_args)
+    let exp_doc = json.Document.parse(io.read_to_string(out_p.as_str()).unwrap()).unwrap()
+    assert_eq(exp_doc.pointer("/schema").unwrap().unwrap().as_str(), Option.Some("fastdir.scan"))?
+    assert_eq(exp_doc.pointer("/tree/name").unwrap().unwrap().as_str(), Option.Some("docs"))?
+    assert_eq(exp_doc.pointer("/tree/size").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(150 as u64))?
+
+    let rep_p = dir.join("report.html")
+    let mut rep_args = JsonVal.obj()
+    rep_args.set("path", JsonVal.str_val(docs))
+    rep_args.set("output", JsonVal.str_val(rep_p.as_str()))
+    rep_args.set("format", JsonVal.str_val("html"))
+    let rep_v = mcp_ok(&mut s, "export_scan", rep_args)
+    assert_eq(rep_v.pointer("/format").unwrap().unwrap().as_str(), Option.Some("html"))?
+    let html = io.read_to_string(rep_p.as_str()).unwrap()
+    assert(html.starts_with("<!DOCTYPE html>"))?
+    assert(html.contains("a.txt"))?
+    assert(html.contains("src=\"data:image/png;base64,"))?
+    let _ = fs.remove_dir_all(dir.as_str())
+}
+
+test "mcp: compare_scans_against_a_cached_scan_and_a_saved_file" {
+    let dir = make_mcp_fixture("cmp")
+    let root = dir.as_str()
+    let mut s = Server.new(false)
+    let mut scan_args = JsonVal.obj()
+    scan_args.set("path", JsonVal.str_val(root))
+    let _ = mcp_ok(&mut s, "scan_path", scan_args)
+
+    // Grow a.txt from 100 to 600 bytes.
+    let mut big_a = List<u8>.with_capacity(600)
+    for _ in 0..600 {
+        big_a.push(97)
+    }
+    fs.write(dir.join("docs").join("a.txt").as_str(), big_a.as_slice()).unwrap()
+
+    let mut cmp_args = JsonVal.obj()
+    cmp_args.set("old", JsonVal.str_val(root))
+    cmp_args.set("new", JsonVal.str_val(root))
+    let v = mcp_ok(&mut s, "compare_scans", cmp_args)
+    assert_eq(v.pointer("/schema").unwrap().unwrap().as_str(), Option.Some("fastdir.diff"))?
+    assert_eq(v.pointer("/version").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1 as u64))?
+    assert_eq(v.pointer("/old/root").unwrap().unwrap().as_str(), Option.Some(root))?
+    assert_eq(v.pointer("/total/delta").unwrap().unwrap().as_number().unwrap().as_i64(), Option.Some(500 as i64))?
+    let mut info_args = JsonVal.obj()
+    info_args.set("path", JsonVal.str_val(root))
+    let after = mcp_ok(&mut s, "path_info", info_args)
+    assert_eq(after.pointer("/size").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1150 as u64))?
+
+    // Save the scan, then compare that file with the folder now.
+    let saved = Path.new("fastdir-mcp-compare-saved.json")
+    let mut exp_args = JsonVal.obj()
+    exp_args.set("path", JsonVal.str_val(root))
+    exp_args.set("output", JsonVal.str_val(saved.as_str()))
+    let _ = mcp_ok(&mut s, "export_scan", exp_args)
+
+    let mut big_b = List<u8>.with_capacity(250)
+    for _ in 0..250 {
+        big_b.push(98)
+    }
+    fs.write(dir.join("docs").join("b.md").as_str(), big_b.as_slice()).unwrap()
+
+    let mut cmp2 = JsonVal.obj()
+    cmp2.set("old", JsonVal.str_val(saved.as_str()))
+    cmp2.set("new", JsonVal.str_val(root))
+    let v2 = mcp_ok(&mut s, "compare_scans", cmp2)
+    assert_eq(v2.pointer("/total/delta").unwrap().unwrap().as_number().unwrap().as_i64(), Option.Some(700 as i64))?
+
+    let mut hid_args = JsonVal.obj()
+    hid_args.set("old", JsonVal.str_val(saved.as_str()))
+    hid_args.set("new", JsonVal.str_val(root))
+    hid_args.set("min_change", JsonVal.str_val("1KB"))
+    let hidden = mcp_ok(&mut s, "compare_scans", hid_args)
+    assert_eq(hidden.pointer("/total/delta").unwrap().unwrap().as_number().unwrap().as_i64(), Option.Some(700 as i64))?
+    assert_eq(hidden.pointer("/entries").unwrap().unwrap().as_array().unwrap().len(), 0)?
+
+    let mut lim_args = JsonVal.obj()
+    lim_args.set("old", JsonVal.str_val(saved.as_str()))
+    lim_args.set("new", JsonVal.str_val(root))
+    lim_args.set("limit", JsonVal.uint(1))
+    assert_eq(
+        mcp_ok(&mut s, "compare_scans", lim_args).pointer("/entries").unwrap().unwrap().as_array().unwrap().len(),
+        1,
+    )?
+
+    let mut miss_args = JsonVal.obj()
+    miss_args.set("old", JsonVal.str_val("nope.json"))
+    miss_args.set("new", JsonVal.str_val(root))
+    let (err, msg) = mcp_call(&mut s, "compare_scans", miss_args)
+    assert(err)?
+    assert(msg.contains("nope.json"))?
+
+    let _ = fs.remove_file(saved.as_str())
+    let _ = fs.remove_dir_all(dir.as_str())
+}
+
+test "mcp: unscanned_folders_are_scanned_on_demand" {
+    let dir = make_mcp_fixture("auto")
+    let mut s = Server.new(false)
+    let mut ch = JsonVal.obj()
+    ch.set("path", JsonVal.str_val(dir.join("docs").as_str()))
+    let v = mcp_ok(&mut s, "get_children", ch)
+    assert_eq(v.pointer("/scanned_now").unwrap().unwrap().as_bool(), Option.Some(true))?
+    assert_eq(v.pointer("/entry/size").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(150 as u64))?
+
+    let mut miss = JsonVal.obj()
+    miss.set("path", JsonVal.str_val(dir.join("missing").as_str()))
+    let (err, msg) = mcp_call(&mut s, "get_children", miss)
+    assert(err)?
+    assert(msg.contains("not found"))?
+    let _ = fs.remove_dir_all(dir.as_str())
+}
+
+test "mcp: find_duplicates_groups_identical_files" {
+    let dir = make_mcp_fixture("dupes")
+    let mut d7 = List<u8>.with_capacity(2000)
+    let mut d8 = List<u8>.with_capacity(2000)
+    for _ in 0..2000 {
+        d7.push(7)
+        d8.push(8)
+    }
+    fs.write(dir.join("one.bin").as_str(), d7.as_slice()).unwrap()
+    fs.write(dir.join("two.bin").as_str(), d7.as_slice()).unwrap()
+    fs.write(dir.join("other.bin").as_str(), d8.as_slice()).unwrap()
+    let root = dir.as_str()
+    let mut s = Server.new(false)
+
+    let mut a = JsonVal.obj()
+    a.set("path", JsonVal.str_val(root))
+    a.set("min_size", JsonVal.uint(1))
+    let found = mcp_ok(&mut s, "find_duplicates", a)
+    assert_eq(found.pointer("/scanned_now").unwrap().unwrap().as_bool(), Option.Some(true))?
+    assert_eq(found.pointer("/candidates").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(6 as u64))?
+    assert_eq(found.pointer("/total_groups").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1 as u64))?
+    assert_eq(found.pointer("/total_wasted").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(2000 as u64))?
+    assert_eq(
+        found.pointer("/groups/0/size").unwrap().unwrap().as_number().unwrap().as_u64(),
+        Option.Some(2000 as u64),
+    )?
+    assert_eq(found.pointer("/groups/0/files").unwrap().unwrap().as_array().unwrap().len(), 2)?
+
+    let mut exts = JsonVal.arr()
+    exts.push(JsonVal.str_val(".iso"))
+    let mut f = JsonVal.obj()
+    f.set("path", JsonVal.str_val(root))
+    f.set("min_size", JsonVal.uint(1))
+    f.set("extensions", exts)
+    let filtered = mcp_ok(&mut s, "find_duplicates", f)
+    assert_eq(filtered.pointer("/scanned_now").unwrap().unwrap().as_bool(), Option.Some(false))?
+    assert_eq(filtered.pointer("/candidates").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1 as u64))?
+    assert_eq(filtered.pointer("/total_groups").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(0 as u64))?
+
+    let mut bad = JsonVal.obj()
+    bad.set("path", JsonVal.str_val(root))
+    bad.set("extensions", JsonVal.uint(3))
+    let (err, msg) = mcp_call(&mut s, "find_duplicates", bad)
+    assert(err)?
+    assert(msg.contains("extensions"))?
+    let _ = fs.remove_dir_all(dir.as_str())
+}
+
+test "mcp: delete_updates_the_cached_scan" {
+    let dir = make_mcp_fixture("rm")
+    let root = dir.as_str()
+    let mut s = Server.new(true)
+    let mut sa = JsonVal.obj()
+    sa.set("path", JsonVal.str_val(root))
+    let _ = mcp_ok(&mut s, "scan_path", sa)
+
+    let target_p = dir.join("docs").join("b.md")
+    let mut da = JsonVal.obj()
+    da.set("path", JsonVal.str_val(target_p.as_str()))
+    let (err, msg) = mcp_call(&mut s, "delete_path", da)
+    assert(err)?
+    assert(msg.contains("confirm"))?
+
+    let mut da2 = JsonVal.obj()
+    da2.set("path", JsonVal.str_val(target_p.as_str()))
+    da2.set("confirm", JsonVal.bool_val(true))
+    let v = mcp_ok(&mut s, "delete_path", da2)
+    assert_eq(v.pointer("/freed_bytes").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(50 as u64))?
+    assert(!fs.exists(target_p.as_str()))?
+
+    let mut ia = JsonVal.obj()
+    ia.set("path", JsonVal.str_val(root))
+    let info = mcp_ok(&mut s, "path_info", ia)
+    assert_eq(info.pointer("/size").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1100 as u64))?
+    assert_eq(info.pointer("/scanned_now").unwrap().unwrap().as_bool(), Option.Some(false))?
+    let _ = fs.remove_dir_all(dir.as_str())
+}

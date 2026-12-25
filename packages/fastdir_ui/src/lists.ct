@@ -1,0 +1,1922 @@
+/// The panels above the map: the directory tree, the flat lists behind the tabs, and the panel of
+/// extensions, categories and owners.
+
+use std.path
+
+use fastdir_core.categories.FileCategory
+use fastdir_core.diff.{ChangeStatus, ScanDiff}
+use fastdir_core.filter.{Filter, Finder, child_path_len, root_path_len}
+use fastdir_core.format
+use fastdir_core.model.{CategoryTotal, FileEntry, NO_EXT, Node, NodePath, OwnerTotal, Tree}
+use fastdir_locale
+use fastdir_settings.{ExtGrouping, Settings, SortColumn, TreemapColorMode}
+use fastdir_treemap as treemap
+use radish.{CursorIcon, DisplayList, Element, Input, Kind, Rect, Role, Semantic}
+use radish.events.EventHandler
+
+use app.{FastDir, Msg, act}
+use colors.{fade, over, rgb}
+use icon.Icon
+use kit.{Entry, Look, Painter, Size, item, leaf, peek, press_events}
+use map_panel.palette_of
+use paint.{At, MEDIUM, REGULAR, SEMIBOLD, TextStyle, Ui}
+use scroll.Place
+use select.{ClickMode, Press}
+use voice.{plain, spoken}
+
+/// The lists behind the tabs of the top-left panel.
+enum ListTab : Copy, Clone, Eq, Debug {
+    Tree,
+    TopFiles,
+    /// Items that only existed in the baseline scan of a comparison.
+    Removed,
+    /// Groups of byte-identical files.
+    Duplicates,
+    /// Known places that hold reclaimable space.
+    Cleanup,
+}
+
+/// One row of the extension panel.
+enum ExtRow : Copy, Clone, Eq, Debug {
+    Category(FileCategory),
+    Extension(u16),
+    Owner(u16),
+}
+
+/// One visible row of the directory tree.
+struct Row : Clone, Debug {
+    path: NodePath,
+    depth: usize,
+    /// The row itself passes the active filter; ancestors are shown for context.
+    matched: bool,
+}
+
+const ROW_H: f64 = 22.0
+const HEAD_H: f64 = 28.0
+/// Column widths. The bar follows the interface scale, the others do not.
+const COL_BAR: f64 = 110.0
+const COL_PCT: f64 = 62.0
+const COL_SIZE: f64 = 92.0
+const COL_DISK: f64 = 100.0
+const COL_ITEMS: f64 = 82.0
+const COL_FILES: f64 = 82.0
+const COL_DIRS: f64 = 74.0
+const COL_DATE: f64 = 128.0
+const COL_OWNER: f64 = 128.0
+const COL_DELTA: f64 = 100.0
+const COL_DELTA_PCT: f64 = 70.0
+const COL_STATUS: f64 = 84.0
+
+/// Colours of the subtree bars, one per depth.
+priv const DEPTH_COLORS: [u32; 8] = [
+    0x3b82f6ff,
+    0xef4444ff,
+    0x22c55eff,
+    0xeab308ff,
+    0xa855f7ff,
+    0x06b6d4ff,
+    0xf97316ff,
+    0xec4899ff,
+]
+
+const FOLDER_COLOR: u32 = 0xe0b04aff
+const GREW_COLOR: u32 = 0xe74c3cff
+const SHRANK_COLOR: u32 = 0x2ecc71ff
+
+/// A column of a row: one line of text in a box of a fixed width.
+struct Cell {
+    text: String,
+    width: f64,
+    color: u32,
+    weight: i32,
+    at: At,
+}
+
+fn cell(text: String, width: f64, color: u32, weight: i32 = REGULAR, at: At = At.Right): Cell {
+    Cell { text, width, color, weight, at }
+}
+
+/// What a header button does and how it looks.
+struct Head {
+    id: str,
+    label: String,
+    column: SortColumn,
+    /// None takes the space that is left.
+    width: Option<f64>,
+    right: bool,
+    /// Not a button.
+    fixed: bool,
+}
+
+/// The name part of a tree or list row.
+struct NameCell {
+    left: f64,
+    icon: Icon,
+    icon_color: u32,
+    text: String,
+    color: u32,
+    weight: i32,
+    /// Texts after the name that never shrink.
+    notes: List<String>,
+    /// A small tinted label after them.
+    badge: String,
+    /// Muted text that takes what is left.
+    after: String,
+}
+
+/// How a row is painted behind its text.
+struct RowLook : Copy {
+    odd: bool,
+    chosen: bool,
+    /// The title of a group, on the colour of a header.
+    head: bool,
+}
+
+priv fn order(desc: bool, ord: Ordering): Ordering {
+    if desc {
+        ord.reverse()
+    } else {
+        ord
+    }
+}
+
+priv fn compare_text(a: str, b: str): Ordering {
+    a.cmp(&b)
+}
+
+/// The children of a folder in display order.
+fn child_order(tree: &Tree, diff: Option<&ScanDiff>, node: &Node, sort: (SortColumn, bool)): List<u32> {
+    let kids = tree.children(node)
+    let mut out = List<u32>.with_capacity(kids.len())
+    for i in 0..kids.len() {
+        out.push(i as u32)
+    }
+    let (key, desc) = sort
+    if key == SortColumn.Size && desc {
+        // Children are stored in this order.
+        return out
+    }
+    let number = |i: usize|: i64 {
+        let n = &kids[i]
+        match key {
+            SortColumn.Size => n.size as i64,
+            SortColumn.Disk => n.disk_size as i64,
+            SortColumn.Items => n.items() as i64,
+            SortColumn.Files => n.files as i64,
+            SortColumn.Dirs => n.dirs as i64,
+            SortColumn.Modified => n.modified(),
+            SortColumn.Delta => match diff {
+                Option.Some(d) => match d.change(n) {
+                    Option.Some(c) => c.delta,
+                    Option.None => 0,
+                }
+                Option.None => 0,
+            }
+            // Unchanged sorts after everything that moved.
+            SortColumn.Status => match diff {
+                Option.Some(d) => match d.change(n) {
+                    Option.Some(c) => c.status.rank() as i64,
+                    Option.None => 3,
+                }
+                Option.None => 3,
+            }
+            _ => 0,
+        }
+    }
+    if key == SortColumn.Name || key == SortColumn.Owner {
+        let mut keys = List<String>.with_capacity(kids.len())
+        for i in 0..kids.len() {
+            keys.push(
+                if key == SortColumn.Name {
+                    tree.name(&kids[i]).to_lowercase()
+                } else {
+                    (tree.owner_name(tree.child_owner(node, i)) orelse "").to_lowercase()
+                },
+            )
+        }
+        let names = key == SortColumn.Name
+        out.sort_by(|a: &u32, b: &u32|: Ordering {
+            let (i, k) = (*a as usize, *b as usize)
+            // Folders come first, whatever the direction.
+            if names && kids[i].is_dir() != kids[k].is_dir() {
+                return if kids[i].is_dir() { Ordering.Less } else { Ordering.Greater }
+            }
+            order(desc, compare_text(keys[i], keys[k]))
+        })
+        return out
+    }
+    let mut keys = List<i64>.with_capacity(kids.len())
+    for i in 0..kids.len() {
+        keys.push(number(i))
+    }
+    out.sort_by(|a: &u32, b: &u32|: Ordering { order(desc, keys[*a as usize].cmp(&keys[*b as usize])) })
+    out
+}
+
+/// Walks a tree and collects its visible rows.
+priv struct Walk {
+    tree: &Tree,
+    diff: Option<&ScanDiff>,
+    sort: (SortColumn, bool),
+    hide_empty: bool,
+    filter: &Filter,
+    owner: Option<u16>,
+    finding: bool,
+}
+
+Walk {
+    /// A folder is empty when nothing below it is a file. Unreadable folders are kept, because
+    /// their contents are unknown, and the root is never hidden.
+    priv fn hidden(&self, node: &Node, depth: usize): bool {
+        self.hide_empty && depth > 0 && node.is_dir() && !node.error() && node.files == 0
+    }
+
+    /// Add a node and its expanded descendants.
+    fn open(&self, node: &Node, at: &mut NodePath, depth: usize, rows: &mut List<Row>) {
+        if self.hidden(node, depth) {
+            return
+        }
+        rows.push(Row { path: (*at).clone(), depth, matched: false })
+        if node.expanded() && node.is_dir() {
+            let kids = self.tree.children(node)
+            for i in child_order(self.tree, self.diff, node, self.sort).iter() {
+                at.push(i)
+                self.open(&kids[i as usize], at, depth + 1, rows)
+                let _ = at.pop()
+            }
+        }
+    }
+
+    /// Keep every match and the folders above it. Returns whether this subtree added a row.
+    fn matching(&self, node: &Node, at: &mut NodePath, depth: usize, rows: &mut List<Row>, length: usize): bool {
+        if self.hidden(node, depth) {
+            return false
+        }
+        let start = rows.len()
+        let owned = match self.owner {
+            Option.Some(want) => self.tree.owner_at(at.as_slice()) == want,
+            Option.None => true,
+        }
+        // The scan root is the context of a finder, never a result.
+        let matched =
+            owned
+            && (depth > 0 || !self.finding)
+            && self.filter.matches_at(self.tree.name(node), node, self.tree.ext_name(node), length)
+        rows.push(Row { path: (*at).clone(), depth, matched })
+        let mut kept = matched
+        if node.is_dir() {
+            let kids = self.tree.children(node)
+            for i in child_order(self.tree, self.diff, node, self.sort).iter() {
+                at.push(i)
+                let kid = &kids[i as usize]
+                let deeper = child_path_len(length, self.tree.name(kid))
+                if self.matching(kid, at, depth + 1, rows, deeper) {
+                    kept = true
+                }
+                let _ = at.pop()
+            }
+        }
+        if !kept {
+            rows.truncate(start)
+        }
+        kept
+    }
+}
+
+/// Sort the flat list of files in place.
+priv fn sort_top_files(files: &mut List<FileEntry>, sort: (SortColumn, bool)) {
+    let (key, desc) = sort
+    files.sort_by(|a: &FileEntry, b: &FileEntry|: Ordering {
+        let first = match key {
+            SortColumn.Name => compare_text(a.name.to_lowercase(), b.name.to_lowercase()),
+            SortColumn.Disk => a.disk_size.cmp(&b.disk_size),
+            SortColumn.Modified => a.modified.cmp(&b.modified),
+            SortColumn.Owner => a.owner.cmp(&b.owner),
+            _ => a.size.cmp(&b.size),
+        }
+        order(desc, if first == Ordering.Equal { compare_text(a.name, b.name) } else { first })
+    })
+}
+
+FastDir {
+    // ------------------------------------------------------------------
+    // Rows
+    // ------------------------------------------------------------------
+
+    fn rebuild_rows(&mut self) {
+        let was = self.selected_tree_path()
+        self.rows = List<Row>.new()
+        let tree = self.tree.clone() orelse return
+        // The empty-folder finder would otherwise find nothing.
+        let hide_empty =
+            self.settings.list.hide_empty_folders && self.filter.finder() != Option.Some(Finder.EmptyFolders)
+        let filtering = self.filter.is_active() || self.selected_owner.is_some()
+        let diff = self.compare_diff()
+        let me = &*self
+        let rows = match diff {
+            Option.Some(d) => tree.get().read(|t: &Tree| me.walk_rows(t, Option.Some(d.get()), hide_empty, filtering)),
+            Option.None => tree.get().read(|t: &Tree| me.walk_rows(t, Option.None, hide_empty, filtering)),
+        }
+        self.rows = rows
+        // Start on the first actual match, not on a folder shown for context.
+        let mut chosen: Option<usize> = Option.None
+        if let Option.Some(p) = was {
+            if let Option.Some(ix) = self.row_of_path(p.as_slice()) {
+                if !filtering || self.rows[ix].matched {
+                    chosen = Option.Some(ix)
+                }
+            }
+        }
+        if chosen.is_none() {
+            for i in 0..self.rows.len() {
+                if !filtering || self.rows[i].matched {
+                    chosen = Option.Some(i)
+                    break
+                }
+            }
+        }
+        self.selected = chosen
+        self.rebuild_ext_rows()
+    }
+
+    priv fn walk_rows(&self, t: &Tree, diff: Option<&ScanDiff>, hide_empty: bool, filtering: bool): List<Row> {
+        let walk = Walk {
+            tree: t,
+            diff,
+            sort: self.sort,
+            hide_empty,
+            filter: &self.filter,
+            owner: self.selected_owner,
+            finding: self.filter.finder().is_some(),
+        }
+        let mut rows = List<Row>.new()
+        let mut at = NodePath.new()
+        if filtering {
+            let _ = walk.matching(t.root(), &mut at, 0, &mut rows, root_path_len(t))
+        } else {
+            walk.open(t.root(), &mut at, 0, &mut rows)
+        }
+        rows
+    }
+
+    /// Rebuild the extension panel for the current grouping.
+    priv fn rebuild_ext_rows(&mut self) {
+        self.ext_rows = List<ExtRow>.new()
+        self.owner_rows = List<OwnerTotal>.new()
+        let tree = self.tree.clone() orelse return
+        let grouping = self.settings.list.ext_grouping
+        let (key, desc) = self.owner_sort
+        let me = &*self
+        let (owners, rows) = tree.get().read(|t: &Tree| {
+                let mut owners = List<OwnerTotal>.new()
+                let mut rows = List<ExtRow>.new()
+                if grouping == ExtGrouping.Owner && t.has_owners() {
+                    owners = t.owner_totals()
+                    owners.sort_by(|a: &OwnerTotal, b: &OwnerTotal|: Ordering {
+                        order(
+                            desc,
+                            match key {
+                                SortColumn.Name => compare_text(
+                                    (t.owner_name(a.owner) orelse "").to_lowercase(),
+                                    (t.owner_name(b.owner) orelse "").to_lowercase(),
+                                ),
+                                SortColumn.Disk => a.disk_size.cmp(&b.disk_size),
+                                SortColumn.Files => a.files.cmp(&b.files),
+                                _ => a.size.cmp(&b.size),
+                            },
+                        )
+                    })
+                    for o in owners.iter() {
+                        rows.push(ExtRow.Owner(o.owner))
+                    }
+                } else if grouping == ExtGrouping.Category {
+                    let totals = t.category_totals()
+                    let mut cats = List<(FileCategory, u64)>.new()
+                    for cat in FileCategory.all().iter() {
+                        let total = totals[cat.index()]
+                        if total.files > 0 {
+                            cats.push((cat, total.bytes))
+                        }
+                    }
+                    cats.sort_by(|a: &(FileCategory, u64), b: &(FileCategory, u64)|: Ordering {
+                        let first = b.1.cmp(&a.1)
+                        if first == Ordering.Equal {
+                            a.0.index().cmp(&b.0.index())
+                        } else {
+                            first
+                        }
+                    })
+                    for (cat, _) in cats.iter() {
+                        rows.push(ExtRow.Category(cat))
+                        if me.expanded_categories.contains(&cat) {
+                            for i in 0..t.exts.len() {
+                                if t.exts[i].files > 0 && t.exts[i].category == cat {
+                                    rows.push(ExtRow.Extension(i as u16))
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for i in 0..t.exts.len() {
+                        if t.exts[i].files > 0 {
+                            rows.push(ExtRow.Extension(i as u16))
+                        }
+                    }
+                }
+                (owners, rows)
+            })
+        self.owner_rows = owners
+        self.ext_rows = rows
+    }
+
+    fn scroll_list_to(&self, ix: usize, place: Place) {
+        self.ui.reveal("rows", ix, self.ui.s(ROW_H), self.rows.len(), place)
+    }
+
+    /// Whether the scan recorded owners.
+    fn has_owners(&self): bool {
+        let tree = self.tree.clone() orelse return false
+        tree.get().read(|t: &Tree| t.has_owners())
+    }
+
+    // ------------------------------------------------------------------
+    // Actions
+    // ------------------------------------------------------------------
+
+    priv fn set_ext_grouping(&mut self, grouping: ExtGrouping) {
+        if self.settings.list.ext_grouping == grouping {
+            return
+        }
+        self.settings.list.ext_grouping = grouping
+        self.settings.save()
+        // A highlight from the other view would keep dimming the map with no visible row selected.
+        self.set_selected_ext(Option.None)
+        self.rebuild_ext_rows()
+        self.ui.scroll_home("exts")
+    }
+
+    priv fn set_owner_sort(&mut self, key: SortColumn) {
+        self.owner_sort = next_sort(self.owner_sort, key, key != SortColumn.Name)
+        self.rebuild_ext_rows()
+        self.ui.scroll_home("exts")
+    }
+
+    priv fn toggle_category_expanded(&mut self, category: FileCategory) {
+        if !self.expanded_categories.remove(&category) {
+            let _ = self.expanded_categories.insert(category)
+        }
+        self.rebuild_ext_rows()
+    }
+
+    /// Open or close a folder row; None flips it.
+    fn set_expanded(&mut self, ix: usize, expanded: Option<bool>) {
+        let tree = self.tree.clone() orelse return
+        if ix >= self.rows.len() {
+            return
+        }
+        let at = self.rows[ix].path.clone()
+        let changed = tree.get().write(|t: &mut Tree| {
+                let n = t.get_mut(at.as_slice()) orelse return false
+                if !n.is_dir() || !n.has_children() {
+                    return false
+                }
+                let was = n.expanded()
+                n.set_expanded(expanded orelse !was)
+                true
+            })
+        if changed {
+            self.selected = Option.Some(ix)
+            self.rebuild_rows()
+        }
+    }
+
+    priv fn set_sort(&mut self, key: SortColumn) {
+        // Status reads best from "needs attention" downwards; everything else opens on its largest
+        // or newest value.
+        self.sort = next_sort(self.sort, key, key != SortColumn.Name && key != SortColumn.Status)
+        self.settings.list.sort.column = self.sort.0
+        self.settings.list.sort.descending = self.sort.1
+        // Mirror for files that predate `[list]`.
+        self.settings.sort = self.settings.list.sort
+        self.settings.save()
+        self.rebuild_rows()
+        if let Option.Some(ix) = self.selected {
+            self.scroll_list_to(ix, Place.Center)
+        }
+    }
+
+    priv fn click_row(&mut self, ix: usize, mode: ClickMode) {
+        if ix >= self.rows.len() {
+            return
+        }
+        let at = self.rows[ix].path.clone()
+        self.last_click = mode
+        self.leave_treemap()
+        self.apply_click(at, ix, mode)
+        if self.selected == Option.Some(ix) {
+            self.highlight_ext_of_row(ix)
+        }
+    }
+
+    /// Double click: explain a pseudo-item, or open or close a folder.
+    priv fn double_click_row(&mut self, ix: usize) {
+        if self.last_click != ClickMode.Plain || ix >= self.rows.len() {
+            return
+        }
+        let at = self.rows[ix].path.clone()
+        if !self.open_pseudo_item(at.clone()) {
+            self.set_expanded(ix, Option.None)
+        }
+    }
+
+    /// Highlight one extension in the map; None clears it.
+    fn set_selected_ext(&mut self, ext: Option<u16>) {
+        self.selected_ext = ext
+        self.selected_category = Option.None
+        if self.selected_owner.take().is_some() {
+            // The owner view was filtering the list.
+            self.rebuild_rows()
+        }
+    }
+
+    priv fn set_selected_category(&mut self, category: Option<FileCategory>) {
+        self.selected_category = category
+        self.selected_ext = Option.None
+        if self.selected_owner.take().is_some() {
+            self.rebuild_rows()
+        }
+    }
+
+    /// Highlight every file of one owner and filter the list to that account.
+    fn set_selected_owner(&mut self, owner: Option<u16>) {
+        if self.selected_owner == owner && self.selected_ext.is_none() && self.selected_category.is_none() {
+            return
+        }
+        self.selected_owner = owner
+        self.selected_ext = Option.None
+        self.selected_category = Option.None
+        self.rebuild_rows()
+    }
+
+    /// A selected file also highlights its extension, or its category when the map is coloured by
+    /// category.
+    priv fn highlight_ext_of_row(&mut self, ix: usize) {
+        if self.selected_owner.is_some() {
+            // Clicking a row of the owner view should not drop its filter.
+            return
+        }
+        let tree = self.tree.clone() orelse return
+        let at = self.rows[ix].path.clone()
+        let info = tree.get().read(|t: &Tree|: Option<(u16, FileCategory)> {
+                let n = t.get(at.as_slice()) orelse return Option.None
+                if n.is_dir() || n.ext == NO_EXT {
+                    return Option.None
+                }
+                Option.Some((n.ext, t.ext_category(n.ext)))
+            })
+        if let Option.Some((ext, category)) = info {
+            if self.settings.treemap.color_mode == TreemapColorMode.Category {
+                self.set_selected_category(Option.Some(category))
+            } else {
+                self.set_selected_ext(Option.Some(ext))
+            }
+        }
+    }
+
+    fn set_tab(&mut self, tab: ListTab) {
+        if self.tab == tab {
+            return
+        }
+        self.tab = tab
+        self.marked = List<NodePath>.new()
+        match tab {
+            ListTab.TopFiles => {
+                if self.top_stale {
+                    self.refresh_top_files()
+                }
+                if self.top_selected.is_none() && !self.top_files.is_empty() {
+                    self.top_selected = Option.Some(0)
+                }
+            }
+            ListTab.Removed => if self.removed_selected.is_none() && self.removed_count() > 0 {
+                self.removed_selected = Option.Some(0)
+            }
+            ListTab.Duplicates => if self.dups.selected.is_none() && !self.dups.rows.is_empty() {
+                self.dups.selected = Option.Some(0)
+            }
+            ListTab.Cleanup => if self.cleanup.is_idle() { self.start_cleanup_search() }
+            ListTab.Tree => {}
+        }
+    }
+
+    /// Recompute the list of the largest files.
+    fn refresh_top_files(&mut self) {
+        let limit = top_limit(&self.settings)
+        let mut files = match self.tree.clone() {
+            Option.Some(tree) => tree.get().read(|t: &Tree| t.top_files(limit)),
+            Option.None => List<FileEntry>.new(),
+        }
+        sort_top_files(&mut files, self.top_sort)
+        self.top_files = files
+        let keeps = match self.top_selected {
+            Option.Some(ix) => ix < self.top_files.len(),
+            Option.None => false,
+        }
+        if !keeps {
+            self.top_selected = if self.top_files.is_empty() { Option.None } else { Option.Some(0) }
+        }
+        self.top_stale = false
+    }
+
+    priv fn set_top_limit(&mut self, limit: usize) {
+        self.settings.list.top_files_limit = limit
+        self.settings.save()
+        self.refresh_top_files()
+    }
+
+    priv fn set_top_sort(&mut self, key: SortColumn) {
+        self.top_sort = next_sort(self.top_sort, key, key != SortColumn.Name)
+        let was = match self.top_selected {
+            Option.Some(ix) if ix < self.top_files.len() => Option.Some(self.top_files[ix].path.clone()),
+            _ => Option.None,
+        }
+        sort_top_files(&mut self.top_files, self.top_sort)
+        self.top_selected = if self.top_files.is_empty() { Option.None } else { Option.Some(0) }
+        if let Option.Some(at) = was {
+            for i in 0..self.top_files.len() {
+                if self.top_files[i].path == at {
+                    self.top_selected = Option.Some(i)
+                    break
+                }
+            }
+        }
+        if let Option.Some(ix) = self.top_selected {
+            self.ui.reveal("top-rows", ix, self.ui.s(ROW_H), self.top_files.len(), Place.Center)
+        }
+    }
+
+    fn select_top_row(&mut self, at: usize) {
+        if self.top_files.is_empty() {
+            return
+        }
+        let ix = at.min(self.top_files.len() - 1)
+        self.top_selected = Option.Some(ix)
+        self.marked = List<NodePath>.new()
+        self.anchor = Option.None
+        self.ui.reveal("top-rows", ix, self.ui.s(ROW_H), self.top_files.len(), Place.Top)
+    }
+
+    /// Show one of the largest files in its place in the tree.
+    fn reveal_top_file(&mut self, ix: usize) {
+        if ix >= self.top_files.len() {
+            return
+        }
+        let at = self.top_files[ix].path.clone()
+        self.reveal_from_list(at)
+    }
+
+    /// Leave a flat list for an item's place in the tree.
+    fn reveal_from_list(&mut self, at: NodePath) {
+        if self.filter.is_active() {
+            self.clear_filters()
+        }
+        self.tab = ListTab.Tree
+        self.marked = List<NodePath>.new()
+        self.reveal_in_list(at, ClickMode.Plain)
+        self.focus_main()
+    }
+
+    // ------------------------------------------------------------------
+    // Shared drawing
+    // ------------------------------------------------------------------
+
+    /// A list row painted in one go: its background, the name and the columns after it.
+    fn list_row(
+        &self,
+        id: str,
+        width: f64,
+        look: RowLook,
+        name: NameCell,
+        cells: List<Cell>,
+        extra: Fn(&mut DisplayList, Rect, bool, u32),
+    ): Element<Msg> {
+        let ui = self.ui.clone()
+        let label = name.text.clone()
+        let row_h = ui.s(ROW_H)
+        let mut fixed = 0.0
+        for c in cells.iter() {
+            fixed += ui.px(c.width)
+        }
+        // Every row keeps room for the mark of the selected one.
+        let edge = ui.px(2.0)
+        let room = (width - edge - fixed).max(ui.s(220.0))
+        let paint: Painter = |f: &mut DisplayList, r: Rect, hovered: bool, _p: bool, _o: bool| {
+            let base = ui.row_back(f, r, look, hovered)
+            extra(f, Rect.new(r.x + edge, r.y, room, r.height), hovered, base)
+            let side = ui.s(12.0)
+            let mut x = r.x + edge + name.left
+            ui.icon(f, name.icon, x, r.y + (r.height - side) / 2.0, side, name.icon_color)
+            let gap = name_gap(&ui, name.after)
+            x += side + gap
+            let end = r.x + edge + room
+            let quiet = ui.style(12.0, ui.c.muted_fg, base)
+            let mut tail = 0.0
+            for note in name.notes.iter() {
+                tail += gap + ui.text_w(note, &quiet)
+            }
+            let lit = over(fade(ui.c.primary, 0.15), base)
+            let mark = ui.style(12.0, ui.c.primary, lit)
+            let badge_w = if name.badge.is_empty() { 0.0 } else { ui.text_w(name.badge, &mark) + 2.0 * ui.s(4.0) }
+            if badge_w > 0.0 {
+                tail += gap + badge_w
+            }
+            let style = ui.style(12.0, name.color, base, name.weight)
+            f.save()
+            f.clip(r.x, r.y, end - r.x, r.height)
+            let free = (end - x - tail).max(0.0)
+            let _ = ui.text(f, Rect.new(x, r.y, free, r.height), name.text, &style)
+            x += ui.text_w(name.text, &style).min(free)
+            for note in name.notes.iter() {
+                x += gap
+                let w = ui.text_w(note, &quiet)
+                let _ = ui.text(f, Rect.new(x, r.y, w + 1.0, r.height), note, &quiet)
+                x += w
+            }
+            if badge_w > 0.0 {
+                x += gap
+                let high = ui.line_height(mark.size)
+                let area = Rect.new(x, r.y + (r.height - high) / 2.0, badge_w, high)
+                ui.fill(f, area, ui.s(4.0), lit)
+                let _ = ui.text(f, Rect.new(x + ui.s(4.0), area.y, badge_w, high), name.badge, &mark)
+                x += badge_w
+            }
+            if !name.after.is_empty() {
+                x += gap
+                let _ = ui.text(f, Rect.new(x, r.y, (end - x).max(0.0), r.height), name.after, &quiet)
+            }
+            f.restore()
+            ui.row_cells(f, Rect.new(end, r.y, r.width - end + r.x, r.height), &cells, base)
+        }
+        let el = leaf(width, row_h, paint).key(id).named(label)
+        el.semantic(Semantic.ListItem(look.chosen))
+    }
+
+    /// The buttons above a list.
+    fn list_head(
+        &self,
+        width: f64,
+        heads: List<Head>,
+        sort: (SortColumn, bool),
+        first: f64,
+        tail: Option<Element<Msg>>,
+        set: Fn(&mut FastDir, SortColumn) + Send + Sync,
+    ): Element<Msg> {
+        let ui = &self.ui
+        let c = ui.c
+        let height = ui.s(HEAD_H)
+        let inner = height - ui.hair()
+        let base = over(c.list_head, c.background)
+        let set = Shared.new(set)
+        let mut parts = List<Element<Msg>>.new()
+        let back = (*ui).clone()
+        parts.push(leaf(width, height, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                back.fill(f, r, 0.0, base)
+                back.rule_below(f, r, back.c.border)
+            }).at(0.0, 0.0))
+        let mut fixed = 0.0
+        if let Option.Some(el) = peek(&tail) {
+            fixed = el.preferred_width
+        }
+        for h in heads.iter() {
+            fixed += ui.px(h.width orelse 0.0)
+        }
+        let flexible = (width - fixed).max(ui.s(220.0))
+        let mut x = 0.0
+        for h in heads.into_iter() {
+            let w = ui.px(h.width orelse flexible)
+            let active = !h.fixed && sort.0 == h.column
+            let arrow = if sort.1 { Icon.ArrowDown } else { Icon.ArrowUp }
+            let (right, fixed_head, column) = (h.right, h.fixed, h.column)
+            let left = if h.width.is_none() { first } else { ui.s(8.0) }
+            let text = h.label.clone()
+            let paint_ui = (*ui).clone()
+            let mut el = leaf(w, inner, |f: &mut DisplayList, r: Rect, hovered: bool, _p: bool, _o: bool| {
+                let ui = &paint_ui
+                let bg = if hovered && !fixed_head { over(ui.c.list_hover, base) } else { base }
+                if bg != base {
+                    ui.fill(f, r, 0.0, bg)
+                }
+                let ink = if active { ui.c.foreground } else { ui.c.muted_fg }
+                let style = ui.style(12.0, ink, bg, SEMIBOLD)
+                if fixed_head && right {
+                    let _ = ui.text(f, Rect.new(r.x, r.y, r.width - ui.s(8.0), r.height), text, &style, At.Right)
+                    return
+                }
+                let side = ui.s(12.0)
+                let tw = ui.text_w(text, &style)
+                let whole = tw + if active { ui.s(4.0) + side } else { 0.0 }
+                let x = if right { r.x + r.width - ui.s(8.0) - whole } else { r.x + left }
+                let _ = ui.text(f, Rect.new(x, r.y, tw + 1.0, r.height), text, &style)
+                if active {
+                    ui.icon(f, arrow, x + tw + ui.s(4.0), r.y + (r.height - side) / 2.0, side, ink)
+                }
+            }).at(x, 0.0).key(h.id).named(h.label)
+            el = el.semantic(Semantic.ColumnHeader)
+            if !fixed_head {
+                let run = set.clone()
+                el = el.cursor(CursorIcon.Pointer)
+                el.event_handler = Option.Some(
+                    press_events(ui, h.id.to_string(), String.new(), Option.Some(act(|app: &mut FastDir| {
+                                let go = run.get()
+                                go(app, column)
+                            }))),
+                )
+            }
+            parts.push(el)
+            x += w
+        }
+        if let Option.Some(el) = tail {
+            let h = el.preferred_height
+            parts.push(el.at(x, ui.px((inner - h) / 2.0)))
+        }
+        let mut row = Element<Msg>.new(Kind.Stack)
+        row.children = parts
+        row.width(width).height(height)
+    }
+
+    /// A header above a list body, or a note when the list is empty.
+    fn list_table(&self, width: f64, height: f64, head: Element<Msg>, note: str, body: Element<Msg>): Element<Msg> {
+        let ui = &self.ui
+        let top = head.preferred_height
+        let room = (height - top).max(0.0)
+        let mut table = Element<Msg>.new(Kind.Stack)
+        table.children.push(head.at(0.0, 0.0))
+        if note.is_empty() {
+            table.children.push(body.width(width).height(room).at(0.0, top))
+        } else {
+            let style = ui.style(12.0, ui.c.muted_fg, ui.c.background)
+            table.children.push(ui.centered(note, style, width, room).at(0.0, top))
+        }
+        table.width(width).height(height)
+    }
+
+    // ------------------------------------------------------------------
+    // Tabs
+    // ------------------------------------------------------------------
+
+    /// The top-left panel.
+    fn list_view(&self, width: f64, height: f64): Element<Msg> {
+        let tabs = self.tab_row(width)
+        let top = tabs.preferred_height
+        let room = (height - top).max(0.0)
+        let table = match self.tab {
+            ListTab.Tree => self.tree_table(width, room),
+            ListTab.TopFiles => self.top_table(width, room),
+            ListTab.Removed => self.removed_table(width, room),
+            ListTab.Duplicates => self.duplicates_table(width, room),
+            ListTab.Cleanup => self.cleanup_table(width, room),
+        }
+        let mut view = Element<Msg>.new(Kind.Stack)
+        view.children.push(tabs.at(0.0, 0.0))
+        view.children.push(table.at(0.0, top))
+        view.width(width).height(height).key("lists")
+    }
+
+    priv fn tab_row(&self, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let c = ui.c
+        let height = ui.s(30.0)
+        let inner = height - ui.hair()
+        let base = over(c.list_head, c.background)
+        let mut parts = List<Element<Msg>>.new()
+        let back = (*ui).clone()
+        parts.push(leaf(width, height, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                back.fill(f, r, 0.0, base)
+                back.rule_below(f, r, back.c.border)
+            }).at(0.0, 0.0))
+        let mut tabs = List<(str, String, ListTab)>.new()
+        tabs.push(("tab-tree", self.tr("list.tree_tab"), ListTab.Tree))
+        let files = self.count(self.top_files.len() as u64)
+        tabs.push(("tab-top-files", self.tr_fmt("list.top_tab", [("n", files)]), ListTab.TopFiles))
+        if self.removed_count() > 0 {
+            let gone = self.count(self.removed_count() as u64)
+            tabs.push(("tab-removed", self.tr_fmt("list.removed_tab", [("n", gone)]), ListTab.Removed))
+        }
+        tabs.push(("tab-duplicates", self.duplicates_tab_label(), ListTab.Duplicates))
+        tabs.push(("tab-cleanup", self.cleanup_tab_label(), ListTab.Cleanup))
+        let mut x = ui.s(4.0)
+        for (id, label, which) in tabs.into_iter() {
+            let active = self.tab == which
+            let weight = if active { SEMIBOLD } else { REGULAR }
+            let w = ui.text_w(label, &ui.style(12.0, c.foreground, base, weight)) + 2.0 * ui.s(12.0)
+            let paint_ui = (*ui).clone()
+            let text = label.clone()
+            let mut el = leaf(w, inner, |f: &mut DisplayList, r: Rect, hovered: bool, _p: bool, _o: bool| {
+                let ui = &paint_ui
+                let ink = if active || hovered { ui.c.foreground } else { ui.c.muted_fg }
+                let _ = ui.text(
+                    f,
+                    Rect.new(r.x + ui.s(12.0), r.y, r.width, r.height - ui.px(2.0)),
+                    text,
+                    &ui.style(12.0, ink, base, weight),
+                )
+                if active {
+                    let thick = ui.px(2.0)
+                    ui.fill(f, Rect.new(r.x, r.y + r.height - thick, r.width, thick), 0.0, ui.c.primary)
+                }
+            }).at(x, 0.0).key(id).named(label).cursor(CursorIcon.Pointer)
+            el = spoken(el, Role.Tab, selected: Option.Some(active), acts: true)
+            el.event_handler = Option.Some(
+                press_events(
+                    ui,
+                    id.to_string(),
+                    String.new(),
+                    Option.Some(
+                        act(|app: &mut FastDir| app.set_tab(which)),
+                    ),
+                ),
+            )
+            parts.push(el)
+            x += w + ui.s(4.0)
+        }
+        let mut row = Element<Msg>.new(Kind.Stack)
+        row.children = parts
+        row.width(width).height(height)
+    }
+
+    // ------------------------------------------------------------------
+    // The directory tree
+    // ------------------------------------------------------------------
+
+    priv fn tree_head(&self, width: f64): Element<Msg> {
+        let show = &self.settings.list
+        let mut heads = List<Head>.new()
+        heads.push(self.head("h-name", "list.col_name", SortColumn.Name, Option.None))
+        heads.push(self.dead_head("h-subtree", "list.col_subtree", self.ui.s(COL_BAR), false))
+        heads.push(self.head("h-pct", "list.col_pct", SortColumn.Size, Option.Some(COL_PCT)))
+        heads.push(self.head("h-size", "list.col_size", SortColumn.Size, Option.Some(COL_SIZE)))
+        if self.compare.is_some() {
+            heads.push(self.head("h-delta", "list.col_delta", SortColumn.Delta, Option.Some(COL_DELTA)))
+            heads.push(self.dead_head("h-delta-pct", "list.col_delta_pct", self.ui.s(COL_DELTA_PCT), true))
+            heads.push(self.head("h-status", "list.col_status", SortColumn.Status, Option.Some(COL_STATUS)))
+        }
+        if show.show_disk {
+            heads.push(self.head("h-disk", "list.col_disk", SortColumn.Disk, Option.Some(COL_DISK)))
+        }
+        if show.show_items {
+            heads.push(self.head("h-items", "list.col_items", SortColumn.Items, Option.Some(COL_ITEMS)))
+        }
+        if show.show_files {
+            heads.push(self.head("h-files", "list.col_files", SortColumn.Files, Option.Some(COL_FILES)))
+        }
+        if show.show_folders {
+            heads.push(self.head("h-dirs", "list.col_dirs", SortColumn.Dirs, Option.Some(COL_DIRS)))
+        }
+        if show.show_modified {
+            heads.push(self.head("h-date", "list.col_date", SortColumn.Modified, Option.Some(COL_DATE)))
+        }
+        if show.show_owner && self.has_owners() {
+            heads.push(self.owner_head("h-owner"))
+        }
+        self.list_head(width, heads, self.sort, self.ui.s(24.0), Option.None, |app: &mut FastDir, key: SortColumn| {
+            app.set_sort(key)
+        })
+    }
+
+    fn head(&self, id: str, label: str, column: SortColumn, width: Option<f64>): Head {
+        Head { id, label: self.tr(label), column, width, right: width.is_some(), fixed: false }
+    }
+
+    /// A column title that does not sort.
+    fn dead_head(&self, id: str, label: str, width: f64, right: bool): Head {
+        Head { id, label: self.tr(label), column: SortColumn.Name, width: Option.Some(width), right, fixed: true }
+    }
+
+    /// The title of the widest column, when it does not sort.
+    fn wide_head(&self, id: str, label: str): Head {
+        Head { id, label: self.tr(label), column: SortColumn.Name, width: Option.None, right: false, fixed: true }
+    }
+
+    fn owner_head(&self, id: str): Head {
+        Head {
+            id,
+            label: self.tr("list.col_owner"),
+            column: SortColumn.Owner,
+            width: Option.Some(COL_OWNER),
+            right: false,
+            fixed: false,
+        }
+    }
+
+    priv fn tree_table(&self, width: f64, height: f64): Element<Msg> {
+        let head = self.tree_head(width)
+        let mut note = String.new()
+        if self.rows.is_empty() {
+            note = self.tr(if self.filter.is_active() { "list.no_match" } else { "list.empty" })
+        }
+        let body = match self.tree.clone() {
+            Option.Some(tree) if note.is_empty() => tree.get().read(|t: &Tree| {
+                    let now = treemap.RenderOptions.default().now
+                    self.ui.list("rows", self.rows.len(), self.ui.s(ROW_H), width, height, |ix: usize|: Element<Msg> {
+                        self.tree_row(t, ix, width, now)
+                    })
+                }),
+            _ => Element<Msg>.new(Kind.Stack),
+        }
+        self.list_table(width, height, head, note, self.with_item_menu(body))
+    }
+
+    /// Open the item menu where a list body was right-clicked.
+    fn with_item_menu(&self, body: Element<Msg>): Element<Msg> {
+        let mut frame = Element<Msg>.new(Kind.Stack)
+        frame.children.push(body)
+        let handler: Fn(Input, Rect): Option<Msg> = |input: Input, _r: Rect|: Option<Msg> {
+            match input {
+                Input.ContextMenu(x, y) => Option.Some(act(|app: &mut FastDir| app.open_item_menu(x, y))),
+                _ => Option.None,
+            }
+        }
+        frame.event_handler = Option.Some(EventHandler.Bounds(handler))
+        frame.align_children(radish.Align.Stretch)
+    }
+
+    priv fn tree_row(&self, tree: &Tree, ix: usize, width: f64, now: i64): Element<Msg> {
+        let ui = &self.ui
+        let c = ui.c
+        let row = &self.rows[ix]
+        let at = row.path.as_slice()
+        let node =
+            tree.get(at)
+            orelse return leaf(
+                width,
+                ui.s(ROW_H),
+                |_f: &mut DisplayList, _r: Rect, _h: bool, _p: bool, _o: bool| {},
+            )
+        let show = &self.settings.list
+        let filtering = self.filter.is_active()
+        let is_dir = node.is_dir()
+        let has_children = is_dir && node.has_children()
+        // While filtering, folders above a match are shown open even if they were closed before.
+        let expanded = node.expanded() || (filtering && ix + 1 < self.rows.len() && self.rows[ix + 1].depth > row.depth)
+        let palette = palette_of(self.settings.treemap.palette)
+        let (icon, icon_color) = if node.is_special() {
+            (Icon.HardDrive, rgb(treemap.node_color_with(palette, node)))
+        } else if !is_dir {
+            (Icon.File, rgb(treemap.ext_color_with(palette, node.ext)))
+        } else if at.is_empty() {
+            (Icon.HardDrive, c.muted_fg)
+        } else if expanded {
+            (Icon.FolderOpen, FOLDER_COLOR)
+        } else {
+            (Icon.Folder, FOLDER_COLOR)
+        }
+        let mut notes = List<String>.new()
+        if node.hard_link() {
+            notes.push(self.tr("list.hard_link"))
+        }
+        if node.cloud() {
+            notes.push(self.tr("list.cloud"))
+        }
+        let indent = ui.s(4.0 + row.depth as f64 * 16.0)
+        let name = NameCell {
+            left: indent + ui.s(16.0) + ui.s(4.0),
+            icon,
+            icon_color,
+            text: self.display_name(tree.name(node)),
+            color: if node.error() { c.danger } else if filtering && row.matched { c.primary } else { c.foreground },
+            weight: if filtering && row.matched { SEMIBOLD } else if is_dir || row.matched { MEDIUM } else { REGULAR },
+            notes,
+            badge: String.new(),
+            after: String.new(),
+        }
+        let mut cells = List<Cell>.new()
+        // The bar's cell; it is always relative to the folder above.
+        cells.push(cell(String.new(), ui.s(COL_BAR), 0))
+        cells.push(cell(self.percent_of(tree, at, node), COL_PCT, c.foreground))
+        cells.push(cell(self.bytes(node.size), COL_SIZE, c.foreground, MEDIUM))
+        if let Option.Some(compare) = self.compare {
+            match compare.diff.get().change(node) {
+                Option.Some(change) => {
+                    let ink = if change.delta > 0 { GREW_COLOR } else { SHRANK_COLOR }
+                    cells.push(cell(self.signed_bytes(change.delta), COL_DELTA, ink, MEDIUM))
+                    let pct = if change.fraction().is_some() {
+                        self.signed_percent(change.delta, change.old_size)
+                    } else {
+                        "—".to_string()
+                    }
+                    cells.push(cell(pct, COL_DELTA_PCT, ink))
+                    cells.push(cell(self.change_status_label(change.status), COL_STATUS, c.muted_fg))
+                }
+                Option.None => {
+                    cells.push(cell(String.new(), COL_DELTA, c.muted_fg))
+                    cells.push(cell(String.new(), COL_DELTA_PCT, c.muted_fg))
+                    cells.push(cell(self.tr("change.same"), COL_STATUS, c.muted_fg))
+                }
+            }
+        }
+        let number = |on: bool, n: u64|: String {
+            if on {
+                self.count(n)
+            } else {
+                String.new()
+            }
+        }
+        if show.show_disk {
+            cells.push(cell(self.bytes(node.disk_size), COL_DISK, c.foreground))
+        }
+        if show.show_items {
+            cells.push(cell(number(is_dir, node.items()), COL_ITEMS, c.muted_fg))
+        }
+        if show.show_files {
+            cells.push(cell(number(is_dir, node.files as u64), COL_FILES, c.muted_fg))
+        }
+        if show.show_folders {
+            cells.push(cell(number(is_dir, node.dirs as u64), COL_DIRS, c.muted_fg))
+        }
+        if show.show_modified {
+            let ink = if show.age_tint { rgb(treemap.age_color(node.modified(), now, palette)) } else { c.muted_fg }
+            cells.push(cell(self.date(node.modified()), COL_DATE, ink))
+        }
+        if show.show_owner && tree.has_owners() {
+            let owner = (tree.owner_name(tree.owner_at(at)) orelse "").to_string()
+            cells.push(cell(owner, COL_OWNER, c.muted_fg, REGULAR, At.Left))
+        }
+        let whole = if at.is_empty() {
+            node.size
+        } else {
+            match tree.get(at[0..(at.len() - 1)]) {
+                Option.Some(p) => p.size,
+                Option.None => node.size,
+            }
+        }
+        let share = if whole == 0 { 0.0 } else { node.size as f64 / whole as f64 }
+        let bar_color = DEPTH_COLORS[row.depth % 8]
+        let chosen = if self.marked.is_empty() { self.selected == Option.Some(ix) } else { self.is_marked(at) }
+        let mark = if expanded { Icon.ChevronDown } else { Icon.ChevronRight }
+        let paint_ui = (*ui).clone()
+        let told = "{name.text}, {self.bytes(node.size)}, {self.percent_of(tree, at, node)}"
+        let mut el = self.list_row(
+            "row-{ix}",
+            width,
+            RowLook { odd: ix % 2 == 1, chosen, head: false },
+            name,
+            cells,
+            |f: &mut DisplayList, r: Rect, hovered: bool, _base: u32| {
+                let ui = &paint_ui
+                if has_children {
+                    let side = ui.s(16.0)
+                    let box = Rect.new(r.x + indent, r.y + (r.height - side) / 2.0, side, side)
+                    if hovered && ui.over_mark() {
+                        ui.fill(f, box, ui.s(4.0), ui.c.muted)
+                    }
+                    ui.icon_in(f, mark, box, ui.s(12.0), ui.c.muted_fg)
+                }
+                let pad = ui.s(8.0)
+                let tall = ui.s(10.0)
+                let track = Rect.new(
+                    r.x + r.width + pad,
+                    r.y + (r.height - tall) / 2.0,
+                    ui.s(COL_BAR) - 2.0 * pad,
+                    tall,
+                )
+                ui.fill(f, track, ui.s(4.0), ui.c.muted)
+                let w = track.width * share
+                if w > 0.0 {
+                    // The track's round corners cut the bar.
+                    f.save()
+                    f.clip(track.x, track.y, ui.px(w), track.height)
+                    ui.fill(f, track, ui.s(4.0), bar_color)
+                    f.restore()
+                }
+            },
+        )
+        let open: Option<bool> = if has_children { Option.Some(expanded) } else { Option.None }
+        el = el.named(told).semantic(Semantic.TreeItem(chosen, open, row.depth + 1))
+        el.checked = chosen
+        let hands = (*ui).clone()
+        let side = ui.s(16.0)
+        let edge = ui.px(2.0)
+        let handler: Fn(Input, Rect): Option<Msg> = |input: Input, r: Rect|: Option<Msg> {
+            let left = r.x + edge + indent
+            if let Option.Some(press) = Press.from(&input) {
+                if has_children && press.x >= left && press.x < left + side {
+                    return Option.Some(act(|app: &mut FastDir| {
+                            app.focus_main()
+                            app.set_expanded(ix, Option.None)
+                        }))
+                }
+                return Option.Some(act(|app: &mut FastDir| {
+                        app.focus_main()
+                        app.click_row(ix, press.mode())
+                    }))
+            }
+            match input {
+                Input.DoubleClick(x, _) => {
+                    if has_children && x >= left && x < left + side {
+                        return Option.None
+                    }
+                    Option.Some(act(|app: &mut FastDir| app.double_click_row(ix)))
+                }
+                Input.ContextMenu(x, y) => Option.Some(act(|app: &mut FastDir| {
+                        app.focus_main()
+                        app.click_row(ix, ClickMode.Context)
+                        app.open_item_menu(x, y)
+                    })),
+                Input.Move(x, _) => {
+                    let inside = has_children && x >= left && x < left + side
+                    if hands.set_over_mark(inside) {
+                        Option.Some(Msg.Noop)
+                    } else {
+                        Option.None
+                    }
+                }
+                Input.Leave => {
+                    let _ = hands.set_over_mark(false)
+                    Option.None
+                }
+                _ => Option.None,
+            }
+        }
+        el.event_handler = Option.Some(EventHandler.Bounds(handler))
+        el
+    }
+
+    /// Localized label for a comparison status.
+    fn change_status_label(&self, status: ChangeStatus): String {
+        self.tr(
+            match status {
+                ChangeStatus.Added => "change.new",
+                ChangeStatus.Grown => "change.grew",
+                ChangeStatus.Shrunk => "change.shrank",
+            },
+        )
+    }
+
+    // ------------------------------------------------------------------
+    // Largest files
+    // ------------------------------------------------------------------
+
+    priv fn top_table(&self, width: f64, height: f64): Element<Msg> {
+        let ui = &self.ui
+        let owners = self.settings.list.show_owner && self.has_owners()
+        let mut heads = List<Head>.new()
+        heads.push(self.head("top-name", "list.col_name", SortColumn.Name, Option.None))
+        heads.push(self.head("top-size", "list.col_size", SortColumn.Size, Option.Some(COL_SIZE)))
+        heads.push(self.head("top-disk", "list.col_disk", SortColumn.Disk, Option.Some(COL_DISK)))
+        heads.push(self.head("top-date", "list.col_date", SortColumn.Modified, Option.Some(COL_DATE)))
+        if owners {
+            heads.push(self.owner_head("top-owner"))
+        }
+        let limit = top_limit(&self.settings)
+        let now = self.count(limit as u64)
+        // The header is an odd number of pixels high, so the button sits half a pixel lower.
+        let rest = (ui.s(HEAD_H) - ui.hair() - ui.s(24.0)) / 2.0
+        let button = ui
+            .carrying(0.0, rest - ui.px(rest))
+            .button("top-limit")
+            .weight(SEMIBOLD)
+            .look(Look.Ghost)
+            .size(Size.Small)
+            .label(self.tr_fmt("list.top_n", [("n", now)]))
+            .dropdown()
+            .over(over(ui.c.list_head, ui.c.background))
+            .menu(self, |app: &FastDir|: List<Entry> {
+                let mut rows = List<Entry>.new()
+                let limit = top_limit(&app.settings)
+                for n in [100, 500, 1000, 5000] {
+                    let many = n as usize
+                    let text = app.count(many as u64)
+                    rows.push(
+                        item(app.tr_fmt("list.top_n", [("n", text)]), act(|app: &mut FastDir| app.set_top_limit(many)))
+                            .checked(limit == many)
+                            .weight(SEMIBOLD)
+                            .row(),
+                    )
+                }
+                rows
+            })
+            .build()
+        let head = self.list_head(
+            width,
+            heads,
+            self.top_sort,
+            ui.s(8.0),
+            Option.Some(button),
+            |app: &mut FastDir, key: SortColumn| { app.set_top_sort(key) },
+        )
+        let note = if self.top_files.is_empty() { self.tr("list.no_files") } else { String.new() }
+        let body = match self.tree.clone() {
+            Option.Some(tree) if note.is_empty() => tree.get().read(|t: &Tree| {
+                    self.ui.list(
+                        "top-rows",
+                        self.top_files.len(),
+                        self.ui.s(ROW_H),
+                        width,
+                        height,
+                        |ix: usize|: Element<Msg> { self.top_row(t, ix, width, owners) },
+                    )
+                }),
+            _ => Element<Msg>.new(Kind.Stack),
+        }
+        self.list_table(width, height, head, note, self.with_item_menu(body))
+    }
+
+    priv fn top_row(&self, tree: &Tree, ix: usize, width: f64, owners: bool): Element<Msg> {
+        let ui = &self.ui
+        let c = ui.c
+        let entry = &self.top_files[ix]
+        // The folder, relative to the scan root.
+        let mut folder = String.new()
+        if let Option.Some(p) = tree.fs_path(entry.path.as_slice()) {
+            if let Option.Some(up) = p.parent() {
+                folder = relative_to(up.as_str(), tree.root_path.as_str())
+            }
+        }
+        let name = NameCell {
+            left: ui.s(8.0),
+            icon: Icon.File,
+            icon_color: rgb(treemap.ext_color(entry.ext)),
+            text: entry.name.clone(),
+            color: c.foreground,
+            weight: MEDIUM,
+            notes: List<String>.new(),
+            badge: String.new(),
+            after: folder,
+        }
+        let mut cells = List<Cell>.new()
+        cells.push(cell(format.bytes(entry.size), COL_SIZE, c.foreground, MEDIUM))
+        cells.push(cell(format.bytes(entry.disk_size), COL_DISK, c.foreground))
+        cells.push(cell(self.date(entry.modified), COL_DATE, c.muted_fg))
+        if owners {
+            let owner = (tree.owner_name(entry.owner) orelse "").to_string()
+            cells.push(cell(owner, COL_OWNER, c.muted_fg, REGULAR, At.Left))
+        }
+        let look = RowLook { odd: ix % 2 == 1, chosen: self.top_selected == Option.Some(ix), head: false }
+        let mut el = self.list_row("top-row-{ix}", width, look, name, cells, plain_row)
+        let row_ix = ix
+        let handler: Fn(Input, Rect): Option<Msg> = |input: Input, _r: Rect|: Option<Msg> {
+            let ix = row_ix
+            match input {
+                Input.Down(_, _) | Input.ShiftDown(_, _) => Option.Some(act(|app: &mut FastDir| {
+                        app.focus_main()
+                        app.leave_treemap()
+                        app.select_top_row(ix)
+                    })),
+                Input.DoubleClick(_, _) => Option.Some(act(|app: &mut FastDir| app.reveal_top_file(ix))),
+                Input.ContextMenu(x, y) => Option.Some(act(|app: &mut FastDir| {
+                        app.focus_main()
+                        app.select_top_row(ix)
+                        app.open_item_menu(x, y)
+                    })),
+                _ => Option.None,
+            }
+        }
+        el.event_handler = Option.Some(EventHandler.Bounds(handler))
+        el
+    }
+
+    // ------------------------------------------------------------------
+    // Removed items
+    // ------------------------------------------------------------------
+
+    priv fn removed_table(&self, width: f64, height: f64): Element<Msg> {
+        let ui = &self.ui
+        let mut heads = List<Head>.new()
+        heads.push(self.head("removed-name", "list.col_name", SortColumn.Name, Option.None))
+        heads.push(self.head("removed-size", "list.col_size", SortColumn.Size, Option.Some(COL_SIZE)))
+        heads.push(self.head("removed-disk", "list.col_disk", SortColumn.Disk, Option.Some(COL_DISK)))
+        heads.push(self.head("removed-date", "list.col_date", SortColumn.Modified, Option.Some(COL_DATE)))
+        heads.push(self.dead_head("removed-status", "list.col_status", ui.s(COL_STATUS), true))
+        let head = self.list_head(
+            width,
+            heads,
+            self.removed_sort,
+            ui.s(8.0),
+            Option.None,
+            |app: &mut FastDir, key: SortColumn| { app.set_removed_sort(key) },
+        )
+        let count = self.removed_count()
+        let note = if count == 0 { self.tr("list.removed_empty") } else { String.new() }
+        let body = ui.list("removed-rows", count, ui.s(ROW_H), width, height, |ix: usize|: Element<Msg> {
+            self.removed_row(ix, width)
+        })
+        self.list_table(width, height, head, note, body)
+    }
+
+    priv fn removed_row(&self, ix: usize, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let c = ui.c
+        let blank = |_f: &mut DisplayList, _r: Rect, _h: bool, _p: bool, _o: bool| {}
+        let entry = match self.compare {
+            Option.Some(found) => found.diff.get().removed()[found.removed_order[ix]].clone(),
+            Option.None => return leaf(width, ui.s(ROW_H), blank),
+        }
+        let name = NameCell {
+            left: ui.s(8.0),
+            icon: if entry.is_dir { Icon.Folder } else { Icon.File },
+            icon_color: if entry.is_dir { FOLDER_COLOR } else { c.muted_fg },
+            text: entry.path.clone(),
+            color: c.muted_fg,
+            weight: REGULAR,
+            notes: List<String>.new(),
+            badge: String.new(),
+            // Marks the wide gap of the flat lists.
+            after: " ".to_string(),
+        }
+        let mut cells = List<Cell>.new()
+        cells.push(cell(self.bytes(entry.size), COL_SIZE, c.foreground))
+        cells.push(cell(self.bytes(entry.disk_size), COL_DISK, c.foreground))
+        cells.push(cell(self.date(entry.modified), COL_DATE, c.muted_fg))
+        cells.push(cell(self.tr("change.removed"), COL_STATUS, c.danger))
+        let look = RowLook { odd: ix % 2 == 1, chosen: self.removed_selected == Option.Some(ix), head: false }
+        let mut el = self.list_row("removed-row-{ix}", width, look, name, cells, plain_row)
+        el.event_handler = Option.Some(on_down(act(|app: &mut FastDir| {
+                    app.focus_main()
+                    app.select_removed_row(ix)
+                })))
+        el
+    }
+
+    // ------------------------------------------------------------------
+    // Extensions, categories and owners
+    // ------------------------------------------------------------------
+
+    /// The top-right panel.
+    fn ext_view(&self, width: f64, height: f64, slip: f64): Element<Msg> {
+        let carried = self.ui.carrying(slip, 0.0)
+        let ui = &carried
+        let c = ui.c
+        // The split handle floats over the panel's border and hides it.
+        let edge = ui.hair()
+        let inner = width - edge
+        let base = over(c.list_head, c.background)
+        let grouping = self.settings.list.ext_grouping
+        let has_owners = self.has_owners()
+        let grouped = grouping == ExtGrouping.Category
+        let owners = grouping == ExtGrouping.Owner && has_owners
+        let mut parts = List<Element<Msg>>.new()
+        let line = ui.s(24.0)
+        let back = (*ui).clone()
+        parts.push(leaf(width, height, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                for i in 0..2 {
+                    let strip = Rect.new(r.x + edge, r.y + i as f64 * line, inner, line)
+                    back.fill(f, strip, 0.0, base)
+                    back.rule_below(f, strip, back.c.border)
+                }
+            }).at(0.0, 0.0))
+
+        // The grouping switch.
+        let text_h = ui.line_height(ui.s(12.0))
+        let mut x = edge + ui.s(8.0)
+        let mut modes = List<(str, str, ExtGrouping, bool)>.new()
+        modes.push(("ext-by-extension", "list.by_extension", ExtGrouping.Extension, !grouped && !owners))
+        modes.push(("ext-by-category", "list.by_category", ExtGrouping.Category, grouped))
+        if has_owners {
+            modes.push(("ext-by-owner", "list.by_owner", ExtGrouping.Owner, owners))
+        }
+        for (id, label, mode, on) in modes.iter() {
+            let text = self.tr(label)
+            let w = ui.text_w(text, &ui.style(12.0, c.foreground, base)) + 2.0 * ui.s(4.0)
+            let paint_ui = (*ui).clone()
+            let shown = text.clone()
+            let mut el = leaf(w, text_h, |f: &mut DisplayList, r: Rect, hovered: bool, _p: bool, _o: bool| {
+                let ui = &paint_ui
+                let mut bg = base
+                if hovered || on {
+                    bg = over(if hovered { ui.c.list_hover } else { ui.c.list_active }, base)
+                    ui.fill(f, r, ui.s(4.0), bg)
+                }
+                let _ = ui.text(
+                    f,
+                    Rect.new(r.x + ui.s(4.0), r.y, r.width, r.height),
+                    shown,
+                    &ui.style(12.0, ui.c.foreground, bg),
+                )
+            }).at(x, ui.px((line - ui.hair() - text_h) / 2.0)).key(id).named(text).cursor(CursorIcon.Pointer)
+            el = spoken(el, Role.Tab, selected: Option.Some(on))
+            el.event_handler = Option.Some(on_down(act(|app: &mut FastDir| app.set_ext_grouping(mode))))
+            parts.push(el)
+            x += w + ui.s(2.0)
+        }
+
+        for el in self.ext_heads(edge, inner, line, grouped, owners, base, slip).into_iter() {
+            parts.push(el)
+        }
+        let mut top = 2.0 * line
+        let totals = match self.tree.clone() {
+            Option.Some(tree) => tree.get().read(|t: &Tree| t.category_totals()),
+            Option.None => [CategoryTotal { bytes: 0, files: 0 }; 10],
+        }
+        let mut sum: u64 = 0
+        for t in totals.iter() {
+            sum += t.bytes
+        }
+        if grouped && sum > 0 {
+            // One strip that shows how the categories divide the space.
+            let tall = ui.s(14.0)
+            let paint_ui = (*ui).clone()
+            parts.push(leaf(inner, tall, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                    let ui = &paint_ui
+                    ui.fill(f, r, 0.0, base)
+                    let mut x = r.x
+                    for i in 0..10 {
+                        let ix = i as usize
+                        let w = r.width * totals[ix].bytes as f64 / sum as f64
+                        if w > 0.0 {
+                            ui.fill(f, Rect.new(x, r.y, w, r.height - ui.hair()), 0.0, rgb(treemap.category_color(ix)))
+                            x += w
+                        }
+                    }
+                    ui.rule_below(f, r, ui.c.border)
+                }).at(edge, top))
+            top += tall
+        }
+        let room = (height - top).max(0.0)
+        if let Option.Some(tree) = self.tree.clone() {
+            let list = tree.get().read(|t: &Tree| {
+                    let total = t.root().size.max(1)
+                    ui.list("exts", self.ext_rows.len(), ui.s(ROW_H), inner, room, |ix: usize|: Element<Msg> {
+                        self.ext_row(t, ix, inner, total, &totals, sum, grouped, slip)
+                    })
+                })
+            parts.push(list.width(inner).height(room).at(edge, top))
+        }
+        let mut view = Element<Msg>.new(Kind.Stack)
+        view.children = parts
+        view.width(width).height(height).key("ext-panel")
+    }
+
+    /// Column titles of the panel.
+    priv fn ext_heads(&self, edge: f64, inner: f64, line: f64, grouped: bool, owners: bool, base: u32, slip: f64): List<
+        Element<Msg>,
+    > {
+        let ui = &self.ui
+        let c = ui.c
+        let mut out = List<Element<Msg>>.new()
+        let (pad, space) = (ui.s(8.0), ui.s(8.0))
+        let height = line - ui.hair()
+        let start = edge + pad + ui.s(10.0) + space
+        let end = edge + inner - pad
+        let style = ui.style(12.0, c.muted_fg, base, SEMIBOLD)
+        if !owners {
+            let mut x = end
+            for (label, w) in [("list.files_col", 64.0), ("list.col_pct", 48.0), ("list.bytes_col", 70.0)] {
+                let wide = ui.s(w)
+                x -= wide
+                out.push(ui.boxed_text(self.tr(label), style, wide, height, At.Right).at(x, line))
+                x -= space
+            }
+            let label = self.tr(if grouped { "list.category_col" } else { "list.ext_col" })
+            out.push(
+                ui
+                    .carrying(slip, 0.0)
+                    .boxed_text(label, style, (x - start).max(ui.s(50.0)), height, At.Left)
+                    .at(start, line),
+            )
+            return out
+        }
+        let mut cols = List<(str, str, SortColumn, f64)>.new()
+        cols.push(("owner-h-files", "list.files_col", SortColumn.Files, 56.0))
+        cols.push(("owner-h-pct", "list.col_pct", SortColumn.Size, 44.0))
+        cols.push(("owner-h-disk", "list.col_disk", SortColumn.Disk, 70.0))
+        cols.push(("owner-h-size", "list.bytes_col", SortColumn.Size, 64.0))
+        cols.push(("owner-h-name", "list.owner_col", SortColumn.Name, 0.0))
+        let mut x = end
+        for (id, label, column, w) in cols.iter() {
+            let first = w == 0.0
+            let wide = if first { (x - start).max(ui.s(50.0)) } else { ui.s(w) }
+            x -= wide
+            let active = self.owner_sort.0 == column
+            let arrow = if self.owner_sort.1 { Icon.ArrowDown } else { Icon.ArrowUp }
+            let text = self.tr(label)
+            let shown = text.clone()
+            let paint_ui = (*ui).clone()
+            let mut el = leaf(wide, height, |f: &mut DisplayList, r: Rect, hovered: bool, _p: bool, _o: bool| {
+                let ui = &paint_ui
+                let bg = if hovered { over(ui.c.list_hover, base) } else { base }
+                if hovered {
+                    ui.fill(f, r, 0.0, bg)
+                }
+                let ink = if active { ui.c.foreground } else { ui.c.muted_fg }
+                let style = ui.style(12.0, ink, bg, SEMIBOLD)
+                let side = ui.s(12.0)
+                let tw = ui.text_w(shown, &style)
+                let whole = tw + if active { ui.s(4.0) + side } else { 0.0 }
+                let x = if first { r.x + ui.s(8.0) } else { r.x + r.width - ui.s(8.0) - whole }
+                let _ = ui.text(f, Rect.new(x, r.y, tw + 1.0, r.height), shown, &style)
+                if active {
+                    ui.icon(f, arrow, x + tw + ui.s(4.0), r.y + (r.height - side) / 2.0, side, ink)
+                }
+            }).at(if first { start } else { x }, line).key(id).named(text).cursor(CursorIcon.Pointer)
+            el = el.semantic(Semantic.ColumnHeader)
+            el.event_handler = Option.Some(
+                press_events(
+                    ui,
+                    id.to_string(),
+                    String.new(),
+                    Option.Some(
+                        act(|app: &mut FastDir| app.set_owner_sort(column)),
+                    ),
+                ),
+            )
+            out.push(el)
+            x -= space
+        }
+        out
+    }
+
+    priv fn ext_row(
+        &self,
+        tree: &Tree,
+        ix: usize,
+        width: f64,
+        total: u64,
+        totals: &[CategoryTotal; 10],
+        sum: u64,
+        grouped: bool,
+        slip: f64,
+    ): Element<Msg> {
+        let ui = &self.ui
+        let c = ui.c
+        let lang = self.settings.locale.language.as_str()
+        let palette = palette_of(self.settings.treemap.palette)
+        let mut cells = List<Cell>.new()
+        let mut name = String.new()
+        let mut weight = REGULAR
+        let mut color: u32 = 0
+        let mut lead = 0.0
+        let mut chosen = false
+        let mut share = -1.0
+        let mut mark: Option<Icon> = Option.None
+        let mut pick = Msg.Noop
+        let mut open: Option<Msg> = Option.None
+        let gap = ui.s(8.0)
+        match self.ext_rows[ix] {
+            ExtRow.Category(category) => {
+                let t = totals[category.index()]
+                name = fastdir_locale.category_name(category.id(), lang).to_string()
+                weight = SEMIBOLD
+                color = rgb(treemap.category_color(category.index()))
+                chosen = self.selected_category == Option.Some(category)
+                share = (t.bytes as f64 / sum.max(1) as f64).clamp(0.0, 1.0)
+                mark = Option.Some(
+                    if self.expanded_categories.contains(&category) { Icon.ChevronDown } else { Icon.ChevronRight },
+                )
+                lead = ui.s(16.0) + gap
+                cells.push(cell(self.bytes(t.bytes), ui.s(70.0), c.foreground, MEDIUM))
+                cells.push(cell(format.percent_in(t.bytes, total, lang), ui.s(48.0), c.muted_fg))
+                cells.push(cell(self.count(t.files), ui.s(64.0), c.muted_fg))
+                pick = act(|app: &mut FastDir| {
+                    app.focus_main()
+                    let on = app.selected_category == Option.Some(category)
+                    app.set_selected_category(if on { Option.None } else { Option.Some(category) })
+                })
+                open = Option.Some(act(|app: &mut FastDir| {
+                        app.focus_main()
+                        app.toggle_category_expanded(category)
+                    }))
+            }
+            ExtRow.Extension(ext) => {
+                if (ext as usize) < tree.exts.len() {
+                    let e = &tree.exts[ext as usize]
+                    name = e.name.clone()
+                    cells.push(cell(self.bytes(e.bytes), ui.s(70.0), c.foreground, MEDIUM))
+                    cells.push(cell(format.percent_in(e.bytes, total, lang), ui.s(48.0), c.muted_fg))
+                    cells.push(cell(self.count(e.files), ui.s(64.0), c.muted_fg))
+                }
+                color = rgb(treemap.ext_color_with(palette, ext))
+                chosen = self.selected_ext == Option.Some(ext)
+                if grouped {
+                    lead = ui.s(16.0) + gap
+                }
+                pick = act(|app: &mut FastDir| {
+                    app.focus_main()
+                    let on = app.selected_ext == Option.Some(ext)
+                    app.set_selected_ext(if on { Option.None } else { Option.Some(ext) })
+                })
+            }
+            ExtRow.Owner(owner) => {
+                name = match tree.owner_name(owner) {
+                    Option.Some(n) => n.to_string(),
+                    Option.None => self.tr("list.unknown_owner"),
+                }
+                for o in self.owner_rows.iter() {
+                    if o.owner == owner {
+                        cells.push(cell(self.bytes(o.size), ui.s(64.0), c.foreground, MEDIUM))
+                        cells.push(cell(self.bytes(o.disk_size), ui.s(70.0), c.muted_fg))
+                        cells.push(cell(format.percent_in(o.size, total, lang), ui.s(44.0), c.muted_fg))
+                        cells.push(cell(self.count(o.files), ui.s(56.0), c.muted_fg))
+                        break
+                    }
+                }
+                color = rgb(treemap.ext_color_with(palette, owner))
+                chosen = self.selected_owner == Option.Some(owner)
+                pick = act(|app: &mut FastDir| {
+                    app.focus_main()
+                    let on = app.selected_owner == Option.Some(owner)
+                    app.set_selected_owner(if on { Option.None } else { Option.Some(owner) })
+                })
+            }
+        }
+        let look = RowLook { odd: ix % 2 == 1, chosen, head: false }
+        let paint_ui = (*ui).clone()
+        let mut spoken_row = name.clone()
+        for cell in cells.iter().take(2) {
+            spoken_row.push_str(", ")
+            spoken_row.push_str(cell.text)
+        }
+        let edge = ui.px(2.0)
+        let pad = edge + ui.s(8.0)
+        let side = ui.s(16.0)
+        let mut el = leaf(width, ui.s(ROW_H), |f: &mut DisplayList, r: Rect, hovered: bool, _p: bool, _o: bool| {
+            let ui = &paint_ui
+            let base = ui.row_back(f, r, look, hovered)
+            let mut x = r.x + pad + slip
+            if let Option.Some(icon) = mark {
+                let box = Rect.new(x, r.y + (r.height - side) / 2.0, side, side)
+                if hovered && ui.over_mark() {
+                    ui.fill(f, box, ui.s(4.0), ui.c.list_hover)
+                }
+                ui.icon_in(f, icon, box, ui.s(12.0), ui.c.muted_fg)
+            }
+            x += lead
+            let dot = ui.s(10.0)
+            ui.fill(f, Rect.new(x, r.y + (r.height - dot) / 2.0, dot, dot), ui.s(4.0), color)
+            x += dot + gap
+            let mut end = r.x + r.width - ui.s(8.0)
+            let mut i = cells.len()
+            while i > 0 {
+                i -= 1
+                let cell = &cells[i]
+                end -= cell.width
+                let _ = ui.text(
+                    f,
+                    Rect.new(end, r.y, cell.width, r.height),
+                    cell.text,
+                    &ui.style(12.0, cell.color, base, cell.weight),
+                    At.Right,
+                )
+                end -= gap
+            }
+            let _ = ui.text(
+                f,
+                Rect.new(x, r.y, (end - x).max(ui.s(50.0)), r.height),
+                name,
+                &ui.style(12.0, ui.c.foreground, base, weight),
+            )
+            if share >= 0.0 {
+                ui.fill(f, Rect.new(r.x + edge, r.y + r.height - edge, (r.width - edge) * share, edge), 0.0, color)
+            }
+        }).key("ext-row-{ix}").named(spoken_row).cursor(CursorIcon.Pointer)
+        el = el.semantic(Semantic.ListItem(chosen))
+        el.checked = chosen
+        let hands = (*ui).clone()
+        let handler: Fn(Input, Rect): Option<Msg> = |input: Input, r: Rect|: Option<Msg> {
+            let left = r.x + pad
+            match input {
+                Input.Down(x, _) | Input.ShiftDown(x, _) => {
+                    if let Option.Some(m) = open.clone() {
+                        if x >= left && x < left + side {
+                            return Option.Some(m)
+                        }
+                    }
+                    Option.Some(pick.clone())
+                }
+                Input.Move(x, _) if open.is_some() => {
+                    if hands.set_over_mark(x >= left && x < left + side) {
+                        Option.Some(Msg.Noop)
+                    } else {
+                        Option.None
+                    }
+                }
+                Input.Leave => {
+                    let _ = hands.set_over_mark(false)
+                    Option.None
+                }
+                _ => Option.None,
+            }
+        }
+        el.event_handler = Option.Some(EventHandler.Bounds(handler))
+        el
+    }
+}
+
+/// How many files the "largest files" tab shows.
+fn top_limit(settings: &Settings): usize {
+    settings.list.top_files_limit.max(1).min(100000)
+}
+
+/// The sort after a click on a column title.
+fn next_sort(sort: (SortColumn, bool), key: SortColumn, down: bool): (SortColumn, bool) {
+    if sort.0 == key {
+        (key, !sort.1)
+    } else {
+        (key, down)
+    }
+}
+
+/// `full` below `root`, without the separator between them.
+fn relative_to(full: str, root: str): String {
+    if !full.starts_with(root) {
+        return full.to_string()
+    }
+    let rest = full[root.len()..full.len()]
+    if rest.starts_with("\\") || rest.starts_with("/") {
+        rest[1..rest.len()].to_string()
+    } else {
+        rest.to_string()
+    }
+}
+
+/// A handler that sends a message when the button goes down.
+fn on_down(msg: Msg): EventHandler<Msg> {
+    let handler: Fn(Input, Rect): Option<Msg> = |input: Input, _r: Rect|: Option<Msg> {
+        match input {
+            Input.Down(_, _) | Input.ShiftDown(_, _) => Option.Some(msg.clone()),
+            _ => Option.None,
+        }
+    }
+    EventHandler.Bounds(handler)
+}
+
+/// A row with nothing besides its name and columns.
+fn plain_row(_f: &mut DisplayList, _r: Rect, _h: bool, _base: u32) {}
+
+/// The flat lists have wider gaps than the tree; they are the ones with text after the name.
+priv fn name_gap(ui: &Ui, after: str): f64 {
+    ui.s(if after.is_empty() { 4.0 } else { 8.0 })
+}
+
+Ui {
+    /// Paint a list row's background and return its colour.
+    fn row_back(&self, f: &mut DisplayList, r: Rect, look: RowLook, hovered: bool): u32 {
+        let c = &self.c
+        let tint = if look.chosen {
+            c.list_active
+        } else if hovered {
+            c.list_hover
+        } else if look.head {
+            c.list_head
+        } else if look.odd {
+            c.list_even
+        } else {
+            0
+        }
+        let base = over(tint, c.background)
+        if tint != 0 {
+            self.fill(f, r, 0.0, base)
+        }
+        if look.chosen {
+            self.fill(f, Rect.new(r.x, r.y, self.px(2.0), r.height), 0.0, c.list_active_border)
+        }
+        base
+    }
+
+    /// Paint a row's columns from left to right.
+    fn row_cells(&self, f: &mut DisplayList, r: Rect, cells: &List<Cell>, base: u32) {
+        let pad = self.s(8.0)
+        let mut x = r.x
+        for cell in cells.iter() {
+            if !cell.text.is_empty() {
+                let box = Rect.new(x + pad, r.y, (self.px(cell.width) - 2.0 * pad).max(0.0), r.height)
+                let _ = self.text(f, box, cell.text, &self.style(12.0, cell.color, base, cell.weight), cell.at)
+            }
+            x += self.px(cell.width)
+        }
+    }
+
+    /// Whether the pointer is on the small arrow of a row.
+    fn over_mark(&self): bool {
+        self.pulse.get().lock(|p| p.mark)
+    }
+
+    /// Returns whether that changed.
+    fn set_over_mark(&self, on: bool): bool {
+        self.pulse.get().lock(|p| {
+                let differs = p.mark != on
+                p.mark = on
+                differs
+            })
+    }
+
+    /// One line in a box of its own size.
+    fn boxed_text(&self, text: str, style: TextStyle, width: f64, height: f64, at: At): Element<Msg> {
+        let ui = (*self).clone()
+        let shown = text.to_string()
+        plain(leaf(width, height, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                let _ = ui.text(f, r, shown, &style, at)
+            }).named(text))
+    }
+
+    /// One line in the middle of a box.
+    fn centered(&self, text: str, style: TextStyle, width: f64, height: f64): Element<Msg> {
+        self.boxed_text(text, style, width, height, At.Center)
+    }
+}
+
+test "relative paths drop the root and its separator" {
+    assert_eq(relative_to("C:\\Users\\me", "C:\\Users").as_str(), "me")?
+    assert_eq(relative_to("C:\\Users", "C:\\").as_str(), "Users")?
+    assert_eq(relative_to("D:\\x", "C:\\").as_str(), "D:\\x")?
+    assert_eq(next_sort((SortColumn.Size, true), SortColumn.Size, true), (SortColumn.Size, false))?
+}

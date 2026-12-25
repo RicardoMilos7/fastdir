@@ -1,0 +1,522 @@
+/// `fastdir diff` documents: the path-based view of
+/// `fastdir_core.diff` used by the CLI and the MCP `compare_scans` tool.
+///
+/// The core diff stores changes keyed by new-tree node id and keeps removed
+/// subtrees as single entries. This module turns that into a flat, sorted
+/// list of rows with the same shape in JSON and CSV, so scripts and agents
+/// can read one schema (`fastdir.diff`) regardless of the front end.
+
+use std.path.Path
+
+use fastdir_core
+use fastdir_core.diff.{ChangeStatus, DiffTotals, ScanDiff}
+use fastdir_core.model.{Arena, DirBuilder, Node, NodePath, Subtree, Tree}
+
+use jval.JsonVal
+use schema
+
+/// Versioned document names.
+const DIFF_SCHEMA: str = "fastdir.diff"
+const SCHEMA_VERSION: u32 = 1
+
+/// One side of the comparison.
+struct DiffSide : Clone, Debug {
+    /// Root path, lossily converted so a non-Unicode path still serializes.
+    root: String,
+    /// ISO 8601 UTC, or `None` when the document did not record it.
+    scanned_at: Option<String>,
+}
+
+DiffSide {
+    fn new(root: str, scanned_at: Option<String>): DiffSide {
+        DiffSide {
+            root: root.to_string(),
+            scanned_at: scanned_at,
+        }
+    }
+
+    fn to_json(&self): JsonVal {
+        let mut obj = JsonVal.obj()
+        obj.set("root", JsonVal.str_val(self.root.as_str()))
+        obj.set("scanned_at", JsonVal.opt_str(self.scanned_at.clone()))
+        obj
+    }
+}
+
+/// The overall change, from `ScanDiff.totals`.
+struct DiffTotal : Copy, Clone, Debug {
+    old_size: u64,
+    new_size: u64,
+    /// `new_size - old_size` for the scanned bytes.
+    delta: i64,
+    /// Bytes in top-level added entries.
+    added: u64,
+    /// Bytes in top-level removed entries.
+    removed: u64,
+    added_items: u64,
+    removed_items: u64,
+    /// Change in free space when both scans carry drive volume data.
+    free_delta: Option<i64>,
+}
+
+DiffTotal {
+    fn from_totals(t: &DiffTotals): DiffTotal {
+        DiffTotal {
+            old_size: t.old_size,
+            new_size: t.new_size,
+            delta: t.net(),
+            added: t.added,
+            removed: t.removed,
+            added_items: t.added_items,
+            removed_items: t.removed_items,
+            free_delta: t.free_delta,
+        }
+    }
+
+    fn to_json(&self): JsonVal {
+        let mut obj = JsonVal.obj()
+        obj.set("old_size", JsonVal.uint(self.old_size))
+        obj.set("new_size", JsonVal.uint(self.new_size))
+        obj.set("delta", JsonVal.int(self.delta))
+        obj.set("added", JsonVal.uint(self.added))
+        obj.set("removed", JsonVal.uint(self.removed))
+        obj.set("added_items", JsonVal.uint(self.added_items))
+        obj.set("removed_items", JsonVal.uint(self.removed_items))
+        obj.set("free_delta", JsonVal.opt_i64(self.free_delta))
+        obj
+    }
+}
+
+/// One changed path.
+struct DiffEntry : Clone, Debug {
+    path: String,
+    kind: str,
+    /// `added`, `removed` or `changed`.
+    status: str,
+    old_size: u64,
+    new_size: u64,
+    delta: i64,
+    old_disk_size: u64,
+    new_disk_size: u64,
+}
+
+DiffEntry {
+    fn to_json(&self): JsonVal {
+        let mut obj = JsonVal.obj()
+        obj.set("path", JsonVal.str_val(self.path.as_str()))
+        obj.set("type", JsonVal.str_val(self.kind))
+        obj.set("status", JsonVal.str_val(self.status))
+        obj.set("old_size", JsonVal.uint(self.old_size))
+        obj.set("new_size", JsonVal.uint(self.new_size))
+        obj.set("delta", JsonVal.int(self.delta))
+        obj.set("old_disk_size", JsonVal.uint(self.old_disk_size))
+        obj.set("new_disk_size", JsonVal.uint(self.new_disk_size))
+        obj
+    }
+}
+
+/// `fastdir.diff` v1.
+struct DiffDoc : Clone, Debug {
+    schema: str,
+    version: u32,
+    fastdir_version: str,
+    old: DiffSide,
+    new: DiffSide,
+    total: DiffTotal,
+    /// Changes smaller than this were omitted.
+    min_change: u64,
+    /// Cap on `entries`, when one was given.
+    limit: Option<usize>,
+    entries: List<DiffEntry>,
+}
+
+DiffDoc {
+    fn to_json(&self): JsonVal {
+        let mut arr = JsonVal.arr()
+        for e in self.entries.iter() {
+            arr.push(e.to_json())
+        }
+        let mut obj = JsonVal.obj()
+        obj.set("schema", JsonVal.str_val(self.schema))
+        obj.set("version", JsonVal.uint(self.version as u64))
+        obj.set("fastdir_version", JsonVal.str_val(self.fastdir_version))
+        obj.set("old", self.old.to_json())
+        obj.set("new", self.new.to_json())
+        obj.set("total", self.total.to_json())
+        obj.set("min_change", JsonVal.uint(self.min_change))
+        obj.set("limit", JsonVal.opt_usize(self.limit))
+        obj.set("entries", arr)
+        obj
+    }
+}
+
+/// Build a document for `diff`, with `new` supplying paths and node kinds.
+fn document(
+    diff: &ScanDiff,
+    new_tree: &Tree,
+    old: &DiffSide,
+    new: &DiffSide,
+    min_change: u64,
+    max_depth: Option<usize>,
+    limit: Option<usize>,
+): DiffDoc {
+    DiffDoc {
+        schema: DIFF_SCHEMA,
+        version: SCHEMA_VERSION,
+        fastdir_version: fastdir_core.version(),
+        old: (*old).clone(),
+        new: (*new).clone(),
+        total: DiffTotal.from_totals(diff.totals()),
+        min_change: min_change,
+        limit: limit,
+        entries: collect_entries(diff, new_tree, min_change, max_depth, limit),
+    }
+}
+
+priv fn abs_delta(d: i64): u64 {
+    if d < 0 {
+        (0 - (d as i128)) as u64
+    } else {
+        d as u64
+    }
+}
+
+priv fn rel_component_count(p: str): usize {
+    let mut count: usize = 0
+    for seg in p.split("/") {
+        for part in seg.split("\\") {
+            if !part.is_empty() && part != "." {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+/// Every changed path, largest absolute change first.
+///
+/// Added and removed subtrees contribute one row (their top-most node), so
+/// their bytes are not repeated for every file below them. Changed folders
+/// are listed alongside their changed children, matching the GUI's list.
+fn collect_entries(
+    diff: &ScanDiff,
+    new_tree: &Tree,
+    min_change: u64,
+    max_depth: Option<usize>,
+    limit: Option<usize>,
+): List<DiffEntry> {
+    let mut entries = List<DiffEntry>.new()
+    let mut p = NodePath.new()
+    visit(diff, new_tree, new_tree.root(), &mut p, min_change, max_depth, &mut entries)
+    for removed in diff.removed() {
+        let depth = rel_component_count(removed.path.as_str())
+        let depth_skip = match max_depth {
+            Option.Some(max) => depth > max,
+            Option.None => false,
+        }
+        if depth_skip || removed.size < min_change {
+            continue
+        }
+        let full = diff.old_root().join(removed.path.as_str())
+        entries.push(DiffEntry {
+            path: full.as_str().to_string(),
+            kind: if removed.is_dir { "dir" } else { "file" },
+            status: "removed",
+            old_size: removed.size,
+            new_size: 0,
+            delta: 0 - (removed.size as i64),
+            old_disk_size: removed.disk_size,
+            new_disk_size: 0,
+        })
+    }
+    entries.sort_by(|a: &DiffEntry, b: &DiffEntry|: Ordering {
+        let ord = abs_delta(b.delta).cmp(&abs_delta(a.delta))
+        if ord != Ordering.Equal {
+            return ord
+        }
+        let la = a.path.to_lowercase()
+        let lb = b.path.to_lowercase()
+        let lord = la.cmp(&lb)
+        if lord != Ordering.Equal {
+            return lord
+        }
+        a.path.cmp(&b.path)
+    })
+    if let Option.Some(cap) = limit {
+        if entries.len() > cap {
+            entries.truncate(cap)
+        }
+    }
+    entries
+}
+
+/// A folder whose children are being listed, and the child to look at next.
+priv struct Open : Copy, Clone {
+    node: &Node,
+    next: usize,
+}
+
+/// List the changes of a node and of everything below it. The folders on the way down are kept in a list rather than
+/// on the stack, which a tree of thousands of levels would overflow.
+priv fn visit(
+    diff: &ScanDiff,
+    tree: &Tree,
+    node: &Node,
+    p: &mut NodePath,
+    min_change: u64,
+    max_depth: Option<usize>,
+    out: &mut List<DiffEntry>,
+) {
+    let mut open = List<Open>.new()
+    if list_change(diff, tree, node, p, 0, min_change, max_depth, out) {
+        open.push(Open { node, next: 0 })
+    }
+    while !open.is_empty() {
+        let depth = open.len()
+        let top = open[depth - 1]
+        let children = tree.children(top.node)
+        if top.next == children.len() {
+            let _ = open.pop()
+            let _ = p.pop()
+            continue
+        }
+        open[depth - 1].next += 1
+        p.push(top.next as u32)
+        let child = &children[top.next]
+        if list_change(diff, tree, child, p, depth, min_change, max_depth, out) {
+            open.push(Open { node: child, next: 0 })
+        } else {
+            let _ = p.pop()
+        }
+    }
+}
+
+/// List the change of one node. True when its children are to be listed too.
+priv fn list_change(
+    diff: &ScanDiff,
+    tree: &Tree,
+    node: &Node,
+    p: &mut NodePath,
+    depth: usize,
+    min_change: u64,
+    max_depth: Option<usize>,
+    out: &mut List<DiffEntry>,
+): bool {
+    // Drive pseudo-items are bookkeeping, not comparable data.
+    if node.is_volume_item() {
+        return false
+    }
+    let change_opt = diff.change(node)
+    let mut added_here = false
+    if let Option.Some(change) = change_opt {
+        added_here = change.status == ChangeStatus.Added
+        let depth_ok = match max_depth {
+            Option.Some(max) => depth <= max,
+            Option.None => true,
+        }
+        if abs_delta(change.delta) >= min_change && depth_ok {
+            let full = tree.fs_path(p.as_slice()) orelse tree.root_path.clone()
+            out.push(DiffEntry {
+                path: full.as_str().to_string(),
+                kind: if node.is_dir() { "dir" } else { "file" },
+                status: if added_here { "added" } else { "changed" },
+                old_size: change.old_size,
+                new_size: change.new_size,
+                delta: change.delta,
+                old_disk_size: change.old_disk_size,
+                new_disk_size: change.new_disk_size,
+            })
+        }
+    }
+    // An added subtree is represented by its top-most row; do not repeat its
+    // children. Stop at `max_depth` instead of walking further.
+    let stop_depth = match max_depth {
+        Option.Some(max) => depth >= max,
+        Option.None => false,
+    }
+    !added_here && node.is_dir() && !stop_depth
+}
+
+/// `fastdir diff --format csv` output.
+fn csv(entries: [DiffEntry]): String {
+    let mut out = String.from("path,type,status,old_size,new_size,delta,old_disk_size,new_disk_size\n")
+    for e in entries {
+        out.push_str(schema.csv_field(e.path.as_str()))
+        out.push_str(",{e.kind},{e.status},{e.old_size},{e.new_size},{e.delta},{e.old_disk_size},{e.new_disk_size}\n")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv enum TestItem {
+    File(str, u64),
+    Dir(str, List<TestItem>),
+}
+
+priv fn build_dir(arena: &mut Arena, items: [TestItem]): Node {
+    let mut builder = DirBuilder.new(1700000000)
+    for item in items {
+        match item {
+            TestItem.File(name, size) => builder.add_file(name, size, size, 1700000000),
+            TestItem.Dir(name, children) => {
+                let child = build_dir(arena, children.as_slice())
+                builder.add_dir(name, child)
+            }
+        }
+    }
+    builder.commit(arena)
+}
+
+priv fn mk_tree(root: str, items: [TestItem]): Tree {
+    let mut arena = Arena.default()
+    let root_node = build_dir(&mut arena, items)
+    Tree.new(Subtree.new(arena, root, root_node), Path.new(root))
+}
+
+priv fn mk_sides(): (DiffSide, DiffSide) {
+    (
+        DiffSide.new("old", Option.Some(String.from("2026-01-01T00:00:00Z"))),
+        DiffSide.new("new", Option.Some(String.from("2026-01-02T00:00:00Z"))),
+    )
+}
+
+test "diff: entries_are_sorted_by_absolute_delta" {
+    let mut old_items = List<TestItem>.new()
+    old_items.push(TestItem.File("shrink.bin", 100))
+    old_items.push(TestItem.File("grow.bin", 10))
+    old_items.push(TestItem.File("same.bin", 5))
+    let old = mk_tree("old", old_items.as_slice())
+
+    let mut new_items = List<TestItem>.new()
+    new_items.push(TestItem.File("shrink.bin", 20))
+    new_items.push(TestItem.File("grow.bin", 80))
+    new_items.push(TestItem.File("same.bin", 5))
+    new_items.push(TestItem.File("added.bin", 40))
+    let new = mk_tree("new", new_items.as_slice())
+
+    let d = fastdir_core.diff.build(&old, &new)
+    let (old_side, new_side) = mk_sides()
+    let doc = document(&d, &new, &old_side, &new_side, 0, Option.None, Option.None)
+    assert_eq(doc.schema, "fastdir.diff")?
+    assert_eq(doc.version, 1 as u32)?
+    assert_eq(doc.total.delta, (40 + 70 - 80) as i64)?
+    assert_eq(doc.entries.len(), 4)?
+    assert_eq(doc.entries[0].status, "changed")?
+    assert_eq(doc.entries[0].delta, -80 as i64)?
+    assert_eq(doc.entries[1].status, "changed")?
+    assert_eq(doc.entries[1].delta, 70 as i64)?
+    assert_eq(doc.entries[2].status, "added")?
+    assert_eq(doc.entries[2].delta, 40 as i64)?
+    assert_eq(doc.entries[3].status, "changed")?
+    assert_eq(doc.entries[3].delta, 30 as i64)?
+
+    let mut found_grow = false
+    for e in doc.entries.iter() {
+        if e.path.ends_with("grow.bin") {
+            assert_eq(e.kind, "file")?
+            assert_eq(e.old_size, 10 as u64)?
+            assert_eq(e.new_size, 80 as u64)?
+            found_grow = true
+        }
+    }
+    assert(found_grow)?
+}
+
+test "diff: added_subtree_is_one_row_and_respects_depth" {
+    let mut old_items = List<TestItem>.new()
+    old_items.push(TestItem.File("keep.bin", 1))
+    let old = mk_tree("old", old_items.as_slice())
+
+    let mut sub_items = List<TestItem>.new()
+    sub_items.push(TestItem.File("a.bin", 10))
+    sub_items.push(TestItem.File("b.bin", 20))
+    let mut new_items = List<TestItem>.new()
+    new_items.push(TestItem.File("keep.bin", 1))
+    new_items.push(TestItem.Dir("newdir", sub_items))
+    let new = mk_tree("new", new_items.as_slice())
+
+    let d = fastdir_core.diff.build(&old, &new)
+    let (old_side, new_side) = mk_sides()
+    let doc = document(&d, &new, &old_side, &new_side, 0, Option.None, Option.None)
+    let mut added = List<String>.new()
+    for e in doc.entries.iter() {
+        if e.status == "added" {
+            added.push(e.path.clone())
+        }
+    }
+    assert_eq(added.len(), 1)?
+    assert(added[0].ends_with("newdir"))?
+    assert_eq(doc.total.added, 30 as u64)?
+
+    let shallow = document(&d, &new, &old_side, &new_side, 0, Option.Some(0), Option.None)
+    assert_eq(shallow.entries.len(), 1)?
+    assert_eq(shallow.entries[0].path.as_str(), "new")?
+}
+
+test "diff: removed_rows_use_the_old_root_and_min_change" {
+    let mut gone_items = List<TestItem>.new()
+    gone_items.push(TestItem.File("a.bin", 100))
+    let mut old_items = List<TestItem>.new()
+    old_items.push(TestItem.File("keep.bin", 10))
+    old_items.push(TestItem.Dir("gone", gone_items))
+    old_items.push(TestItem.File("tiny.bin", 5))
+    let old = mk_tree("old", old_items.as_slice())
+
+    let mut new_items = List<TestItem>.new()
+    new_items.push(TestItem.File("keep.bin", 10))
+    let new = mk_tree("new", new_items.as_slice())
+
+    let d = fastdir_core.diff.build(&old, &new)
+    let (old_side, new_side) = mk_sides()
+    let doc = document(&d, &new, &old_side, &new_side, 0, Option.None, Option.None)
+    let mut rem_count: usize = 0
+    let mut found_gone = false
+    for e in doc.entries.iter() {
+        if e.status == "removed" {
+            rem_count += 1
+            if e.kind == "dir" {
+                assert(e.path.ends_with("gone"))?
+                assert_eq(e.old_size, 100 as u64)?
+                assert_eq(e.new_size, 0 as u64)?
+                assert_eq(e.delta, -100 as i64)?
+                found_gone = true
+            }
+        }
+    }
+    assert_eq(rem_count, 2)?
+    assert(found_gone)?
+
+    let filtered = document(&d, &new, &old_side, &new_side, 6, Option.None, Option.None)
+    for e in filtered.entries.iter() {
+        assert(abs_delta(e.delta) >= 6)?
+    }
+    assert_eq(filtered.entries.len(), 2)?
+}
+
+test "diff: limit_caps_and_csv_has_one_row_each" {
+    let mut old_items = List<TestItem>.new()
+    old_items.push(TestItem.File("a", 1))
+    old_items.push(TestItem.File("b", 2))
+    let old = mk_tree("old", old_items.as_slice())
+
+    let mut new_items = List<TestItem>.new()
+    new_items.push(TestItem.File("a", 5))
+    new_items.push(TestItem.File("b", 4))
+    let new = mk_tree("new", new_items.as_slice())
+
+    let d = fastdir_core.diff.build(&old, &new)
+    let (old_side, new_side) = mk_sides()
+    let doc = document(&d, &new, &old_side, &new_side, 0, Option.None, Option.Some(2))
+    assert_eq(doc.entries.len(), 2)?
+    let text = csv(doc.entries.as_slice())
+    let mut lines = List<str>.new()
+    for l in text.lines() {
+        lines.push(l)
+    }
+    assert_eq(lines.len(), 3)?
+    assert_eq(lines[0], "path,type,status,old_size,new_size,delta,old_disk_size,new_disk_size")?
+    assert(lines[1].starts_with("new"))?
+}

@@ -1,0 +1,896 @@
+/// Versioned binary scan files (`.fdscan`).
+///
+/// JSON (`fastdir.scan` and the export module's document) is the portable
+/// interchange format, but it is large and slow to load for multi-million
+/// entry scans. This module defines a compact binary alternative that keeps
+/// all the state a saved scan needs to be reopened faithfully: hard-link
+/// markers, cloud placeholders, drive pseudo-items, unreadable-folder flags,
+/// owners and timestamps.
+///
+/// # Layout
+///
+/// Integers are unsigned LEB128 varints unless stated otherwise.
+///
+/// ```text
+/// header:
+///   magic       6 bytes   "FDSCAN"
+///   version     u16 LE    VERSION (1 is still read)
+///   flags       u16 LE    bit 0: an owner table follows
+///   root_path   varint length + UTF-8 bytes
+///   scanned_at  varint    Unix seconds
+///   owners      varint count, then count * (varint length + UTF-8 bytes)
+///
+/// records (pre-order, one per node):
+///   flags       u8        bits 0-2 kind, bit 3 error, bit 4 hard link,
+///                         bit 5 owner present, bit 6 cloud (v2 only)
+///                         (version 1: bits 0-1 kind, bits 2, 3, 4 flags)
+///   name        varint length + UTF-8 bytes
+///   size        varint    logical bytes
+///   disk_size   varint    allocated bytes
+///   [dir]       files varint, dirs varint
+///   modified    u32 LE    Unix seconds (0 = unknown)
+///   [owner]     varint    index into the header's owner table
+///   [dir]       varint    child count, then that many child records
+/// ```
+
+use std.rw.{BufReader, Read, Write}
+
+use export.{ExportError, ExportOptions, ImportedScan}
+use filter.{Filter, FilterView}
+use model.{Arena, DirBuilder, MAX_NAME_LEN, NO_OWNER, Node, NodeKind, OwnerTable, Subtree, Tree}
+
+/// File magic at the start of every binary scan (`"FDSCAN"`).
+const MAGIC: [u8; 6] = [70, 68, 83, 67, 65, 78]
+
+/// Current format version. Version 2 widened the kind field to three bits for
+/// `<Alternate streams>` and added cloud placeholders; version 1 is still read.
+const VERSION: u16 = 2
+priv const MIN_VERSION: u16 = 1
+
+/// File extension (without the dot) used for binary scans.
+const EXTENSION: str = "fdscan"
+
+priv const FLAG_OWNERS: u16 = 1
+priv const FLAG_ERROR: u8 = 8
+priv const FLAG_HARD_LINK: u8 = 16
+priv const FLAG_OWNER: u8 = 32
+priv const FLAG_CLOUD: u8 = 64
+priv const KIND_MASK: u8 = 7
+
+priv const V1_FLAG_ERROR: u8 = 4
+priv const V1_FLAG_HARD_LINK: u8 = 8
+priv const V1_FLAG_OWNER: u8 = 16
+priv const V1_KIND_MASK: u8 = 3
+
+priv const MAX_PATH_BYTES: usize = 1048576
+priv const MAX_OWNER_BYTES: usize = 65536
+
+priv fn kind_to_u8(kind: NodeKind): u8 {
+    match kind {
+        NodeKind.Dir => 0,
+        NodeKind.File => 1,
+        NodeKind.FreeSpace => 2,
+        NodeKind.Unknown => 3,
+        NodeKind.Streams => 4,
+    }
+}
+
+priv fn push_varint(buf: &mut List<u8>, val_in: u64) {
+    let mut value = val_in
+    let mask7: u64 = 127
+    let cont: u8 = 128
+    loop {
+        let byte = (value & mask7) as u8
+        value = value >> 7
+        if value == 0 {
+            buf.push(byte)
+            break
+        }
+        buf.push(byte | cont)
+    }
+}
+
+priv fn push_string(buf: &mut List<u8>, text: str) {
+    push_varint(buf, text.len() as u64)
+    buf.extend_from_slice(text.as_bytes())
+}
+
+priv fn push_u16_le(buf: &mut List<u8>, value: u16) {
+    buf.push((value & 255) as u8)
+    buf.push(((value >> 8) & 255) as u8)
+}
+
+priv fn push_u32_le(buf: &mut List<u8>, value: u32) {
+    buf.push((value & 255) as u8)
+    buf.push(((value >> 8) & 255) as u8)
+    buf.push(((value >> 16) & 255) as u8)
+    buf.push(((value >> 24) & 255) as u8)
+}
+
+/// Write the subtree at `root` as a binary scan. Returns the number of nodes
+/// written (including the root).
+fn export_binary<W: Write>(
+    tree: &Tree,
+    root: [u32],
+    options: &ExportOptions,
+    scanned_at: i64,
+    out: &mut W,
+): Result<usize, ExportError> {
+    export_binary_filtered(tree, root, options, scanned_at, Option.None, out)
+}
+
+/// Like `export_binary`, but keeps only entries that match `filter` plus
+/// their ancestors.
+fn export_binary_filtered<W: Write>(
+    tree: &Tree,
+    root: [u32],
+    options: &ExportOptions,
+    scanned_at: i64,
+    filter: Option<&Filter>,
+    out: &mut W,
+): Result<usize, ExportError> {
+    match filter {
+        Option.Some(f) => {
+            let view = FilterView.new(tree, f)
+            export_binary_with_view(tree, root, options, scanned_at, Option.Some(&view), out)
+        }
+        Option.None => export_binary_with_view(tree, root, options, scanned_at, Option.None, out),
+    }
+}
+
+priv fn export_binary_with_view<W: Write>(
+    tree: &Tree,
+    root: [u32],
+    options: &ExportOptions,
+    scanned_at: i64,
+    view_ref: Option<&FilterView>,
+    out: &mut W,
+): Result<usize, ExportError> {
+    let Option.Some(root_ref) = tree.get(root) else {
+        return Result.Err(ExportError.not_found("export root not found"))
+    }
+    let root_node = *root_ref
+
+    let mut header = List<u8>.with_capacity(64)
+    header.extend_from_slice(MAGIC[0..6])
+    push_u16_le(&mut header, VERSION)
+    let owner_count = tree.owners().len()
+    let flags: u16 = if owner_count > 0 { FLAG_OWNERS } else { 0 }
+    push_u16_le(&mut header, flags)
+    let root_path = match tree.fs_path(root) {
+        Option.Some(p) => p,
+        Option.None => tree.root_path.clone(),
+    }
+    push_string(&mut header, root_path.as_str())
+    let clamped_ts: u64 = if scanned_at > 0 { scanned_at as u64 } else { 0 }
+    push_varint(&mut header, clamped_ts)
+    push_varint(&mut header, owner_count as u64)
+    for index in 0..owner_count {
+        let oname = tree.owners().name(index as u16) orelse ""
+        push_string(&mut header, oname)
+    }
+    out.write_all(header.as_slice()).map_err(|e| ExportError.io(e))?
+
+    let mut count: usize = 0
+    let mut scratch = List<u8>.with_capacity(64)
+    let mut stack = List<(Node, u16, usize)>.new()
+    stack.push((root_node, tree.owner_at(root), 0))
+    while let Option.Some((node, owner, depth)) = stack.pop() {
+        count += 1
+        let kind = node.kind()
+        let mut child_count: usize = 0
+        let within_depth = match options.max_depth {
+            Option.Some(max_d) => depth < max_d,
+            Option.None => true,
+        }
+        if kind == NodeKind.Dir && within_depth {
+            let children = tree.children(&node)
+            let mut i = children.len()
+            while i > 0 {
+                i -= 1
+                let child = &children[i]
+                if !child.is_dir() && !options.include_files {
+                    continue
+                }
+                if let Option.Some(v) = view_ref {
+                    if !v.shows(tree, child) {
+                        continue
+                    }
+                }
+                child_count += 1
+                stack.push((*child, tree.child_owner(&node, i), depth + 1))
+            }
+        }
+        scratch.clear()
+        encode_record(&mut scratch, tree, &node, owner, child_count)
+        out.write_all(scratch.as_slice()).map_err(|e| ExportError.io(e))?
+    }
+    out.flush().map_err(|e| ExportError.io(e))?
+    Result.Ok(count)
+}
+
+priv fn encode_record(buf: &mut List<u8>, tree: &Tree, node: &Node, owner: u16, child_count: usize) {
+    let kind = node.kind()
+    let mut flags = kind_to_u8(kind)
+    if node.error() {
+        flags = flags | FLAG_ERROR
+    }
+    if node.hard_link() {
+        flags = flags | FLAG_HARD_LINK
+    }
+    if node.cloud() {
+        flags = flags | FLAG_CLOUD
+    }
+    if owner != NO_OWNER {
+        flags = flags | FLAG_OWNER
+    }
+    buf.push(flags)
+    push_string(buf, tree.name(node))
+    push_varint(buf, node.size)
+    push_varint(buf, node.disk_size)
+    if kind == NodeKind.Dir {
+        push_varint(buf, node.files as u64)
+        push_varint(buf, node.dirs as u64)
+    }
+    push_u32_le(buf, node.modified() as u32)
+    if owner != NO_OWNER {
+        push_varint(buf, owner as u64)
+    }
+    if kind == NodeKind.Dir {
+        push_varint(buf, child_count as u64)
+    }
+}
+
+priv struct Decoder<R: Read> {
+    inner: BufReader<R>,
+}
+
+Decoder<R> where R: Read {
+    fn new(source: R): Decoder<R> {
+        Decoder {
+            inner: BufReader.with_capacity(65536, source),
+        }
+    }
+
+    fn read_exact_vec(&mut self, count: usize): Result<List<u8>, ExportError> {
+        let mut buf = List<u8>.with_capacity(count)
+        let mut left = count
+        while left > 0 {
+            match self.inner.read(&mut buf, left) {
+                Result.Ok(0) => return Result.Err(ExportError.unexpected_eof("truncated binary scan document")),
+                Result.Ok(n) => { left -= n }
+                Result.Err(e) => {
+                    if e.kind() == io.IoErrorKind.Interrupted {
+                        continue
+                    }
+                    return Result.Err(ExportError.io(e))
+                }
+            }
+        }
+        Result.Ok(buf)
+    }
+
+    fn read_u8(&mut self): Result<u8, ExportError> {
+        let mut buf = List<u8>.with_capacity(1)
+        loop {
+            match self.inner.read(&mut buf, 1) {
+                Result.Ok(0) => return Result.Err(ExportError.unexpected_eof("truncated binary scan document")),
+                Result.Ok(_) => return Result.Ok(buf[0]),
+                Result.Err(e) => {
+                    if e.kind() == io.IoErrorKind.Interrupted {
+                        continue
+                    }
+                    return Result.Err(ExportError.io(e))
+                }
+            }
+        }
+    }
+
+    fn read_u16_le(&mut self): Result<u16, ExportError> {
+        let bs = self.read_exact_vec(2)?
+        Result.Ok((bs[0] as u16) | ((bs[1] as u16) << 8))
+    }
+
+    fn read_u32_le(&mut self): Result<u32, ExportError> {
+        let bs = self.read_exact_vec(4)?
+        Result.Ok(
+            (bs[0] as u32) | ((bs[1] as u32) << 8) | ((bs[2] as u32) << 16) | ((bs[3] as u32) << 24),
+        )
+    }
+
+    fn read_varint(&mut self): Result<u64, ExportError> {
+        let mut value: u64 = 0
+        let mask7: u8 = 127
+        let cont: u8 = 128
+        for index in 0..10 {
+            let byte = self.read_u8()?
+            if index == 9 && byte > 1 {
+                return Result.Err(ExportError.invalid("varint overflow"))
+            }
+            let shift = (index * 7) as u64
+            value = value | (((byte & mask7) as u64) << shift)
+            if (byte & cont) == 0 {
+                return Result.Ok(value)
+            }
+        }
+        Result.Err(ExportError.invalid("varint too long"))
+    }
+
+    fn read_string(&mut self, max_len: usize): Result<String, ExportError> {
+        let len_u64 = self.read_varint()?
+        if len_u64 > (max_len as u64) {
+            return Result.Err(ExportError.invalid("string too long"))
+        }
+        let len = len_u64 as usize
+        let bs = self.read_exact_vec(len)?
+        match String.from_utf8(bs) {
+            Result.Ok(s) => Result.Ok(s),
+            Result.Err(_) => Result.Err(ExportError.invalid("string is not valid UTF-8")),
+        }
+    }
+
+    fn at_end(&mut self): Result<bool, ExportError> {
+        let mut buf = List<u8>.with_capacity(1)
+        match self.inner.read(&mut buf, 1) {
+            Result.Ok(0) => Result.Ok(true),
+            Result.Ok(_) => Result.Ok(false),
+            Result.Err(e) => Result.Err(ExportError.io(e)),
+        }
+    }
+}
+
+priv struct Record {
+    kind: NodeKind,
+    name: String,
+    size: u64,
+    disk_size: u64,
+    modified: i64,
+    is_error: bool,
+    hard_link: bool,
+    cloud: bool,
+    owner: u16,
+    child_count: u32,
+}
+
+priv struct Frame {
+    builder: DirBuilder,
+    name: String,
+    owner: u16,
+    remaining: u32,
+}
+
+Frame {
+    fn new(record: &Record): Frame {
+        let mut builder = DirBuilder.new(record.modified)
+        if record.is_error {
+            builder.set_error()
+        }
+        Frame {
+            builder: builder,
+            name: record.name.clone(),
+            owner: record.owner,
+            remaining: record.child_count,
+        }
+    }
+}
+
+priv fn read_record<R: Read>(input: &mut Decoder<R>, owner_map: [u16], version: u16): Result<Record, ExportError> {
+    let flags = input.read_u8()?
+    let (kind, error_bit, hard_link_bit, owner_bit) = if version == 1 {
+        let k = match flags & V1_KIND_MASK {
+            0 => NodeKind.Dir,
+            1 => NodeKind.File,
+            2 => NodeKind.FreeSpace,
+            _ => NodeKind.Unknown,
+        }
+        (k, V1_FLAG_ERROR, V1_FLAG_HARD_LINK, V1_FLAG_OWNER)
+    } else {
+        let k = match flags & KIND_MASK {
+            0 => NodeKind.Dir,
+            1 => NodeKind.File,
+            2 => NodeKind.FreeSpace,
+            3 => NodeKind.Unknown,
+            4 => NodeKind.Streams,
+            _ => return Result.Err(ExportError.invalid("unknown node kind in binary scan")),
+        }
+        (k, FLAG_ERROR, FLAG_HARD_LINK, FLAG_OWNER)
+    }
+    let is_error = (flags & error_bit) != 0
+    let hard_link = (flags & hard_link_bit) != 0
+    let cloud = version >= 2 && (flags & FLAG_CLOUD) != 0
+    let has_owner = (flags & owner_bit) != 0
+    let name = input.read_string(MAX_NAME_LEN)?
+    if name.is_empty() {
+        return Result.Err(ExportError.invalid("node without a name"))
+    }
+    let size = input.read_varint()?
+    let disk_size = input.read_varint()?
+    if kind == NodeKind.Dir {
+        // Read and discard stored aggregates: DirBuilder recomputes them.
+        let _ = input.read_varint()?
+        let _ = input.read_varint()?
+    }
+    let modified = input.read_u32_le()? as i64
+    let owner: u16 = if has_owner {
+        let idx_u64 = input.read_varint()?
+        if idx_u64 >= (owner_map.len() as u64) {
+            return Result.Err(ExportError.invalid("owner index out of range"))
+        }
+        owner_map[idx_u64 as usize]
+    } else {
+        NO_OWNER
+    }
+    let child_count: u32 = if kind == NodeKind.Dir {
+        let cc_u64 = input.read_varint()?
+        let max_u32: u64 = 4294967295
+        if cc_u64 > max_u32 {
+            return Result.Err(ExportError.invalid("child count out of range"))
+        }
+        cc_u64 as u32
+    } else {
+        0
+    }
+    Result.Ok(Record {
+        kind: kind,
+        name: name,
+        size: size,
+        disk_size: disk_size,
+        modified: modified,
+        is_error: is_error,
+        hard_link: hard_link,
+        cloud: cloud,
+        owner: owner,
+        child_count: child_count,
+    })
+}
+
+/// Read a binary scan document written by `export_binary` (version 1 or 2).
+fn import_binary<R: Read>(source: R): Result<ImportedScan, ExportError> {
+    let mut input = Decoder.new(source)
+    let magic = input.read_exact_vec(MAGIC.len())?
+    for i in 0..MAGIC.len() {
+        if magic[i] != MAGIC[i] {
+            return Result.Err(ExportError.invalid("not a FastDir binary scan"))
+        }
+    }
+    let version = input.read_u16_le()?
+    if version < MIN_VERSION || version > VERSION {
+        return Result.Err(ExportError.invalid("unsupported binary scan version {version}"))
+    }
+    let flags = input.read_u16_le()?
+    let root_path = input.read_string(MAX_PATH_BYTES)?
+    let scanned_at = input.read_varint()? as i64
+    let owner_count = input.read_varint()?
+    let max_owners: u64 = 65535
+    if owner_count > max_owners {
+        return Result.Err(ExportError.invalid("too many owners in binary scan"))
+    }
+    if (flags & FLAG_OWNERS) == 0 && owner_count > 0 {
+        return Result.Err(ExportError.invalid("owner table without the owners flag"))
+    }
+    let mut owners = OwnerTable.new()
+    let mut owner_map = List<u16>.with_capacity(owner_count as usize)
+    for _ in 0..(owner_count as usize) {
+        let oname = input.read_string(MAX_OWNER_BYTES)?
+        owner_map.push(owners.intern(oname.as_str()))
+    }
+
+    let first = read_record(&mut input, owner_map.as_slice(), version)?
+    if first.kind != NodeKind.Dir {
+        return Result.Err(ExportError.invalid("binary scan root must be a folder"))
+    }
+    let mut arena = Arena.new()
+    let mut frames = List<Frame>.new()
+    frames.push(Frame.new(&first))
+    let mut root_done: Option<(Node, String, u16)> = Option.None
+
+    while !frames.is_empty() {
+        let top_idx = frames.len() - 1
+        if frames[top_idx].remaining == 0 {
+            let frame = frames.pop().unwrap()
+            let node = frame.builder.commit(&mut arena)
+            if frames.is_empty() {
+                root_done = Option.Some((node, frame.name, frame.owner))
+            } else {
+                let p_idx = frames.len() - 1
+                frames[p_idx].builder.add_dir_owned(frame.name.as_str(), node, frame.owner)
+                frames[p_idx].remaining -= 1
+            }
+            continue
+        }
+        let record = read_record(&mut input, owner_map.as_slice(), version)?
+        if record.kind == NodeKind.Dir {
+            frames.push(Frame.new(&record))
+        } else {
+            let p_idx = frames.len() - 1
+            match record.kind {
+                NodeKind.File => {
+                    if record.hard_link {
+                        frames[p_idx].builder.add_hard_link_owned(record.name.as_str(), record.modified, record.owner)
+                    } else if record.cloud {
+                        frames[p_idx].builder.add_cloud_file_owned(
+                            record.name.as_str(),
+                            record.size,
+                            record.disk_size,
+                            record.modified,
+                            record.owner,
+                        )
+                    } else {
+                        frames[p_idx].builder.add_file_owned(
+                            record.name.as_str(),
+                            record.size,
+                            record.disk_size,
+                            record.modified,
+                            record.owner,
+                        )
+                    }
+                }
+                k => {
+                    frames[p_idx].builder.add_special(
+                        k,
+                        record.name.as_str(),
+                        record.size,
+                        record.disk_size,
+                        record.modified,
+                    )
+                }
+            }
+            frames[p_idx].remaining -= 1
+        }
+    }
+
+    let Option.Some((root_node, root_name, root_owner)) = root_done else {
+        return Result.Err(ExportError.invalid("binary scan without a root"))
+    }
+    if !input.at_end()? {
+        return Result.Err(ExportError.invalid("trailing data after the binary scan root"))
+    }
+    arena.set_owners(owners)
+    Result.Ok(ImportedScan {
+        tree: Tree.new(
+            Subtree.new_owned(arena, root_name.as_str(), root_node, root_owner),
+            path.Path.new(root_path),
+        ),
+        scanned_at: scanned_at,
+    })
+}
+
+priv struct PrefixReader<R: Read> {
+    prefix: List<u8>,
+    pos: usize,
+    rest: R,
+}
+
+PrefixReader<R> : Read where R: Read {
+    fn read(&mut self, buf: &mut List<u8>, max: usize): Result<usize, io.IoError> {
+        if self.pos < self.prefix.len() {
+            let avail = self.prefix.len() - self.pos
+            let take = if avail < max { avail } else { max }
+            buf.extend_from_slice(self.prefix[self.pos..self.pos + take])
+            self.pos += take
+            return Result.Ok(take)
+        }
+        self.rest.read(buf, max)
+    }
+}
+
+/// Read a saved scan in either the binary format or JSON, detected by the
+/// file's first bytes.
+fn import_scan<R: Read>(source_in: R): Result<ImportedScan, ExportError> {
+    let mut source = source_in
+    let mut prefix = List<u8>.with_capacity(MAGIC.len())
+    while prefix.len() < MAGIC.len() {
+        let need = MAGIC.len() - prefix.len()
+        match source.read(&mut prefix, need) {
+            Result.Ok(0) => break,
+            Result.Ok(_) => {}
+            Result.Err(e) => {
+                if e.kind() == io.IoErrorKind.Interrupted {
+                    continue
+                }
+                return Result.Err(ExportError.io(e))
+            }
+        }
+    }
+    let mut is_binary = prefix.len() == MAGIC.len()
+    if is_binary {
+        for i in 0..MAGIC.len() {
+            if prefix[i] != MAGIC[i] {
+                is_binary = false
+                break
+            }
+        }
+    }
+    let mut combined = PrefixReader {
+        prefix: prefix,
+        pos: 0,
+        rest: source,
+    }
+    if is_binary {
+        import_binary(combined)
+    } else {
+        export.import_json_with_meta(&mut combined)
+    }
+}
+
+// --- Tests -------------------------------------------------------------------
+
+priv fn scanfile_sample_tree(): Tree {
+    let mut owners = OwnerTable.new()
+    let alice = owners.intern(r#"DOMAIN\alice"#)
+    let bob = owners.intern(r#"DOMAIN\bob"#)
+    let mut arena = Arena.new()
+    let mut sub = DirBuilder.new(1700000050)
+    sub.add_file_owned("a.txt", 5, 4096, 1700000100, alice)
+    sub.add_hard_link_owned("link.bin", 1700000110, bob)
+    sub.add_file_owned("b.bin", 15, 15, 1700000200, bob)
+    sub.set_error()
+    let sub_n = sub.commit(&mut arena)
+    let mut root = DirBuilder.new(1700000300)
+    root.add_dir_owned("sub", sub_n, bob)
+    root.add_file_owned("c.txt", 30, 30, 1700000400, alice)
+    let root_n = root.commit(&mut arena)
+    arena.set_owners(owners)
+    Tree.new(Subtree.new_owned(arena, "root", root_n, alice), path.Path.new("/root"))
+}
+
+priv fn round_trip_bin(tree: &Tree): (Tree, i64) {
+    let mut buf = rw.Cursor.empty()
+    let empty: [u32; 0] = []
+    let _ = export_binary(tree, empty[0..0], &ExportOptions.default(), 1700000500, &mut buf).unwrap()
+    let reader = rw.Cursor.new((*buf.get_ref()).clone())
+    let imported = import_binary(reader).unwrap()
+    (imported.tree, imported.scanned_at)
+}
+
+test "scanfile: round_trips_structure_sizes_and_timestamps" {
+    let tree = scanfile_sample_tree()
+    let (back, scanned_at) = round_trip_bin(&tree)
+    assert_eq(scanned_at, 1700000500 as i64)?
+    assert_eq(back.root_path, path.Path.new("/root"))?
+    assert_eq(back.root().size, tree.root().size)?
+    assert_eq(back.root().disk_size, tree.root().disk_size)?
+    assert_eq(back.root().files, tree.root().files)?
+    assert_eq(back.root().dirs, tree.root().dirs)?
+    let a = back.find(&path.Path.new("/root/sub/a.txt")).unwrap()
+    let node = back.get(a.as_slice()).unwrap()
+    assert_eq(node.size, 5 as u64)?
+    assert_eq(node.disk_size, 4096 as u64)?
+    assert_eq(node.modified(), 1700000100 as i64)?
+    assert_eq(back.name(node), "a.txt")?
+    let mut has_txt = false
+    for e in back.exts.iter() {
+        if e.name.as_str() == ".txt" {
+            has_txt = true
+        }
+    }
+    assert(has_txt)?
+    return Result.Ok(())
+}
+
+test "scanfile: keeps_cloud_placeholder_markers" {
+    let mut arena = Arena.new()
+    let mut dir = DirBuilder.new(1700000000)
+    dir.add_cloud_file_owned("remote.docx", 5000, 0, 1700000000, NO_OWNER)
+    dir.add_file("local.docx", 10, 4096, 1700000000)
+    let dir_n = dir.commit(&mut arena)
+    let tree = Tree.new(Subtree.new(arena, "root", dir_n), path.Path.new("/root"))
+    let (back, _) = round_trip_bin(&tree)
+    let remote = back.find(&path.Path.new("/root/remote.docx")).unwrap()
+    let node = back.get(remote.as_slice()).unwrap()
+    assert(node.cloud())?
+    assert(!node.error())?
+    assert_eq(node.size, 5000 as u64)?
+    assert_eq(node.disk_size, 0 as u64)?
+    let local = back.find(&path.Path.new("/root/local.docx")).unwrap()
+    assert(!back.get(local.as_slice()).unwrap().cloud())?
+    return Result.Ok(())
+}
+
+test "scanfile: keeps_hard_link_markers" {
+    let tree = scanfile_sample_tree()
+    let (back, _) = round_trip_bin(&tree)
+    let link = back.find(&path.Path.new("/root/sub/link.bin")).unwrap()
+    let node = back.get(link.as_slice()).unwrap()
+    assert(node.hard_link())?
+    assert_eq(node.size, 0 as u64)?
+    assert_eq(node.disk_size, 0 as u64)?
+    assert_eq(node.files, 1 as u32)?
+    assert_eq(back.root().size, tree.root().size)?
+    assert_eq(back.root().files, tree.root().files)?
+    return Result.Ok(())
+}
+
+test "scanfile: round_trips_alternate_streams" {
+    let mut arena = Arena.new()
+    let mut sub = DirBuilder.new(0)
+    sub.add_file("a.txt", 5, 5, 0)
+    sub.add_streams(7, 8)
+    let sub_n = sub.commit(&mut arena)
+    let mut root = DirBuilder.new(0)
+    root.add_dir("sub", sub_n)
+    let root_n = root.commit(&mut arena)
+    let tree = Tree.new(Subtree.new(arena, "root", root_n), path.Path.new("/root"))
+    let (back, _) = round_trip_bin(&tree)
+    let p = back.find(&path.Path.new("/root/sub/<Alternate streams>")).unwrap()
+    let node = back.get(p.as_slice()).unwrap()
+    assert_eq(node.kind(), NodeKind.Streams)?
+    assert_eq(node.size, 7 as u64)?
+    assert_eq(node.disk_size, 8 as u64)?
+    assert_eq(back.root().size, 12 as u64)?
+    assert_eq(back.root().files, 1 as u32)?
+    return Result.Ok(())
+}
+
+test "scanfile: reads_version_1_documents" {
+    let mut buf = List<u8>.new()
+    buf.extend_from_slice(MAGIC[0..6])
+    push_u16_le(&mut buf, 1)
+    push_u16_le(&mut buf, 0)
+    push_string(&mut buf, "/root")
+    push_varint(&mut buf, 1700000000)
+    push_varint(&mut buf, 0)
+    // Root directory with one file child.
+    buf.push(0)
+    push_string(&mut buf, "root")
+    push_varint(&mut buf, 15)
+    push_varint(&mut buf, 15)
+    push_varint(&mut buf, 1)
+    push_varint(&mut buf, 0)
+    push_u32_le(&mut buf, 1700000000)
+    push_varint(&mut buf, 1)
+    // File "a.txt", 15 bytes.
+    buf.push(1)
+    push_string(&mut buf, "a.txt")
+    push_varint(&mut buf, 15)
+    push_varint(&mut buf, 15)
+    push_u32_le(&mut buf, 1700000000)
+
+    let back = import_binary(rw.Cursor.new(buf)).unwrap().tree
+    assert_eq(back.root().files, 1 as u32)?
+    assert_eq(back.root().size, 15 as u64)?
+    let a = back.find(&path.Path.new("/root/a.txt")).unwrap()
+    assert_eq(back.get(a.as_slice()).unwrap().size, 15 as u64)?
+    return Result.Ok(())
+}
+
+test "scanfile: keeps_error_flags_and_owners" {
+    let tree = scanfile_sample_tree()
+    let (back, _) = round_trip_bin(&tree)
+    let sub = back.find(&path.Path.new("/root/sub")).unwrap()
+    assert(back.get(sub.as_slice()).unwrap().error())?
+    assert(back.has_owners())?
+    let a = back.find(&path.Path.new("/root/sub/a.txt")).unwrap()
+    assert_eq(back.owner_name(back.owner_at(a.as_slice())), Option.Some(r#"DOMAIN\alice"#))?
+    assert_eq(back.owner_name(back.root_owner()), Option.Some(r#"DOMAIN\alice"#))?
+    let link = back.find(&path.Path.new("/root/sub/link.bin")).unwrap()
+    assert_eq(back.owner_name(back.owner_at(link.as_slice())), Option.Some(r#"DOMAIN\bob"#))?
+    return Result.Ok(())
+}
+
+test "scanfile: round_trips_drive_pseudo_items" {
+    let mut tree = scanfile_sample_tree()
+    tree.attach_volume_info(1000, 400)
+    let (back, _) = round_trip_bin(&tree)
+    assert(back.is_drive_scan())?
+    assert_eq(back.free_bytes(), Option.Some(400 as u64))?
+    assert_eq(back.scanned_bytes(), tree.scanned_bytes())?
+    let mut specials: usize = 0
+    for n in back.children(back.root()) {
+        if n.is_special() {
+            specials += 1
+        }
+    }
+    assert_eq(specials, 2)?
+    return Result.Ok(())
+}
+
+test "scanfile: honours_export_options" {
+    let tree = scanfile_sample_tree()
+    let empty: [u32; 0] = []
+    let mut buf1 = rw.Cursor.empty()
+    let opts1 = ExportOptions { max_depth: Option.Some(1), include_files: true }
+    assert_eq(export_binary(&tree, empty[0..0], &opts1, 0, &mut buf1).unwrap(), 3)?
+    let back1 = import_binary(rw.Cursor.new((*buf1.get_ref()).clone())).unwrap().tree
+    assert(back1.find(&path.Path.new("/root/sub/a.txt")).is_none())?
+
+    let mut buf2 = rw.Cursor.empty()
+    let opts2 = ExportOptions { max_depth: Option.None, include_files: false }
+    let _ = export_binary(&tree, empty[0..0], &opts2, 0, &mut buf2).unwrap()
+    let back2 = import_binary(rw.Cursor.new((*buf2.get_ref()).clone())).unwrap().tree
+    assert_eq(back2.root().files, 0 as u32)?
+    assert(back2.find(&path.Path.new("/root/c.txt")).is_none())?
+    return Result.Ok(())
+}
+
+test "scanfile: exports_a_subtree" {
+    let tree = scanfile_sample_tree()
+    let sub = tree.find(&path.Path.new("/root/sub")).unwrap()
+    let mut buf = rw.Cursor.empty()
+    let _ = export_binary(&tree, sub.as_slice(), &ExportOptions.default(), 0, &mut buf).unwrap()
+    let back = import_binary(rw.Cursor.new((*buf.get_ref()).clone())).unwrap().tree
+    assert_eq(back.root_path.as_str().replace("\\", "/"), String.from("/root/sub"))?
+    assert_eq(back.name(back.root()), "sub")?
+    assert_eq(back.root().files, 3 as u32)?
+    return Result.Ok(())
+}
+
+test "scanfile: filters_keep_matches_and_ancestors" {
+    let tree = scanfile_sample_tree()
+    let filter = Filter.parse("*.bin", "", "", "", "").unwrap()
+    let mut buf = rw.Cursor.empty()
+    let empty: [u32; 0] = []
+    let _ = export_binary_filtered(
+        &tree,
+        empty[0..0],
+        &ExportOptions.default(),
+        0,
+        Option.Some(&filter),
+        &mut buf,
+    ).unwrap()
+    let back = import_binary(rw.Cursor.new((*buf.get_ref()).clone())).unwrap().tree
+    assert(back.find(&path.Path.new("/root/sub/a.txt")).is_none())?
+    assert(back.find(&path.Path.new("/root/sub/b.bin")).is_some())?
+    assert(back.find(&path.Path.new("/root/c.txt")).is_none())?
+    return Result.Ok(())
+}
+
+test "scanfile: auto_detection_reads_both_formats" {
+    let tree = scanfile_sample_tree()
+    let empty: [u32; 0] = []
+    let mut bin_buf = rw.Cursor.empty()
+    let _ = export_binary(&tree, empty[0..0], &ExportOptions.default(), 1700000123, &mut bin_buf).unwrap()
+    let back_bin = import_scan(rw.Cursor.new((*bin_buf.get_ref()).clone())).unwrap()
+    assert_eq(back_bin.scanned_at, 1700000123 as i64)?
+    assert_eq(back_bin.tree.root().size, tree.root().size)?
+
+    let mut json_buf = rw.Cursor.empty()
+    let _ = export.export_json(&tree, empty[0..0], &ExportOptions.default(), &mut json_buf).unwrap()
+    let back_json = import_scan(rw.Cursor.new((*json_buf.get_ref()).clone())).unwrap()
+    assert_eq(back_json.tree.root().size, tree.root().size)?
+    return Result.Ok(())
+}
+
+test "scanfile: rejects_garbage_and_versions" {
+    assert(import_binary(rw.Cursor.from_text("not a scan")).is_err())?
+    let empty: [u32; 0] = []
+    let mut buf1 = rw.Cursor.empty()
+    let _ = export_binary(&scanfile_sample_tree(), empty[0..0], &ExportOptions.default(), 0, &mut buf1).unwrap()
+    let mut bytes1 = (*buf1.get_ref()).clone()
+    bytes1[6] = 99
+    assert(import_binary(rw.Cursor.new(bytes1)).is_err())?
+
+    let mut buf2 = rw.Cursor.empty()
+    let _ = export_binary(&scanfile_sample_tree(), empty[0..0], &ExportOptions.default(), 0, &mut buf2).unwrap()
+    let mut bytes2 = (*buf2.get_ref()).clone()
+    bytes2.push(0)
+    assert(import_binary(rw.Cursor.new(bytes2)).is_err())?
+    return Result.Ok(())
+}
+
+test "scanfile: rejects_truncated_documents" {
+    let empty: [u32; 0] = []
+    let mut buf = rw.Cursor.empty()
+    let _ = export_binary(&scanfile_sample_tree(), empty[0..0], &ExportOptions.default(), 0, &mut buf).unwrap()
+    let bytes = buf.get_ref().as_slice()
+    for cut in [MAGIC.len(), 12 as usize, bytes.len() / 2, bytes.len() - 1].iter() {
+        let mut sliced = List<u8>.with_capacity(cut)
+        sliced.extend_from_slice(bytes[0..cut])
+        assert(import_binary(rw.Cursor.new(sliced)).is_err())?
+    }
+    return Result.Ok(())
+}
+
+test "scanfile: accepts_a_long_name" {
+    let long = "é".repeat(MAX_NAME_LEN)
+    let mut arena = Arena.new()
+    let mut root = DirBuilder.new(0)
+    root.add_file(long, 7, 7, 0)
+    let root_n = root.commit(&mut arena)
+    let tree = Tree.new(Subtree.new(arena, "root", root_n), path.Path.new("/root"))
+    let expected = tree.name(&tree.children(tree.root())[0]).to_string()
+    assert(expected.len() <= MAX_NAME_LEN && expected.len() >= MAX_NAME_LEN - 1)?
+    let (back, _) = round_trip_bin(&tree)
+    assert_eq(back.name(&back.children(back.root())[0]), expected.as_str())?
+    return Result.Ok(())
+}

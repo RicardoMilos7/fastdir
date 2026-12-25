@@ -1,0 +1,806 @@
+/// UI string tables and locale-aware number/date formatting.
+///
+/// FastDir keeps every user-facing string in per-language tables in this
+/// package (see `en` for the reference list of keys). UI code looks strings
+/// up with `t` / `t_in` / `fmt` / `fmt_in`, which resolve a configured
+/// language code to one of the supported languages and fall back to English
+/// for missing keys.
+///
+/// Numbers and dates follow the selected locale too: `format_count`,
+/// `format_percent`, `format_date`, `format_relative_secs` and
+/// `format_relative`.
+
+use std.encoding
+
+priv use std.atomic.AtomicUsize
+
+priv use ar
+priv use cs
+priv use de
+priv use en
+priv use es
+priv use fr
+priv use it
+priv use ja
+priv use ko
+priv use nl
+priv use pl
+priv use pt
+priv use ru
+priv use tr
+priv use uk
+priv use zh
+
+use en.{KEYS}
+use os_error.{io_text, os_text}
+use wide
+
+/// Package version.
+fn version(): str {
+    "0.4.1"
+}
+
+/// Metadata for a supported UI language.
+struct Language : Copy, Clone, Eq, Debug {
+    code: str,
+    native_name: str,
+}
+
+/// Languages the UI can be translated to.
+///
+/// English comes first; the rest is alphabetical by native name.
+const SUPPORTED: [Language; 16] = [
+    Language { code: "en", native_name: "English" },
+    Language { code: "ar", native_name: "العربية" },
+    Language { code: "cs", native_name: "Čeština" },
+    Language { code: "de", native_name: "Deutsch" },
+    Language { code: "es", native_name: "Español" },
+    Language { code: "fr", native_name: "Français" },
+    Language { code: "it", native_name: "Italiano" },
+    Language { code: "ja", native_name: "日本語" },
+    Language { code: "ko", native_name: "한국어" },
+    Language { code: "nl", native_name: "Nederlands" },
+    Language { code: "pl", native_name: "Polski" },
+    Language { code: "pt", native_name: "Português" },
+    Language { code: "ru", native_name: "Русский" },
+    Language { code: "tr", native_name: "Türkçe" },
+    Language { code: "uk", native_name: "Українська" },
+    Language { code: "zh", native_name: "中文" },
+]
+
+/// Index into `SUPPORTED` for the active process locale (0 = `"en"`).
+priv static ACTIVE_LOCALE: AtomicUsize = AtomicUsize.new(0)
+
+/// Set the active locale used by `t(key)` and `fmt(key, args)`.
+///
+/// Accepts the same inputs as `resolve` (empty, `"system"`, `"auto"`, region
+/// tags like `"pt-BR"`, or unknown values falling back to `"en"`).
+fn set_locale(code: str) {
+    let resolved = resolve(code)
+    let mut idx: usize = 0
+    for (i, lang) in SUPPORTED.iter().enumerate() {
+        if lang.code == resolved {
+            idx = i
+            break
+        }
+    }
+    ACTIVE_LOCALE.store(idx)
+}
+
+/// Return the active supported language code (defaults to `"en"`).
+fn current_locale(): str {
+    let idx = ACTIVE_LOCALE.load()
+    if idx < SUPPORTED.len() {
+        SUPPORTED[idx].code
+    } else {
+        "en"
+    }
+}
+
+/// Whether `code` names a supported language (exact or region fallback, case-insensitive).
+fn is_supported(code: str): bool {
+    let normalized = code.to_lowercase().replace("_", "-")
+    match_code(normalized).is_some()
+}
+
+priv fn match_code(lower: str): Option<str> {
+    for lang in SUPPORTED.iter() {
+        if lang.code == lower {
+            return Option.Some(lang.code)
+        }
+    }
+    // Region variants fall back to their base language (`pt-BR` -> `pt`).
+    if let Option.Some(base) = lower.split("-").next() {
+        for lang in SUPPORTED.iter() {
+            if lang.code == base {
+                return Option.Some(lang.code)
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str): bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let ab = a.as_bytes()
+    let bb = b.as_bytes()
+    for i in 0..ab.len() {
+        let mut x = ab[i]
+        let mut y = bb[i]
+        if x >= 65 && x <= 90 {
+            x = x + 32
+        }
+        if y >= 65 && y <= 90 {
+            y = y + 32
+        }
+        if x != y {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolve a configured language value to a supported code.
+///
+/// Empty values, `system` and `auto` follow the OS display language;
+/// anything unknown falls back to English.
+fn resolve(code: str): str {
+    let trimmed = code.trim()
+    if trimmed.is_empty() || eq_ignore_ascii_case(trimmed, "system") || eq_ignore_ascii_case(trimmed, "auto") {
+        return system_language()
+    }
+    let lower = trimmed.to_lowercase().replace("_", "-")
+    match_code(lower) orelse "en"
+}
+
+/// The OS display language, resolved to a supported code (English fallback).
+fn system_language(): str {
+    let raw = detect_system_tag()
+    if raw.is_empty() {
+        return "en"
+    }
+    let lower = raw.to_lowercase().replace("_", "-")
+    match_code(lower) orelse "en"
+}
+
+/// Alias for `system_language`.
+fn detect_system_locale(): str {
+    system_language()
+}
+
+/// Raw OS locale tag such as `de-DE`. The `FASTDIR_LANG` environment variable
+/// wins when set (handy for testing); otherwise the Windows display language
+/// is queried, falling back to the POSIX `LC_*`/`LANG` variables.
+priv fn detect_system_tag(): String {
+    if let Option.Some(tag) = env.get("FASTDIR_LANG") {
+        if !tag.trim().is_empty() {
+            return tag
+        }
+    }
+    if target.os == target.Os.Windows {
+        let tag = windows_display_language()
+        if !tag.is_empty() {
+            return tag
+        }
+    }
+    let vars = ["LC_ALL", "LC_MESSAGES", "LANG"]
+    for var in vars.iter() {
+        if let Option.Some(tag) = env.get(var) {
+            let trimmed = tag.trim().to_string()
+            if !trimmed.is_empty() {
+                return trimmed
+            }
+        }
+    }
+    String.new()
+}
+
+struct FileTimeWin : C, Copy, Clone {
+    low_date_time: u32,
+    high_date_time: u32,
+}
+
+struct SystemTimeWin : C, Copy, Clone {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+c {
+    fn GetUserDefaultLocaleName(name: CPtr<u16>, len: i32): i32
+    fn FileTimeToSystemTime(ft: CPtr<FileTimeWin>, st: CPtr<SystemTimeWin>): i32
+    fn SystemTimeToTzSpecificLocalTime(
+        tz: CPtr<CVoid>,
+        universal: CPtr<SystemTimeWin>,
+        local: CPtr<SystemTimeWin>,
+    ): i32
+}
+
+priv fn windows_display_language(): String {
+    if target.os == target.Os.Windows {
+        // LOCALE_NAME_MAX_LENGTH (85).
+        let mut buf: [u16; 85] = [0 as u16; 85]
+        let n = unsafe { GetUserDefaultLocaleName(&mut buf[0] as CPtr<u16>, 85) }
+        if n <= 1 {
+            return String.new()
+        }
+        let mut end = (n - 1) as usize
+        if end > buf.len() {
+            end = buf.len()
+        }
+        encoding.from_utf16_lossy(buf[0..end])
+    } else {
+        String.new()
+    }
+}
+
+/// Look up `key` for the active locale, falling back to English and then to `key`.
+fn t(key: str): str {
+    t_in(current_locale(), key)
+}
+
+/// Look up `key` for `lang`, falling back to English and then to the key.
+fn t_in(lang: str, key: str): str {
+    let code = resolve(lang)
+    if code != "en" {
+        if let Option.Some(s) = lookup(code, key) {
+            return s
+        }
+    }
+    en.get(key) orelse key
+}
+
+/// Look up a template in the active locale and substitute `{name}` placeholders.
+fn fmt(key: str, args: [(str, str)]): String {
+    fmt_in(current_locale(), key, args)
+}
+
+/// Look up a template in `lang` and substitute `{name}` placeholders.
+fn fmt_in(lang: str, key: str, args: [(str, str)]): String {
+    let mut out = t_in(lang, key).to_string()
+    for pair in args {
+        let placeholder = "{{{pair.0}}}"
+        out = out.replace(placeholder, pair.1)
+    }
+    out
+}
+
+priv fn lookup(code: str, key: str): Option<str> {
+    match code {
+        "ar" => ar.get(key),
+        "cs" => cs.get(key),
+        "de" => de.get(key),
+        "es" => es.get(key),
+        "fr" => fr.get(key),
+        "it" => it.get(key),
+        "ja" => ja.get(key),
+        "ko" => ko.get(key),
+        "nl" => nl.get(key),
+        "pl" => pl.get(key),
+        "pt" => pt.get(key),
+        "ru" => ru.get(key),
+        "tr" => tr.get(key),
+        "uk" => uk.get(key),
+        "zh" => zh.get(key),
+        _ => Option.None,
+    }
+}
+
+/// Native display name for a supported code (`de` -> `Deutsch`).
+fn native_name(code: str): str {
+    for lang in SUPPORTED.iter() {
+        if lang.code == code {
+            return lang.native_name
+        }
+    }
+    "English"
+}
+
+/// Thousands separator used when grouping digits.
+fn thousands_sep(lang: str): char {
+    match resolve(lang) {
+        "fr" => '\u{202f}',
+        "de" | "it" | "pt" | "es" | "nl" | "pl" | "ru" | "uk" | "tr" | "cs" => '.',
+        _ => ',',
+    }
+}
+
+/// Decimal separator used for fractional values such as percentages.
+fn decimal_sep(lang: str): char {
+    match resolve(lang) {
+        "es" | "fr" | "de" | "it" | "pt" | "nl" | "pl" | "ru" | "uk" | "tr" | "cs" => ',',
+        _ => '.',
+    }
+}
+
+/// Integer with locale digit grouping (`1234567` -> `1,234,567` in English,
+/// `1.234.567` in German, `1 234 567` in French).
+fn format_count(n: u64, lang: str): String {
+    let sep = thousands_sep(lang)
+    let s = "{n}"
+    let n_len = s.len()
+    let mut out = String.with_capacity(n_len + n_len / 3)
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (n_len - i) % 3 == 0 {
+            out.push(sep)
+        }
+        out.push(ch)
+    }
+    out
+}
+
+/// Percentage with one decimal in the locale's decimal separator.
+/// A zero total renders as an em dash (same as before, in every language).
+fn format_percent(part: u64, whole: u64, lang: str): String {
+    if whole == 0 {
+        return String.from("—")
+    }
+    let pct = (part as f64) * 100.0 / (whole as f64)
+    let text = "{pct:.1}%"
+    let sep = decimal_sep(lang)
+    if sep == '.' {
+        text
+    } else {
+        let mut sep_str = String.new()
+        sep_str.push(sep)
+        text.replace(".", sep_str)
+    }
+}
+
+priv struct DateParts : Copy, Clone {
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+}
+
+priv fn unix_to_local_parts(unix: i64): Option<DateParts> {
+    if unix <= 0 {
+        return Option.None
+    }
+    if target.os == target.Os.Windows {
+        let epoch_offset: u64 = 11644473600
+        let scale: u64 = 10000000
+        let low_mask: u64 = 0xFFFFFFFF
+        let ft_100ns = (unix as u64 + epoch_offset) * scale
+        let ft = FileTimeWin {
+            low_date_time: (ft_100ns & low_mask) as u32,
+            high_date_time: (ft_100ns >> 32) as u32,
+        }
+        let mut utc = SystemTimeWin {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        }
+        let mut local = SystemTimeWin {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        }
+        let ok1 = unsafe { FileTimeToSystemTime(&ft as CPtr<FileTimeWin>, &mut utc as CPtr<SystemTimeWin>) }
+        if ok1 != 0 {
+            let ok2 = unsafe {
+                let null_tz: CPtr<CVoid> = 0 as CPtr<CVoid>
+                SystemTimeToTzSpecificLocalTime(
+                    null_tz,
+                    &utc as CPtr<SystemTimeWin>,
+                    &mut local as CPtr<SystemTimeWin>,
+                )
+            }
+            if ok2 != 0 {
+                return Option.Some(DateParts {
+                    year: local.year as i32,
+                    month: local.month as u32,
+                    day: local.day as u32,
+                    hour: local.hour as u32,
+                    minute: local.minute as u32,
+                })
+            }
+        }
+    }
+    let dt = time.DateTime.from_unix_secs(unix)
+    Option.Some(DateParts {
+        year: dt.year,
+        month: dt.month,
+        day: dt.day,
+        hour: dt.hour,
+        minute: dt.minute,
+    })
+}
+
+/// Absolute timestamp in the locale's date order (`en` keeps the previous
+/// ISO `YYYY-MM-DD HH:MM`; most of Europe uses `DD.MM.YYYY` / `DD/MM/YYYY`).
+/// Timestamps at or before the epoch render as an empty string, as before.
+fn format_date(unix: i64, lang: str): String {
+    let Option.Some(p) = unix_to_local_parts(unix) else {
+        return String.new()
+    }
+    let y = p.year
+    let m = p.month
+    let d = p.day
+    let hh = p.hour
+    let mm = p.minute
+    let code = resolve(lang)
+    let date = match code {
+        "zh" | "ko" | "en" => "{y:04}-{m:02}-{d:02}",
+        "ja" => "{y:04}/{m:02}/{d:02}",
+        "nl" => "{d:02}-{m:02}-{y:04}",
+        "es" | "fr" | "it" | "pt" | "ar" => "{d:02}/{m:02}/{y:04}",
+        _ => "{d:02}.{m:02}.{y:04}",
+    }
+    "{date} {hh:02}:{mm:02}"
+}
+
+/// CLDR-style plural category for a (non-negative) count.
+priv fn plural_form(lang: str, n: i64): str {
+    let n = if n < 0 { 0 as i64 } else { n }
+    match resolve(lang) {
+        "ru" | "uk" => {
+            let d10 = n % 10
+            let d100 = n % 100
+            if d10 == 1 && d100 != 11 {
+                "one"
+            } else if d10 >= 2 && d10 <= 4 && (d100 < 12 || d100 > 14) {
+                "few"
+            } else {
+                "many"
+            }
+        }
+        "pl" => {
+            if n == 1 {
+                "one"
+            } else {
+                let d10 = n % 10
+                let d100 = n % 100
+                if d10 >= 2 && d10 <= 4 && (d100 < 12 || d100 > 14) {
+                    "few"
+                } else {
+                    "many"
+                }
+            }
+        }
+        "cs" => {
+            if n == 1 {
+                "one"
+            } else if n >= 2 && n <= 4 {
+                "few"
+            } else {
+                "other"
+            }
+        }
+        "ar" => {
+            if n == 1 {
+                "one"
+            } else if n == 2 {
+                "two"
+            } else if n >= 3 && n <= 10 {
+                "few"
+            } else if n >= 11 && n <= 99 {
+                "many"
+            } else {
+                "other"
+            }
+        }
+        _ => {
+            if n == 1 {
+                "one"
+            } else {
+                "other"
+            }
+        }
+    }
+}
+
+priv fn unit_word(lang: str, unit: str, n: i64): String {
+    let code = resolve(lang)
+    let form = plural_form(lang, n)
+    let key = "rel.{unit}.{form}"
+    if code != "en" {
+        if let Option.Some(word) = lookup(code, key) {
+            return word.to_string()
+        }
+    }
+    let fallback = "rel.{unit}.other"
+    if let Option.Some(word) = en.get(key) {
+        return word.to_string()
+    }
+    if let Option.Some(word) = en.get(fallback) {
+        return word.to_string()
+    }
+    String.from("?")
+}
+
+/// Relative age (`3 days ago`) in the selected language, from a duration in
+/// seconds. Thresholds match the previous English-only behaviour.
+fn format_relative_secs(secs: i64, lang: str): String {
+    if secs < 10 {
+        return t_in(lang, "rel.now").to_string()
+    }
+    let minute: i64 = 60
+    let hour: i64 = 3600
+    let day: i64 = 86400
+    let week: i64 = 7 * day
+    let month: i64 = 30 * day
+    let year: i64 = 365 * day
+    let (raw_v, unit) = if secs < hour {
+        (secs / minute, "minute")
+    } else if secs < day {
+        (secs / hour, "hour")
+    } else if secs < week {
+        (secs / day, "day")
+    } else if secs < month {
+        (secs / week, "week")
+    } else if secs < year {
+        (secs / month, "month")
+    } else {
+        (secs / year, "year")
+    }
+    let v = if raw_v < 1 { 1 as i64 } else { raw_v }
+    let v_str = "{v}"
+    let u = unit_word(lang, unit, v)
+    let args: [(str, str); 2] = [("v", v_str), ("u", u)]
+    fmt_in(lang, "rel.past", args[0..2])
+}
+
+/// Relative timestamp (`unix` seconds since the epoch) in the selected
+/// language. Non-positive timestamps render as an empty string, as before.
+fn format_relative(unix: i64, lang: str): String {
+    if unix <= 0 {
+        return String.new()
+    }
+    let now = time.SystemTime.now().unix_secs()
+    let diff = now.saturating_sub(unix)
+    format_relative_secs(diff, lang)
+}
+
+/// Localized display name for a canonical pseudo-item id, or `Option.None` for
+/// real names.
+fn special_display(canonical: str, lang: str): Option<str> {
+    match canonical {
+        "<Free space>" => Option.Some(lookup_static(lang, "list.free_space")),
+        "<Unknown>" => Option.Some(lookup_static(lang, "list.unknown")),
+        "<NTFS metadata>" => Option.Some(lookup_static(lang, "list.ntfs_metadata")),
+        "<Shadow copies>" => Option.Some(lookup_static(lang, "list.shadow_copies")),
+        "<Alternate streams>" => Option.Some(lookup_static(lang, "list.streams")),
+        _ => Option.None,
+    }
+}
+
+/// Localized name for a file-type category id (`video`, `images`, `audio`,
+/// `archives`, `documents`, `code`, `executables`, `disk_images`, `system`,
+/// `other`).
+fn category_name(id: str, lang: str): str {
+    let key = match id {
+        "video" => "category.video",
+        "images" => "category.images",
+        "audio" => "category.audio",
+        "archives" => "category.archives",
+        "documents" => "category.documents",
+        "code" => "category.code",
+        "executables" => "category.executables",
+        "disk_images" => "category.disk_images",
+        "system" => "category.system",
+        _ => "category.other",
+    }
+    lookup_static(lang, key)
+}
+
+/// Localized name for a drive-kind id (`fixed`, `removable`, `network`,
+/// `optical`, `ram`, `unknown`).
+fn drive_kind(id: str, lang: str): str {
+    let key = match id {
+        "fixed" => "drive.fixed",
+        "removable" => "drive.removable",
+        "network" => "drive.network",
+        "optical" => "drive.optical",
+        "ram" => "drive.ram",
+        _ => "drive.unknown",
+    }
+    lookup_static(lang, key)
+}
+
+priv fn lookup_static(lang: str, key: str): str {
+    let code = resolve(lang)
+    if code != "en" {
+        if let Option.Some(s) = lookup(code, key) {
+            return s
+        }
+    }
+    en.get(key) orelse key
+}
+
+/// OS-appropriate trash name: the localized "Recycle Bin" on Windows, the
+/// localized "Trash" everywhere else.
+fn trash_name(lang: str): str {
+    if target.os == target.Os.Windows {
+        t_in(lang, "os.recycle_bin")
+    } else {
+        t_in(lang, "os.trash")
+    }
+}
+
+/// OS-appropriate file-manager label: "Show in Finder" on macOS, "Show in
+/// Files" on Linux, "Show in Explorer" on Windows (each fully translated).
+fn reveal_label(lang: str): str {
+    if target.os == target.Os.MacOs {
+        t_in(lang, "menu.show_finder")
+    } else if target.os == target.Os.Windows {
+        t_in(lang, "menu.show_explorer")
+    } else {
+        t_in(lang, "menu.show_files")
+    }
+}
+
+test "every_language_covers_every_key" {
+    for lang in SUPPORTED.iter() {
+        for key in KEYS.iter() {
+            let hit = if lang.code == "en" { en.get(key) } else { lookup(lang.code, key) }
+            assert(hit.is_some())?
+        }
+    }
+}
+
+test "category_names_are_localized" {
+    assert_eq(category_name("video", "en"), "Video")?
+    assert_eq(category_name("video", "es"), "Vídeo")?
+    assert_eq(category_name("disk_images", "de"), "Datenträgerabbilder")?
+    assert_eq(category_name("other", "ja"), "その他")?
+    assert_eq(category_name("nope", "en"), "Other")?
+}
+
+test "resolve_handles_variants_and_fallbacks" {
+    assert_eq(resolve("en"), "en")?
+    assert_eq(resolve("EN"), "en")?
+    assert_eq(resolve("es-MX"), "es")?
+    assert_eq(resolve("pt_BR"), "pt")?
+    assert_eq(resolve("zh-Hant-TW"), "zh")?
+    assert_eq(resolve("xx"), "en")?
+    assert_eq(resolve(""), system_language())?
+    assert_eq(resolve("system"), system_language())?
+    assert_eq(resolve("auto"), detect_system_locale())?
+    assert(is_supported("de"))?
+    assert(is_supported("pt_BR"))?
+    assert(!is_supported("zz"))?
+}
+
+test "active_locale_and_t_fmt" {
+    let prev = current_locale()
+    set_locale("fr")
+    assert_eq(current_locale(), "fr")?
+    assert_eq(t("app.name"), "FastDir")?
+    assert_eq(t("no.such.key"), "no.such.key")?
+    let updated = fmt("tb.update_to", [("version", "1.0")][0..1])
+    assert(updated.contains("1.0"))?
+    let expected = t_in("fr", "tb.update_to").replace("{{version}}", "1.0")
+    assert_eq(updated, expected)?
+    set_locale("xx")
+    assert_eq(current_locale(), "en")?
+    set_locale(prev)
+}
+
+test "missing_keys_fall_back_to_english" {
+    assert_eq(t_in("es", "app.name"), "FastDir")?
+    assert_eq(t_in("de", "no.such.key"), "no.such.key")?
+    let updated = fmt_in("fr", "tb.update_to", [("version", "1.0")][0..1])
+    assert(updated.contains("1.0"))?
+    let expected = t_in("fr", "tb.update_to").replace("{{version}}", "1.0")
+    assert_eq(updated, expected)?
+}
+
+test "counts_group_per_locale" {
+    assert_eq(format_count(0, "en"), String.from("0"))?
+    assert_eq(format_count(999, "en"), String.from("999"))?
+    assert_eq(format_count(1000, "en"), String.from("1,000"))?
+    assert_eq(format_count(1234567, "en"), String.from("1,234,567"))?
+    assert_eq(format_count(1234567, "de"), String.from("1.234.567"))?
+    assert_eq(format_count(1234567, "es"), String.from("1.234.567"))?
+    assert_eq(format_count(1234567, "fr"), String.from("1\u{202f}234\u{202f}567"))?
+    assert_eq(format_count(1234567, "zh"), String.from("1,234,567"))?
+}
+
+test "percents_use_the_locale_decimal_separator" {
+    assert_eq(format_percent(0, 0, "en"), String.from("—"))?
+    assert_eq(format_percent(1, 4, "en"), String.from("25.0%"))?
+    assert_eq(format_percent(1, 4, "de"), String.from("25,0%"))?
+    assert_eq(format_percent(2, 3, "fr"), String.from("66,7%"))?
+}
+
+test "relative_times_translate_and_pluralize" {
+    assert_eq(format_relative_secs(5, "en"), String.from("just now"))?
+    assert_eq(format_relative_secs(90, "en"), String.from("1 minute ago"))?
+    assert_eq(format_relative_secs(120, "en"), String.from("2 minutes ago"))?
+    let de_expected = t_in("de", "rel.past").replace("{{v}}", "2").replace("{{u}}", t_in("de", "rel.minute.other"))
+    assert_eq(format_relative_secs(120, "de"), de_expected)?
+    assert(format_relative_secs(3 * 86400, "ru").contains(t_in("ru", "rel.day.few")))?
+    assert(format_relative_secs(5 * 86400, "ru").contains(t_in("ru", "rel.day.many")))?
+    assert(format_relative_secs(300, "ar").contains(t_in("ar", "rel.minute.few")))?
+    assert(format_relative_secs(120, "ar").contains(t_in("ar", "rel.minute.two")))?
+    assert_eq(format_relative(0, "en"), String.new())?
+    assert_eq(format_relative(-1, "en"), String.new())?
+}
+
+test "dates_follow_the_locale_order" {
+    let en = format_date(1794007800, "en")
+    assert(en.contains("-"))?
+    let ko = format_date(1794007800, "ko")
+    assert_eq(ko, en)?
+    let ja = format_date(1794007800, "ja")
+    assert(ja.contains("/"))?
+    let nl = format_date(1794007800, "nl")
+    assert(nl.contains("-"))?
+    let de = format_date(1794007800, "de")
+    assert(de.contains("."))?
+    let fr = format_date(1794007800, "fr")
+    assert(fr.contains("/"))?
+    assert_eq(en.len(), 16)?
+    assert_eq(format_date(0, "en"), String.new())?
+    assert_eq(format_date(-100, "en"), String.new())?
+}
+
+test "special_drive_trash_and_reveal_labels" {
+    assert_eq(special_display("<Free space>", "en"), Option.Some("<Free space>"))?
+    assert_eq(special_display("<Free space>", "de"), Option.Some(t_in("de", "list.free_space")))?
+    assert_eq(special_display("<Unknown>", "de"), Option.Some(t_in("de", "list.unknown")))?
+    assert_eq(special_display("<NTFS metadata>", "en"), Option.Some("<NTFS metadata>"))?
+    assert_eq(special_display("<Shadow copies>", "en"), Option.Some("<Shadow copies>"))?
+    assert_eq(special_display("<Alternate streams>", "en"), Option.Some("<Alternate streams>"))?
+    assert_eq(special_display("normal.txt", "en"), Option.None)?
+    assert_eq(drive_kind("fixed", "en"), t_in("en", "drive.fixed"))?
+    assert_eq(drive_kind("removable", "en"), t_in("en", "drive.removable"))?
+    assert_eq(drive_kind("network", "en"), t_in("en", "drive.network"))?
+    assert_eq(drive_kind("optical", "en"), t_in("en", "drive.optical"))?
+    assert_eq(drive_kind("ram", "en"), t_in("en", "drive.ram"))?
+    assert_eq(drive_kind("other", "en"), t_in("en", "drive.unknown"))?
+    assert(!trash_name("en").is_empty())?
+    assert(!reveal_label("en").is_empty())?
+    assert_eq(native_name("de"), "Deutsch")?
+    assert_eq(native_name("unknown"), "English")?
+}
+
+test "fastdir_lang_env_and_utf16_decoding" {
+    let prev = env.get("FASTDIR_LANG")
+    env.set("FASTDIR_LANG", "pt_BR")?
+    assert_eq(system_language(), "pt")?
+    assert_eq(resolve("SYSTEM"), "pt")?
+    assert_eq(resolve("Auto"), "pt")?
+    assert_eq(detect_system_locale(), "pt")?
+    match prev {
+        Option.Some(v) => env.set("FASTDIR_LANG", v)?,
+        Option.None => env.remove("FASTDIR_LANG")?,
+    }
+    let units: [u16; 7] = [0x0064, 0x0065, 0x002D, 0x0044, 0x0045, 0xD83D, 0xDE00]
+    assert_eq(encoding.from_utf16_lossy(units[0..5]), String.from("de-DE"))?
+    assert_eq(encoding.from_utf16_lossy(units[5..7]), String.from("\u{1F600}"))?
+    let bad: [u16; 1] = [0xD800]
+    assert_eq(encoding.from_utf16_lossy(bad[0..1]), String.from("\u{FFFD}"))?
+}
+
+test "supported_list_and_placeholder_roundtrip" {
+    assert_eq(SUPPORTED.len(), 16)?
+    assert_eq(SUPPORTED[0].code, "en")?
+    assert_eq(SUPPORTED[0].native_name, "English")?
+    assert_eq(KEYS.len(), 647)?
+    // Verify `{placeholder}` braces were properly escaped and not mangled.
+    assert(!t_in("en", "tb.update_to").contains(r#"{{version}}"#))?
+    assert(t_in("en", "tb.update_to").contains(r#"{version}"#))?
+    assert_eq(t_in("fr", "rel.past"), r#"il y a {v} {u}"#)?
+    assert_eq(fmt_in("en", "rel.past", [("v", "3"), ("u", "days")][0..2]), String.from("3 days ago"))?
+}

@@ -1,0 +1,580 @@
+/// The home screen, scanning, and the screen shown while a scan runs.
+
+use std.path
+use std.time
+
+use fastdir_core.drives
+use fastdir_core.drives.Drive
+use fastdir_core.elevate
+use fastdir_core.format
+use fastdir_core.model.{Tree, UnknownBreakdown}
+use fastdir_core.scanner
+use fastdir_core.scanner.{LiveScanResult, Progress}
+use fastdir_core.windows_apps
+use radish.{Align, CursorIcon, DisplayList, Effect, Element, Input, Kind, Rect, Role}
+
+use app.{FastDir, Msg, Phase, Scanning, act, is_folder}
+use colors.{fade, over}
+use icon.Icon
+use kit.{Look, Size, gap, hflex, leaf, press_events, tall}
+use lists.ListTab
+use overlay.Tone
+use paint.{At, BOLD, SEMIBOLD, Ui}
+use scroll.clock
+use voice.{plain, spoken}
+
+/// Figures of a running scan.
+struct Pace {
+    files: u64,
+    dirs: u64,
+    bytes: u64,
+    errors: u64,
+    rate: u64,
+    elapsed: time.Duration,
+    percent: Option<f64>,
+    current: String,
+    cancelling: bool,
+}
+
+Scanning {
+    fn pace(&self): Pace {
+        let p = self.progress.get()
+        let elapsed = self.started.elapsed()
+        let (files, bytes) = (p.files.load(), p.bytes.load())
+        Pace {
+            files,
+            dirs: p.dirs.load(),
+            bytes,
+            errors: p.errors.load(),
+            rate: (files as f64 / elapsed.as_secs_f64().max(0.001)) as u64,
+            elapsed,
+            percent: self.expected.map(|e: u64|: f64 { (bytes as f64 / e as f64 * 100.0).min(99.0) }),
+            current: p.current.lock(|c: &mut String|: String { (*c).clone() }),
+            cancelling: p.cancelled(),
+        }
+    }
+}
+
+FastDir {
+    // ------------------------------------------------------------------
+    // Scanning
+    // ------------------------------------------------------------------
+
+    fn cancel_running_scan(&mut self) {
+        if let Phase.Scanning(s) = self.phase {
+            s.progress.get().cancel.store(true)
+        }
+    }
+
+    fn start_scan(&mut self, folder: str) {
+        self.cancel_running_scan()
+        self.clear_comparison()
+        self.drives = drives.list()
+        let root = folder.to_string()
+        let mut expected: Option<u64> = Option.None
+        for d in self.drives.iter() {
+            if d.path == root && d.used() > 0 {
+                expected = Option.Some(d.used())
+            }
+        }
+        let progress = Shared.new(Progress.new())
+        let told = self.tr("a11y.scan_started")
+        self.announce(told)
+        self.phase = Phase.Scanning(Scanning {
+            progress: progress.clone(),
+            root: root.clone(),
+            started: time.Instant.now(),
+            expected,
+        })
+        self.saved = Option.None
+        self.scan_root = Option.Some(root.clone())
+        self.settings.startup.last_path = Option.Some(root.clone())
+        self.settings.save()
+        // The scanner fills this tree in place, so the list and the map can show finished
+        // top-level folders before the scan ends.
+        let mut empty = Tree.empty(path.Path.new(root))
+        empty.set_category_map(self.category_map())
+        let tree = Shared.new(RwLock.new(empty))
+        self.show_tree(tree.clone(), 0)
+        let partial = self.settings.scan.show_partial_results
+        self.map_set_partial(partial)
+        self.title = self.tr_fmt("win.scanning", [("path", root.clone())])
+
+        let options = self.scan_options()
+        let live = tree.clone()
+        self.work(
+            || {
+                let result = scanner.scan_live(path.Path.new(root), progress.clone(), live.clone(), &options)
+                // Store packages hidden in an unreadable `WindowsApps` folder, and the parts of
+                // `<Unknown>` that can be measured, are worked out here.
+                let mut breakdown = UnknownBreakdown.new()
+                if !result.cancelled {
+                    let _ = windows_apps.recover_packages_live(live.get(), &options, progress.get())
+                    breakdown = drives.unknown_breakdown(root)
+                }
+                (result, breakdown)
+            },
+            |app: &mut FastDir, done: (LiveScanResult, UnknownBreakdown)| app.finish_scan(&done.0, done.1, &tree),
+        )
+        self.run(Effect<Msg>.every("scan", 80, act(|app: &mut FastDir| app.live_tick())))
+    }
+
+    /// Pull newly inserted top-level folders into the visible rows.
+    priv fn live_tick(&mut self) {
+        if !self.is_scanning() {
+            self.cancel_timer("scan")
+            return
+        }
+        let tree = self.tree.clone() orelse return
+        let generation = tree.get().read(|t: &Tree| t.generation)
+        if generation == self.partial_generation || !self.settings.scan.show_partial_results {
+            return
+        }
+        self.partial_generation = generation
+        // Node paths may have shifted; keep the cursor on the same folder but drop
+        // multi-selections and the range anchor.
+        let selected = self.selected_fs_path()
+        self.marked.clear()
+        self.rebuild_rows()
+        self.restore_selected(selected)
+        self.map_invalidate()
+    }
+
+    /// Select the same path again after a rebuild, when it is still there.
+    priv fn restore_selected(&mut self, previous: Option<(List<u32>, String, bool)>) {
+        if let (Option.Some((_, fs, _)), Option.Some(tree)) = (previous, self.tree.clone()) {
+            let target = path.Path.new(fs)
+            if let Option.Some(at) = tree.get().read(|t: &Tree| t.find(&target)) {
+                if let Option.Some(ix) = self.row_of_path(at.as_slice()) {
+                    self.selected = Option.Some(ix)
+                }
+            }
+        }
+        self.anchor = self.selected_path()
+    }
+
+    fn finish_scan(&mut self, result: &LiveScanResult, breakdown: UnknownBreakdown, tree: &Shared<RwLock<Tree>>) {
+        // A newer scan (or "home") may have replaced this one while it ran.
+        let same = match self.tree {
+            Option.Some(t) => Shared.ptr_eq(&t, tree),
+            Option.None => false,
+        }
+        if !same {
+            return
+        }
+        self.cancel_timer("scan")
+        // Say which path read the disk, so the MFT default is never silent.
+        let method = if result.used_mft {
+            self.tr("scan.via_mft")
+        } else if self.settings.scan.use_mft {
+            self.tr("scan.via_walk")
+        } else {
+            String.new()
+        }
+        // Drive scans get `<Free space>` and `<Unknown>` pseudo-items so the picture is complete.
+        let volumes = self.drives.clone()
+        let (root, files, scanned, whole, generation) = tree.get().write(|t: &mut Tree| {
+                let mut volume: Option<(u64, u64)> = Option.None
+                for d in volumes.iter() {
+                    if d.path.as_str() == t.root_path.as_str() {
+                        volume = Option.Some((d.total, d.free))
+                        break
+                    }
+                }
+                if let Option.Some((total, free)) = volume {
+                    t.attach_volume_breakdown(total, free, breakdown)
+                }
+                (
+                    t.root_path.as_str().to_string(),
+                    t.root().files as u64,
+                    t.scanned_bytes(),
+                    t.root().size,
+                    t.generation,
+                )
+            })
+        let suffix = if result.cancelled { self.tr("win.incomplete") } else { String.new() }
+        self.title = self.tr_fmt("win.ready", [("path", root), ("suffix", suffix)])
+        self.last_scan = Option.Some((result.elapsed, result.cancelled))
+        self.last_errors = match self.phase {
+            Phase.Scanning(s) => s.progress.get().errors.load(),
+            _ => 0,
+        }
+        self.phase = Phase.Ready
+        self.sync_basket()
+        let mut told = List<String>.new()
+        for size in [whole, scanned] {
+            let mut text = self.tr_fmt("scan.done_files", [
+                ("files", self.count(files)),
+                ("size", self.bytes(size)),
+                ("dur", format.duration(result.elapsed)),
+            ])
+            if !method.is_empty() {
+                text.push_str(" · ")
+                text.push_str(method)
+            }
+            told.push(text)
+        }
+        self.announce(told[0])
+        // Keep the folder the user was browsing selected across the finish.
+        let selected = self.selected_fs_path()
+        self.marked.clear()
+        self.selected_ext = Option.None
+        self.selected_category = Option.None
+        self.selected_owner = Option.None
+        self.tab = ListTab.Tree
+        self.rebuild_rows()
+        self.restore_selected(selected)
+        if self.selected.is_none() {
+            self.selected = Option.Some(0)
+            self.anchor = self.selected_path()
+        }
+        self.partial_generation = generation
+        self.top_stale = true
+        self.refresh_top_files()
+        self.map_set_partial(false)
+        self.map_invalidate()
+        let title = self.tr(if result.cancelled { "scan.stopped" } else { "scan.complete" })
+        self.notify(if result.cancelled { Tone.Warning } else { Tone.Success }, title, told[1])
+        if !result.cancelled {
+            self.auto_snapshot()
+        }
+        self.focus_main()
+    }
+
+    fn stop_scan(&mut self) {
+        if self.map.focused {
+            // Esc first hands the keyboard back to the list.
+            self.leave_treemap()
+            return
+        }
+        self.cancel_running_scan()
+        // Esc also cancels a running delete or move, clears an active filter, and drops the
+        // map highlight.
+        self.cancel_op()
+        if self.filter.is_active() {
+            self.clear_filters()
+        }
+        self.set_selected_ext(Option.None)
+    }
+
+    fn rescan(&mut self) {
+        let root = self.scan_root.clone() orelse String.new()
+        if self.saved.is_some() {
+            // A saved scan has no fresh data: scan the real folder, or ask for one when it no
+            // longer exists on this machine.
+            if !root.is_empty() && is_folder(root) {
+                self.start_scan(root)
+            } else {
+                let text = self.tr("saved.missing")
+                self.notify_warning("", text)
+                self.open_folder()
+            }
+            return
+        }
+        if !root.is_empty() {
+            self.start_scan(root)
+        }
+    }
+
+    fn open_folder(&mut self) {
+        let prompt = self.tr("tb.scan_folder")
+        self.choose_path(true, prompt, |app: &mut FastDir, folder: String| app.start_scan(folder))
+    }
+
+    fn go_home(&mut self) {
+        self.cancel_running_scan()
+        self.clear_comparison()
+        self.phase = Phase.Home
+        self.home_drives = true
+        self.saved = Option.None
+        self.reset_duplicates()
+        self.reset_cleanup()
+        self.tree = Option.None
+        self.rows.clear()
+        self.selected = Option.None
+        self.marked.clear()
+        self.anchor = Option.None
+        self.tab = ListTab.Tree
+        self.drop_filters()
+        self.top_files.clear()
+        self.top_selected = Option.None
+        self.top_stale = true
+        self.drives = drives.list()
+        self.last_errors = 0
+        self.map_set_tree()
+        self.title = self.tr("app.name")
+    }
+
+    // ------------------------------------------------------------------
+    // Home
+    // ------------------------------------------------------------------
+
+    fn home_view(&self, width: f64, height: f64): Element<Msg> {
+        let ui = &self.ui
+        let bg = ui.c.background
+        let space = ui.s(24.0)
+        let mut page = Element<Msg>.new(Kind.Stack)
+        let mut y = ui.s(56.0)
+        let title = ui.style(24.0, ui.c.foreground, bg, BOLD)
+        let line = ui.line_height(title.size)
+        page.children.push(ui.boxed_text(self.tr("home.title"), title, width, line, At.Middle).at(0.0, y))
+        y += line + ui.s(4.0)
+        let small = ui.style(14.0, ui.c.muted_fg, bg)
+        let each = ui.line_height(small.size)
+        let hint = self.tr(if self.home_drives { "home.pick_drive" } else { "home.pick_folder" })
+        page.children.push(ui.boxed_text(hint, small, width, each, At.Middle).at(0.0, y))
+        y += each + space
+        if self.home_drives {
+            let (card_w, between) = (ui.s(300.0), ui.s(16.0))
+            let room = ui.s(960.0).min(width)
+            let fit = (((room + between) / (card_w + between)).floor() as usize).max(1)
+            let mut card_h = 0.0
+            let count = self.drives.len()
+            let mut ix: usize = 0
+            while ix < count {
+                let n = fit.min(count - ix)
+                let mut x = ui.px((width - (n as f64 * (card_w + between) - between)) / 2.0)
+                for k in 0..n {
+                    let card = self.drive_card(ix + k, card_w)
+                    card_h = tall(&card)
+                    page.children.push(card.at(x, y))
+                    x += card_w + between
+                }
+                ix += n
+                y += card_h + if ix < count { between } else { 0.0 }
+            }
+            y += space
+        }
+        let admin = self.home_drives && !elevate.is_elevated()
+        let mut buttons = List.from([
+            ui
+                .button("scan-folder")
+                .look(Look.Outline)
+                .icon(Icon.FolderSearch)
+                .label(self.tr("home.scan_folder"))
+                .on(act(|app: &mut FastDir| app.open_folder()))
+                .build(),
+            ui
+                .button("open-scan")
+                .look(Look.Outline)
+                .icon(Icon.FileText)
+                .label(self.tr("home.open_scan"))
+                .on(act(|app: &mut FastDir| app.open_scan()))
+                .build(),
+        ])
+        if admin {
+            buttons.push(
+                ui
+                    .button("restart-admin-home")
+                    .look(Look.Outline)
+                    .icon(Icon.Shield)
+                    .label(self.tr("home.restart_admin"))
+                    .tooltip(self.tr("home.restart_tip"))
+                    .on(act(|app: &mut FastDir| app.restart_elevated(Option.None)))
+                    .build(),
+            )
+        }
+        let mut total = -ui.s(12.0)
+        for b in buttons.iter() {
+            total += b.preferred_width + ui.s(12.0)
+        }
+        let mut x = ui.px((width - total) / 2.0)
+        for b in buttons.into_iter() {
+            let w = b.preferred_width
+            page.children.push(b.at(x, y))
+            x += w + ui.s(12.0)
+        }
+        y += ui.s(32.0)
+        if admin {
+            y += space
+            let tiny = ui.style(12.0, ui.c.muted_fg, bg)
+            let h = ui.line_height(tiny.size)
+            page.children.push(ui.boxed_text(self.tr("home.no_elev_note"), tiny, width, h, At.Snug).at(0.0, y))
+            y += h
+        }
+        if y > height {
+            return ui.scroll_box("home", page.width(width).height(y), width, y).width(width).height(height)
+        }
+        page.width(width).height(height)
+    }
+
+    priv fn drive_card(&self, ix: usize, width: f64): Element<Msg> {
+        let ui = self.ui.clone()
+        let d = &self.drives[ix]
+        let kind = self.drive_kind_name(d.kind)
+        let title = d.title_in(kind)
+        let detail = "{kind} · {if d.fs.is_empty() { "—" } else { d.fs.as_str() }}"
+        let part = d.used_fraction() as f64
+        let color = if part > 0.9 { ui.c.danger } else if part > 0.75 { ui.c.warning } else { ui.c.primary }
+        let used = self.tr_fmt("home.used", [("size", self.bytes(d.used()))])
+        let free = self.tr_fmt("tb.drive_free", [("free", self.bytes(d.free)), ("total", self.bytes(d.total))])
+        let edge = ui.hair()
+        let pad = edge + ui.s(16.0)
+        let big = ui.line_height(ui.style(16.0, 0, 0).size)
+        let tiny = ui.line_height(ui.style(12.0, 0, 0).size)
+        let head = (big + tiny).max(ui.s(40.0))
+        let height = 2.0 * pad + head + 2.0 * ui.s(12.0) + ui.s(8.0) + tiny
+        let named = title.clone()
+        let mut el = leaf(width, height, |f: &mut DisplayList, r: Rect, hovered: bool, _p: bool, focused: bool| {
+            let c = &ui.c
+            let bg = if hovered { c.secondary_hover } else { c.secondary }
+            let lit = hovered || (focused && ui.ring_on())
+            ui.boxed(f, r, ui.s(8.0), bg, if lit { c.primary } else { c.border }, c.background)
+            let (left, mut y) = (r.x + pad, r.y + pad)
+            let side = ui.s(40.0)
+            let tile = Rect.new(left, y + (head - side) / 2.0, side, side)
+            let tint = over(fade(c.primary, 0.15), bg)
+            ui.fill(f, tile, ui.s(6.0), tint)
+            ui.icon_in(f, Icon.HardDrive, tile, ui.s(16.0), c.primary)
+            let x = left + side + ui.s(12.0)
+            let room = r.x + r.width - pad - x
+            let top = y + (head - big - tiny) / 2.0
+            let _ = ui.text(f, Rect.new(x, top, room, big), title, &ui.style(16.0, c.foreground, bg, SEMIBOLD))
+            let muted = ui.style(12.0, c.muted_fg, bg)
+            let _ = ui.text(f, Rect.new(x, top + big, room, tiny), detail, &muted)
+            y += head + ui.s(12.0)
+            ui.bar(f, Rect.new(left, y, r.width - 2.0 * pad, ui.s(8.0)), Option.Some(part * 100.0), color, bg, 0)
+            y += ui.s(20.0)
+            let line = Rect.new(left, y, r.width - 2.0 * pad, tiny)
+            let _ = ui.text(f, line, used, &muted)
+            let _ = ui.text(f, line, free, &muted, At.End)
+        }).key("drive-{ix}").named(named).cursor(CursorIcon.Pointer)
+        el.focusable = true
+        el = spoken(el, Role.Button, acts: true)
+        let folder = d.path.clone()
+        el.event_handler = Option.Some(
+            press_events(
+                &self.ui,
+                "drive-{ix}",
+                String.new(),
+                Option.Some(
+                    act(|app: &mut FastDir| app.start_scan(folder)),
+                ),
+            ),
+        )
+        el
+    }
+
+    // ------------------------------------------------------------------
+    // Scan in progress
+    // ------------------------------------------------------------------
+
+    fn scanning_view(&self, width: f64, height: f64): Element<Msg> {
+        let ui = &self.ui
+        let mut parts = self.scanning_parts(ui)
+        if parts.is_empty() {
+            return gap(width, height)
+        }
+        let mut total = -ui.s(20.0)
+        for el in parts.iter() {
+            total += tall(&el) + ui.s(20.0)
+        }
+        let top = (height - total) / 2.0
+        let mut y = ui.px(top)
+        if y != top {
+            // A column centred on half a pixel hands it down to its texts and icons.
+            let rest = ui.carrying(0.0, top - y)
+            parts = self.scanning_parts(&rest)
+        }
+        let mut page = Element<Msg>.new(Kind.Stack)
+        for el in parts.into_iter() {
+            let (w, h) = (row_width(&el, ui.s(12.0)), tall(&el))
+            page.children.push(el.width(w).at(ui.px((width - w) / 2.0), y))
+            y += h + ui.s(20.0)
+        }
+        page.width(width).height(height)
+    }
+
+    /// The rows of the scanning screen, from its heading to the stop button.
+    priv fn scanning_parts(&self, ui: &Ui): List<Element<Msg>> {
+        let bg = ui.c.background
+        let scan = self.scanning() orelse return List<Element<Msg>>.new()
+        let p = scan.pace()
+        let now = clock()
+        ui.animate(16)
+        let mut parts = List<Element<Msg>>.new()
+        let big = ui.style(20.0, ui.c.foreground, bg, BOLD)
+        parts.push(hflex(List.from([
+                    ui.spinner(24.0, ui.c.primary, now),
+                    ui.label(self.tr_fmt("scan.heading", [("path", scan.root.clone())]), big),
+                ]), ui.s(12.0)))
+        parts.push(ui.progress(p.percent, 8.0, ui.c.primary, bg, now).width(ui.s(640.0)))
+        parts.push(hflex(List.from([
+                    self.stat_card("scan.files", self.count(p.files)),
+                    self.stat_card("scan.folders", self.count(p.dirs)),
+                    self.stat_card("scan.size", self.bytes(p.bytes)),
+                    self.stat_card("scan.speed", "{self.count(p.rate)}/s"),
+                    self.stat_card("scan.elapsed", format.duration(p.elapsed)),
+                ]), ui.s(12.0)))
+        let tiny = ui.style(12.0, ui.c.muted_fg, bg)
+        parts.push(ui.boxed_text(p.current, tiny, ui.s(760.0), ui.line_height(tiny.size), At.Center))
+        if p.errors > 0 {
+            let warn = ui.style(12.0, ui.c.warning, bg)
+            // The line is centred beside a taller button, which can leave another half pixel.
+            let spare = (ui.s(24.0) - ui.line_height(warn.size)) / 2.0
+            let beside = ui.carrying(0.0, if ui.dy > 0.0 { ui.dy + spare - spare.floor() } else { 0.0 })
+            let mut row = List.from([beside.label(self.tr_fmt("scan.unreadable", [("n", self.count(p.errors))]), warn)])
+            if !elevate.is_elevated() {
+                let root = scan.root.clone()
+                row.push(
+                    ui
+                        .button("restart-admin-scanning")
+                        .look(Look.Outline)
+                        .size(Size.Small)
+                        .icon(Icon.Shield)
+                        .label(self.tr("scan.restart_admin"))
+                        .tooltip(self.tr("scan.restart_rescan_tip"))
+                        .on(act(|app: &mut FastDir| app.restart_elevated(Option.Some(root.clone()))))
+                        .build(),
+                )
+            }
+            parts.push(hflex(row, ui.s(12.0)))
+        }
+        parts.push(
+            ui
+                .button("stop-scan")
+                .look(Look.Outline)
+                .icon(Icon.CircleStop)
+                .label(self.tr(if p.cancelling { "action.stopping" } else { "action.stop" }))
+                .disabled(p.cancelling)
+                .on(act(|app: &mut FastDir| app.stop_scan()))
+                .build(),
+        )
+        parts
+    }
+
+    priv fn stat_card(&self, key: str, value: String): Element<Msg> {
+        let ui = self.ui.clone()
+        let label = self.tr(key)
+        let edge = ui.hair()
+        let pad = edge + ui.s(12.0)
+        let small = ui.style(12.0, ui.c.muted_fg, ui.c.secondary)
+        let large = ui.style(18.0, ui.c.foreground, ui.c.secondary, SEMIBOLD)
+        let (a, b) = (ui.line_height(small.size), ui.line_height(large.size))
+        let named = "{label}: {value}"
+        plain(
+            leaf(
+                ui.s(150.0),
+                2.0 * pad + a + ui.s(4.0) + b,
+                |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                    ui.boxed(f, r, ui.s(8.0), ui.c.secondary, ui.c.border, ui.c.background)
+                    let room = r.width - 2.0 * pad
+                    let _ = ui.text(f, Rect.new(r.x + pad, r.y + pad, room, a), label, &small)
+                    let _ = ui.text(f, Rect.new(r.x + pad, r.y + pad + a + ui.s(4.0), room, b), value, &large)
+                },
+            ).named(named),
+        )
+    }
+}
+
+/// Width of a row made by `hflex`, or of a single element.
+fn row_width(el: &Element<Msg>, spacing: f64): f64 {
+    if el.preferred_width >= 0.0 && el.children.is_empty() {
+        return el.preferred_width
+    }
+    let mut w = -spacing
+    for c in el.children.iter() {
+        w += c.preferred_width.max(0.0) + spacing
+    }
+    w.max(0.0)
+}

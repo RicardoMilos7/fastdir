@@ -1,0 +1,574 @@
+use std.channel.{Channel, TryRecv}
+/// Single-instance forwarding and Explorer context-menu integration.
+///
+/// The TCP loopback protocol is portable (`std` only). The context menu is
+/// Windows-only: it mirrors the installer's `Directory`/`Drive` shell keys
+/// under HKCU so the in-app toggle matches a per-user install exactly.
+
+use std.encoding
+
+use fastdir_locale.wide.{encode_utf16_z}
+
+/// Loopback port the primary instance listens on.
+const SINGLE_INSTANCE_PORT: u16 = 47831
+
+priv const BANNER: [u8; 10] = [70, 97, 115, 116, 68, 105, 114, 47, 49, 10]
+priv const BANNER_LEN: usize = 10
+priv const MAX_MSG_BYTES: usize = 32 * 1024
+
+priv fn invalid(msg: str): io.IoError {
+    io.IoError.Net {
+        op: String.from("single-instance"),
+        addr: String.from(msg),
+        kind: io.IoErrorKind.InvalidData,
+        os_code: Option.None,
+    }
+}
+
+/// Result of attempting to become the primary instance.
+enum Claim {
+    /// This process owns the port; keep the listener alive.
+    Primary(net.TcpListener),
+    /// Another instance already owns the port.
+    Unavailable,
+}
+
+/// Bind `127.0.0.1:port`. The bind itself is the lock.
+fn try_claim(port: u16): Claim {
+    let addr = "127.0.0.1:{port}"
+    match net.TcpListener.bind(addr) {
+        Result.Ok(listener) => Claim.Primary(listener),
+        Result.Err(_) => Claim.Unavailable,
+    }
+}
+
+/// Frame an open request: `u32` little-endian length + UTF-8 path bytes.
+/// An empty payload means `Option.None` (plain launch).
+fn encode_open_request(path: Option<str>): List<u8> {
+    let empty: List<u8> = .new()
+    let bytes: [u8] = match path {
+        Option.Some(p) => p.as_bytes(),
+        Option.None => empty.as_slice(),
+    }
+    let n = bytes.len() as u32
+    let mut out: List<u8> = .with_capacity(4 + bytes.len())
+    out.push((n & 0xFF) as u8)
+    out.push(((n >> 8) & 0xFF) as u8)
+    out.push(((n >> 16) & 0xFF) as u8)
+    out.push(((n >> 24) & 0xFF) as u8)
+    for b in bytes {
+        out.push(b)
+    }
+    out
+}
+
+/// Decode one framed message; errors on overlong/truncated/invalid data.
+fn decode_open_request(msg: [u8]): Result<Option<String>, io.IoError> {
+    if msg.len() < 4 {
+        return Result.Err(invalid("truncated open request"))
+    }
+    let b0 = msg[0] as usize
+    let b1 = msg[1] as usize
+    let b2 = msg[2] as usize
+    let b3 = msg[3] as usize
+    let len = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    if len > MAX_MSG_BYTES {
+        return Result.Err(invalid("open request too large"))
+    }
+    if msg.len() != 4 + len {
+        return Result.Err(invalid("truncated open request"))
+    }
+    if len == 0 {
+        return Result.Ok(Option.None)
+    }
+    match encoding.from_utf8(msg[4..msg.len()]) {
+        Result.Ok(s) => Result.Ok(Option.Some(s)),
+        Result.Err(_) => Result.Err(invalid("open request is not valid UTF-8")),
+    }
+}
+
+priv fn read_frame(stream: &mut net.TcpStream): Result<Option<String>, io.IoError> {
+    let mut len_buf: List<u8> = .with_capacity(4)
+    stream.read_exact(&mut len_buf, 4)?
+    let b0 = len_buf[0] as usize
+    let b1 = len_buf[1] as usize
+    let b2 = len_buf[2] as usize
+    let b3 = len_buf[3] as usize
+    let len = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    if len > MAX_MSG_BYTES {
+        return Result.Err(invalid("open request too large"))
+    }
+    let mut payload: List<u8> = .with_capacity(len)
+    if len > 0 {
+        stream.read_exact(&mut payload, len)?
+    }
+    let mut msg: List<u8> = .with_capacity(4 + len)
+    for b in len_buf {
+        msg.push(b)
+    }
+    for b in payload {
+        msg.push(b)
+    }
+    decode_open_request(msg.as_slice())
+}
+
+/// Forward an open request to the primary instance (banner handshake first).
+fn forward_open_request(port: u16, path: Option<str>): Result<(), io.IoError> {
+    let addr = "127.0.0.1:{port}"
+    let mut stream = net.TcpStream.connect_timeout(addr, time.Duration.from_secs(2))?
+    stream.set_read_timeout(Option.Some(time.Duration.from_secs(2)))
+    let mut banner: List<u8> = .with_capacity(BANNER_LEN)
+    match stream.read_exact(&mut banner, BANNER_LEN) {
+        Result.Ok(()) => {}
+        Result.Err(_) => return Result.Err(invalid("single-instance handshake failed")),
+    }
+    if banner.len() != BANNER_LEN {
+        return Result.Err(invalid("single-instance handshake failed"))
+    }
+    for i in 0..BANNER_LEN {
+        if banner[i] != BANNER[i] {
+            return Result.Err(invalid("single-instance handshake mismatch"))
+        }
+    }
+    let frame = encode_open_request(path)
+    stream.write_all(frame.as_slice())?
+    Result.Ok(())
+}
+
+/// Spawn an accept loop: per connection, write the banner, read one
+/// framed message and forward it to `tx`. Ends when the channel is closed.
+fn serve_requests(listener: net.TcpListener, tx: channel.Channel<Option<String>>): thread.Thread<()> {
+    thread.spawn(|| {
+        loop {
+            let mut stream = match listener.accept() {
+                Result.Ok(pair) => pair.0,
+                Result.Err(_) => continue,
+            }
+            if stream.write_all(BANNER[0..BANNER_LEN]).is_err() {
+                continue
+            }
+            let request = match read_frame(&mut stream) {
+                Result.Ok(req) => req,
+                Result.Err(_) => continue,
+            }
+            if tx.send(request).is_err() {
+                break
+            }
+        }
+    })
+}
+
+/// Where the Explorer context menu entry currently comes from.
+enum ContextMenuState : Copy, Clone, Eq, Debug {
+    /// Both per-user (`HKCU`) command keys exist.
+    PerUser,
+    /// A machine-wide (`HKLM`) command key exists.
+    Machine,
+    /// No entry found.
+    Absent,
+}
+
+c {
+    fn RegCloseKey(hkey: CPtr<CVoid>): u32
+    fn RegOpenKeyExW(
+        hkey: CPtr<CVoid>,
+        sub_key: CPtr<u16>,
+        options: u32,
+        sam_desired: u32,
+        result: CPtr<CPtr<CVoid>>,
+    ): u32
+    fn RegCreateKeyExW(
+        hkey: CPtr<CVoid>,
+        sub_key: CPtr<u16>,
+        reserved: u32,
+        class_ptr: CPtr<u16>,
+        options: u32,
+        sam_desired: u32,
+        security_attributes: CPtr<CVoid>,
+        result: CPtr<CPtr<CVoid>>,
+        disposition: CPtr<u32>,
+    ): u32
+    fn RegSetValueExW(
+        hkey: CPtr<CVoid>,
+        value_name: CPtr<u16>,
+        reserved: u32,
+        val_type: u32,
+        data: CPtr<u8>,
+        cb_data: u32,
+    ): u32
+    fn RegQueryValueExW(
+        hkey: CPtr<CVoid>,
+        value_name: CPtr<u16>,
+        reserved: CPtr<u32>,
+        val_type: CPtr<u32>,
+        data: CPtr<u8>,
+        lpcb_data: CPtr<u32>,
+    ): u32
+    fn RegDeleteTreeW(hkey: CPtr<CVoid>, sub_key: CPtr<u16>): u32
+    fn GetLastError(): u32
+    fn GetCurrentProcessId(): u32
+}
+
+priv fn hkcu(): usize {
+    (-2147483647 as i64) as usize
+}
+
+priv fn hklm(): usize {
+    (-2147483646 as i64) as usize
+}
+
+priv fn os_err(status: u32, op: str): io.IoError {
+    io.IoError.Write {
+        path: String.from(op),
+        kind: io.IoErrorKind.Other,
+        os_code: Option.Some(status as i32),
+    }
+}
+
+priv fn key_exists(hive: usize, subkey: str): bool {
+    let key_read: u32 = 131097
+    let error_success: u32 = 0
+    let sub = encode_utf16_z(subkey)
+    let status = unsafe {
+        let mut hkey: CPtr<CVoid> = 0 as CPtr<CVoid>
+        let s = RegOpenKeyExW(
+            hive as CPtr<CVoid>,
+            &sub[0] as CPtr<u16>,
+            0,
+            key_read,
+            &mut hkey as CPtr<CPtr<CVoid>>,
+        )
+        if s == error_success {
+            RegCloseKey(hkey)
+        }
+        s
+    }
+    status == error_success
+}
+
+priv fn create_key(hive: usize, subkey: str): Result<usize, io.IoError> {
+    let reg_option_non_volatile: u32 = 0
+    let key_write: u32 = 131078
+    let error_success: u32 = 0
+    let sub = encode_utf16_z(subkey)
+    let mut raw_out: usize = 0
+    let status = unsafe {
+        let mut hkey: CPtr<CVoid> = 0 as CPtr<CVoid>
+        let null_str = 0 as CPtr<u16>
+        let null_sec = 0 as CPtr<CVoid>
+        let null_disp = 0 as CPtr<u32>
+        let s = RegCreateKeyExW(
+            hive as CPtr<CVoid>,
+            &sub[0] as CPtr<u16>,
+            0,
+            null_str,
+            reg_option_non_volatile,
+            key_write,
+            null_sec,
+            &mut hkey as CPtr<CPtr<CVoid>>,
+            null_disp,
+        )
+        raw_out = hkey as usize
+        s
+    }
+    if status == error_success {
+        Result.Ok(raw_out)
+    } else {
+        Result.Err(os_err(status, subkey))
+    }
+}
+
+priv fn set_sz(hkey: usize, name: Option<str>, value: str): Result<(), io.IoError> {
+    let reg_sz: u32 = 1
+    let error_success: u32 = 0
+    let data = encode_utf16_z(value)
+    let cb = (data.len() * 2) as u32
+    let name_w: List<u16> = match name {
+        Option.Some(n) => encode_utf16_z(n),
+        Option.None => List<u16>.new(),
+    }
+    let has_name = !name_w.is_empty()
+    let status = unsafe {
+        let pname = if has_name { &name_w[0] as CPtr<u16> } else { 0 as CPtr<u16> }
+        RegSetValueExW(
+            hkey as CPtr<CVoid>,
+            pname,
+            0,
+            reg_sz,
+            &data[0] as CPtr<u16> as CPtr<u8>,
+            cb,
+        )
+    }
+    if status == error_success {
+        Result.Ok(())
+    } else {
+        Result.Err(os_err(status, value))
+    }
+}
+
+priv fn set_at(base: str, exe: str, enabled: bool): Result<(), io.IoError> {
+    let error_success: u32 = 0
+    let error_file_not_found: u32 = 2
+    let kinds: [str; 2] = ["Directory", "Drive"]
+    let hive = hkcu()
+    if enabled {
+        let label = "Analyze with FastDir"
+        let icon = "\"{exe}\",0"
+        let command = "\"{exe}\" \"%1\""
+        for kind in kinds.iter() {
+            let shell = "{base}\\{kind}\\shell\\FastDir"
+            let cmd = "{shell}\\command"
+            let shell_key = create_key(hive, shell)?
+            let r1 = set_sz(shell_key, Option.None, label)
+            let r2 = if r1.is_ok() { set_sz(shell_key, Option.Some("Icon"), icon) } else { r1 }
+            unsafe { RegCloseKey(shell_key as CPtr<CVoid>) }
+            r2?
+            let cmd_key = create_key(hive, cmd)?
+            let r3 = set_sz(cmd_key, Option.None, command)
+            unsafe { RegCloseKey(cmd_key as CPtr<CVoid>) }
+            r3?
+        }
+        Result.Ok(())
+    } else {
+        for kind in kinds.iter() {
+            let tree = encode_utf16_z("{base}\\{kind}\\shell\\FastDir")
+            let status = unsafe { RegDeleteTreeW(hive as CPtr<CVoid>, &tree[0] as CPtr<u16>) }
+            if status != error_success && status != error_file_not_found {
+                return Result.Err(os_err(status, base))
+            }
+        }
+        Result.Ok(())
+    }
+}
+
+priv fn state_at(base: str): ContextMenuState {
+    let dir_cmd = "{base}\\Directory\\shell\\FastDir\\command"
+    let drive_cmd = "{base}\\Drive\\shell\\FastDir\\command"
+    let hive_cu = hkcu()
+    let hive_lm = hklm()
+    if key_exists(hive_cu, dir_cmd) && key_exists(hive_cu, drive_cmd) {
+        ContextMenuState.PerUser
+    } else if key_exists(hive_lm, dir_cmd) || key_exists(hive_lm, drive_cmd) {
+        ContextMenuState.Machine
+    } else {
+        ContextMenuState.Absent
+    }
+}
+
+priv const REAL_BASE: str = r#"Software\Classes"#
+
+/// Report where the Explorer context menu entry comes from (Windows-only).
+fn context_menu_state(): ContextMenuState {
+    if target.os == target.Os.Windows {
+        state_at(REAL_BASE)
+    } else {
+        ContextMenuState.Absent
+    }
+}
+
+/// Create or remove the per-user Explorer context menu entries (Windows-only).
+fn set_context_menu(enabled: bool): Result<(), io.IoError> {
+    if target.os == target.Os.Windows {
+        let exe = env.current_exe().map_err(|e| invalid("{e}"))?
+        set_at(REAL_BASE, exe, enabled)
+    } else {
+        Result.Err(io.IoError.Write {
+            path: String.from("context-menu"),
+            kind: io.IoErrorKind.Unsupported,
+            os_code: Option.None,
+        })
+    }
+}
+
+priv fn read_sz_win(hive: usize, subkey: str, name: Option<str>): String {
+    let key_read: u32 = 131097
+    let error_success: u32 = 0
+    let reg_sz: u32 = 1
+    let sub = encode_utf16_z(subkey)
+    let name_w: List<u16> = match name {
+        Option.Some(n) => encode_utf16_z(n),
+        Option.None => List<u16>.new(),
+    }
+    let has_name = !name_w.is_empty()
+    let mut hkey_raw: usize = 0
+    let status = unsafe {
+        let mut hkey: CPtr<CVoid> = 0 as CPtr<CVoid>
+        let s = RegOpenKeyExW(
+            hive as CPtr<CVoid>,
+            &sub[0] as CPtr<u16>,
+            0,
+            key_read,
+            &mut hkey as CPtr<CPtr<CVoid>>,
+        )
+        hkey_raw = hkey as usize
+        s
+    }
+    assert(status == error_success)
+    let mut ty: u32 = 0
+    let mut cb: u32 = 0
+    let s1 = unsafe {
+        let pname = if has_name { &name_w[0] as CPtr<u16> } else { 0 as CPtr<u16> }
+        let null_res = 0 as CPtr<u32>
+        let null_data = 0 as CPtr<u8>
+        RegQueryValueExW(
+            hkey_raw as CPtr<CVoid>,
+            pname,
+            null_res,
+            &mut ty as CPtr<u32>,
+            null_data,
+            &mut cb as CPtr<u32>,
+        )
+    }
+    assert(s1 == error_success)
+    assert(ty == reg_sz)
+    let units = (cb as usize) / 2 + 1
+    let mut buf: List<u16> = .with_capacity(units)
+    for _ in 0..units {
+        buf.push(0 as u16)
+    }
+    let s2 = unsafe {
+        let pname = if has_name { &name_w[0] as CPtr<u16> } else { 0 as CPtr<u16> }
+        let null_res = 0 as CPtr<u32>
+        let s = RegQueryValueExW(
+            hkey_raw as CPtr<CVoid>,
+            pname,
+            null_res,
+            &mut ty as CPtr<u32>,
+            &mut buf[0] as CPtr<u16> as CPtr<u8>,
+            &mut cb as CPtr<u32>,
+        )
+        RegCloseKey(hkey_raw as CPtr<CVoid>)
+        s
+    }
+    assert(s2 == error_success)
+    let mut len = buf.len()
+    for i in 0..buf.len() {
+        if buf[i] == 0 {
+            len = i
+            break
+        }
+    }
+    encoding.from_utf16_lossy(buf.as_slice()[0..len])
+}
+
+test "framing_roundtrip" {
+    assert_eq(decode_open_request(encode_open_request(Option.None).as_slice()).unwrap(), Option.None)?
+
+    let ascii = r#"C:\Users\Test\Documents"#
+    let enc_ascii = encode_open_request(Option.Some(ascii))
+    assert_eq(decode_open_request(enc_ascii.as_slice()).unwrap(), Option.Some(String.from(ascii)))?
+
+    let non_ascii = "C:\\Users\\Tëst\\données\\文件"
+    let enc_non = encode_open_request(Option.Some(non_ascii))
+    assert_eq(decode_open_request(enc_non.as_slice()).unwrap(), Option.Some(String.from(non_ascii)))?
+
+    // Overlong declared length.
+    let big_len = (MAX_MSG_BYTES + 1) as u32
+    let mut overlong: List<u8> = .with_capacity(4 + MAX_MSG_BYTES + 1)
+    overlong.push((big_len & 0xFF) as u8)
+    overlong.push(((big_len >> 8) & 0xFF) as u8)
+    overlong.push(((big_len >> 16) & 0xFF) as u8)
+    overlong.push(((big_len >> 24) & 0xFF) as u8)
+    for _ in 0..(MAX_MSG_BYTES + 1) {
+        overlong.push(97 as u8)
+    }
+    assert(decode_open_request(overlong.as_slice()).is_err())?
+
+    // Truncated payloads.
+    let full = encode_open_request(Option.Some(r#"C:\foo"#))
+    assert(decode_open_request(full.as_slice()[0..(full.len() - 1)]).is_err())?
+    assert(decode_open_request(full.as_slice()[0..2]).is_err())?
+    let empty_bytes: List<u8> = .new()
+    assert(decode_open_request(empty_bytes.as_slice()).is_err())?
+
+    // Invalid UTF-8.
+    let bad: [u8; 6] = [2, 0, 0, 0, 0xFF, 0xFE]
+    assert(decode_open_request(bad[0..6]).is_err())?
+
+    // Trailing garbage.
+    let mut trailing = full.clone()
+    trailing.push(0 as u8)
+    assert(decode_open_request(trailing.as_slice()).is_err())?
+}
+
+test "live_forwarding_roundtrip" {
+    let listener = match try_claim(0) {
+        Claim.Primary(l) => l,
+        Claim.Unavailable => panic("could not bind loopback test port"),
+    }
+    let port = listener.local_addr().unwrap().port()
+    let second = try_claim(port)
+    let is_unavail = match second {
+        Claim.Unavailable => true,
+        Claim.Primary(_) => false,
+    }
+    assert(is_unavail)?
+
+    let ch: Channel<Option<String>> = .unbounded()
+    let srv = serve_requests(listener, ch.clone())
+
+    let p = r#"C:\Users\Tëst\Music"#
+    forward_open_request(port, Option.Some(p)).unwrap()
+    forward_open_request(port, Option.None).unwrap()
+    let r1 = ch.recv_timeout(time.Duration.from_secs(5))
+    let got1 = match r1 {
+        TryRecv.Value(v) => v,
+        _ => panic("expected first request"),
+    }
+    assert_eq(got1, Option.Some(String.from(p)))?
+    let r2 = ch.recv_timeout(time.Duration.from_secs(5))
+    let got2 = match r2 {
+        TryRecv.Value(v) => v,
+        _ => panic("expected second request"),
+    }
+    assert_eq(got2, Option.None)?
+    ch.close()
+    let _ = forward_open_request(port, Option.None)
+    srv.join()
+}
+
+test "rejects_bad_banner" {
+    let rogue = net.TcpListener.bind("127.0.0.1:0").unwrap()
+    let port = rogue.local_addr().unwrap().port()
+    let h = thread.spawn(|| {
+        if let Result.Ok(pair) = rogue.accept() {
+            let mut conn = pair.0
+            let bad: [u8; 10] = [69, 86, 73, 76, 47, 48, 48, 48, 48, 48]
+            let _ = conn.write_all(bad[0..10])
+        }
+    })
+    let res = forward_open_request(port, Option.None)
+    h.join()
+    assert(res.is_err())?
+    assert_eq(res.err().unwrap().kind(), io.IoErrorKind.InvalidData)?
+}
+
+test "context_menu_set_and_state" {
+    if target.os == target.Os.Windows {
+        let pid = unsafe { GetCurrentProcessId() }
+        let base = "Software\\FastDirSelfTest{pid}"
+        let fake_exe = r#"C:\Fake\fastdir.exe"#
+        let hive = hkcu()
+
+        let run = ||: Result<(), io.IoError> {
+            set_at(base, fake_exe, true)?
+            assert(state_at(base) == ContextMenuState.PerUser)
+            let kinds: [str; 2] = ["Directory", "Drive"]
+            for kind in kinds.iter() {
+                let shell = "{base}\\{kind}\\shell\\FastDir"
+                let cmd = "{shell}\\command"
+                assert(read_sz_win(hive, shell, Option.None) == "Analyze with FastDir")
+                assert(read_sz_win(hive, shell, Option.Some("Icon")) == "\"{fake_exe}\",0")
+                assert(read_sz_win(hive, cmd, Option.None) == "\"{fake_exe}\" \"%1\"")
+            }
+            set_at(base, fake_exe, false)?
+            assert(state_at(base) == ContextMenuState.Absent)
+            Result.Ok(())
+        }
+        let res = run()
+        let _ = set_at(base, fake_exe, false)
+        let tree = encode_utf16_z(base)
+        unsafe { RegDeleteTreeW(hive as CPtr<CVoid>, &tree[0] as CPtr<u16>) }
+        res.unwrap()
+    }
+}

@@ -1,0 +1,990 @@
+/// File operations: opening, revealing, renaming, deleting and moving, and the queue they run in.
+
+use std.fs
+use std.path
+
+use fastdir_core.compress.CompressOptions
+use fastdir_core.drives
+use fastdir_core.elevate
+use fastdir_core.fsops
+use fastdir_core.fsops.OpProgress
+use fastdir_core.model.{NodeKind, NodePath, SHADOW_COPIES_NAME, Subtree, Tree, UNKNOWN_NAME}
+use fastdir_core.scanner
+use fastdir_locale
+use fastdir_settings.DeleteAction
+use radish.{CursorIcon, Effect, Element, Input, Key, Kind, Modifiers, Role}
+
+use actions.ActionRun
+use app.{FastDir, Msg, act, fill_in, is_under}
+use icon.Icon
+use kit.{Btn, Look, leaf, press_events, tall, vflex}
+use lists.ListTab
+use native.copy_text
+use overlay.{Alert, Dialog}
+use paint.At
+use select.{ClickMode, Target}
+use voice.spoken
+
+/// The running operation.
+struct FileOp {
+    label: String,
+    progress: Shared<OpProgress>,
+    total_items: u64,
+    total_bytes: u64,
+    /// Show bytes instead of items (moves copy data; deletes do not).
+    by_bytes: bool,
+}
+
+/// What a queued operation does.
+enum PendingKind {
+    Delete { permanent: bool },
+    Move { dest: String },
+    /// Compress, or uncompress without options.
+    Compress { options: Option<CompressOptions> },
+    Action { run: ActionRun },
+    /// Replace the targets with hard links to a kept file.
+    HardLink { keep: String },
+}
+
+/// An operation waiting for the ones before it.
+struct PendingOp {
+    id: u64,
+    label: String,
+    targets: List<Target>,
+    kind: PendingKind,
+}
+
+/// What a delete did to one selected item.
+priv struct DeleteOutcome {
+    path: String,
+    /// The item no longer exists.
+    gone: bool,
+    /// A fresh scan of what is left of a partly deleted folder.
+    rest: Option<Subtree>,
+    failed: List<(String, String)>,
+}
+
+/// One item that reached its destination.
+priv struct MoveOutcome {
+    dest: String,
+    node: Subtree,
+    leftover: List<(String, String)>,
+    /// A fresh scan of the source folder if parts of it could not be removed.
+    rest: Option<Subtree>,
+}
+
+/// Rows shown in the unreadable-folders dialog; the rest are summarised.
+priv const SHOWN: usize = 500
+
+fn name_of(p: str): String {
+    path.Path.new(p).file_name() orelse p.to_string()
+}
+
+/// A detached node for a freshly moved file or folder.
+priv fn measure(p: str, options: &scanner.ScanOptions): Subtree {
+    let at = path.Path.new(p)
+    match fs.metadata(p) {
+        Result.Ok(meta) => {
+            if meta.is_dir() {
+                return scanner.scan_subtree(&at, options)
+            }
+            Subtree.file_on_disk(name_of(p), meta.size, scanner.allocated_size(&at), meta.modified)
+        }
+        Result.Err(_) => Subtree.file_on_disk(name_of(p), 0, scanner.allocated_size(&at), 0),
+    }
+}
+
+/// The first few failed paths with their reasons, one per line.
+fn failure_list(failed: &List<(String, String)>, lang: str): String {
+    let shown: usize = 5
+    let mut out = String.new()
+    for i in 0..failed.len().min(shown) {
+        if i > 0 {
+            out.push_str("\n")
+        }
+        out.push_str(fill_in(lang, "dlg.fail_line", [("name", "{failed[i].0}"), ("error", "{failed[i].1}")]))
+    }
+    if failed.len() > shown {
+        let rest = fastdir_locale.format_count((failed.len() - shown) as u64, lang)
+        out.push_str("\n")
+        out.push_str(fill_in(lang, "dlg.more", [("n", rest)]))
+    }
+    out
+}
+
+fn total_size(targets: &List<Target>): u64 {
+    let mut n: u64 = 0
+    for t in targets.iter() {
+        n += t.size
+    }
+    n
+}
+
+fn total_items(targets: &List<Target>): u64 {
+    let mut n: u64 = 0
+    for t in targets.iter() {
+        n += t.items
+    }
+    n
+}
+
+FastDir {
+    // ------------------------------------------------------------------
+    // Opening
+    // ------------------------------------------------------------------
+
+    fn open_selected(&mut self) {
+        if self.is_multi() {
+            return
+        }
+        if self.selected_is_special() {
+            if let Option.Some(at) = self.selected_path() {
+                let _ = self.open_pseudo_item(at)
+            }
+            return
+        }
+        if let Option.Some((_, fs, _)) = self.selected_fs_path() {
+            if !self.can_touch_path(fs) {
+                self.notify_saved_missing()
+                return
+            }
+            fsops.open(fs)
+        }
+    }
+
+    /// "Open" a drive pseudo-item: `<Unknown>` explains what is in it and `<Shadow copies>` opens
+    /// the System Protection settings. Returns whether there was such an item.
+    fn open_pseudo_item(&mut self, at: NodePath): bool {
+        let tree = self.tree.clone() orelse return false
+        let name = tree.get().read(|t: &Tree| match t.get(at.as_slice()) {
+                Option.Some(n) if n.kind() == NodeKind.Unknown => t.name(n).to_string(),
+                _ => String.new(),
+            })
+        if name.as_str() == UNKNOWN_NAME {
+            self.show_unreadable()
+            return true
+        }
+        if name.as_str() == SHADOW_COPIES_NAME {
+            if let Result.Err(e) = drives.open_system_protection() {
+                self.notify_error("", e)
+            }
+            return true
+        }
+        false
+    }
+
+    /// List the folders the scan could not read: their contents are missing from the totals.
+    /// Clicking a folder shows it in the tree.
+    fn show_unreadable(&mut self) {
+        let tree = self.tree.clone() orelse return
+        let (entries, windows_skipped, drive_scan) = tree.get().read(|t: &Tree| {
+                let mut found = List<(NodePath, String)>.new()
+                for p in t.unreadable_dirs().into_iter() {
+                    if let Option.Some(fs) = t.fs_path(p.as_slice()) {
+                        found.push((p, fs.as_str().to_string()))
+                    }
+                }
+                // "Skip the Windows folder" leaves it out although it is inside the scan.
+                let skipped = match scanner.windows_dir() {
+                    Option.Some(w) =>
+                        w != t.root_path && is_under(w.as_str(), t.root_path.as_str()) && t.find(&w).is_none(),
+                    Option.None => false,
+                }
+                (found, skipped, t.is_drive_scan())
+            })
+        if entries.is_empty() {
+            if windows_skipped {
+                let text = self.tr("unreadable.windows_skipped")
+                self.notify_info("", text)
+            }
+            return
+        }
+        let total = entries.len()
+        let elevated = elevate.is_elevated()
+        let mut about = self.tr_fmt("unreadable.body", [("n", self.count(total as u64))])
+        if !elevated {
+            about.push_str(" ")
+            about.push_str(self.tr("unreadable.admin_hint"))
+            if drive_scan {
+                about.push_str(" ")
+                about.push_str(self.tr("unreadable.shadow_hint"))
+            }
+        }
+        if windows_skipped {
+            about.push_str(" ")
+            about.push_str(self.tr("unreadable.windows_skipped"))
+        }
+        let title = self.tr("unreadable.title")
+        self.open_dialog(
+            Dialog
+                .new(title, 640.0)
+                .body(|app: &FastDir, w: f64|: Element<Msg> {
+                    let ui = &app.ui
+                    let small = ui.style(12.0, ui.c.muted_fg, ui.c.background)
+                    let mut parts = List<Element<Msg>>.new()
+                    parts.push(ui.paragraph(about, small, w))
+                    let row = ui.line_height(small.size) + 2.0 * ui.s(2.0)
+                    let count = entries.len().min(SHOWN)
+                    let tall = (row * count as f64).min(ui.s(360.0))
+                    let list = ui.list("unreadable-list", count, row, w, tall, |ix: usize|: Element<Msg> {
+                        let (at, text) = (entries[ix].0.clone(), entries[ix].1.clone())
+                        app.dialog_row("unreadable-{ix}", text, w, act(|app: &mut FastDir| {
+                                app.close_dialog()
+                                app.reveal_path(at.clone())
+                            }))
+                    })
+                    parts.push(list.width(w).height(tall))
+                    if total > SHOWN {
+                        let text = app.tr_fmt("dlg.more", [("n", app.count((total - SHOWN) as u64))])
+                        parts.push(ui.paragraph(text, small, w))
+                    }
+                    vflex(parts, ui.s(8.0))
+                })
+                .footer(|app: &FastDir, w: f64|: Element<Msg> {
+                    let ui = &app.ui
+                    let mut list = List<Btn>.new()
+                    if !elevated {
+                        list.push(
+                            ui
+                                .button("unreadable-restart-admin")
+                                .look(Look.Outline)
+                                .icon(Icon.Shield)
+                                .label(app.tr("banner.restart_admin"))
+                                .tooltip(app.tr("banner.restart_tip"))
+                                .on(act(|app: &mut FastDir| app.restart_here())),
+                        )
+                    }
+                    list.push(
+                        ui
+                            .button("unreadable-close")
+                            .look(Look.Outline)
+                            .label(app.tr("action.close"))
+                            .on(act(|app: &mut FastDir| app.close_dialog())),
+                    )
+                    app.buttons(w, list)
+                }),
+        )
+    }
+
+    /// A clickable line of small text in a dialog's list.
+    fn dialog_row(&self, id: str, text: str, width: f64, msg: Msg): Element<Msg> {
+        let ui = self.ui.clone()
+        let words = text.to_string()
+        let height = ui.line_height(ui.style(12.0, 0, 0).size) + 2.0 * ui.s(2.0)
+        let mut el = leaf(
+            width,
+            height,
+            |f: &mut radish.DisplayList, r: radish.Rect, hovered: bool, _p: bool, _o: bool| {
+                let bg = if hovered { colors.over(ui.c.list_hover, ui.c.background) } else { ui.c.background }
+                if hovered {
+                    ui.fill(f, r, 4.0, bg)
+                }
+                let inner = radish.Rect.new(r.x + ui.s(8.0), r.y, r.width - 2.0 * ui.s(8.0), r.height)
+                let _ = ui.text(f, inner, words, &ui.style(12.0, ui.c.foreground, bg))
+            },
+        )
+            .key(id)
+            .named(text)
+            .cursor(CursorIcon.Pointer)
+        el = spoken(el, Role.Button, acts: true)
+        el.event_handler = Option.Some(press_events(&self.ui, id.to_string(), String.new(), Option.Some(msg)))
+        el
+    }
+
+    /// Show a node in the directory tree, clearing filters that would hide it.
+    fn reveal_path(&mut self, at: NodePath) {
+        if self.filter.is_active() {
+            self.clear_filters()
+        }
+        self.tab = ListTab.Tree
+        self.marked.clear()
+        self.reveal_in_list(at, ClickMode.Plain)
+        self.focus_main()
+    }
+
+    fn reveal_selected(&mut self) {
+        if self.is_multi() || self.selected_is_special() {
+            return
+        }
+        if let Option.Some((_, fs, _)) = self.selected_fs_path() {
+            if !self.can_touch_path(fs) {
+                self.notify_saved_missing()
+                return
+            }
+            fsops.reveal(fs)
+        }
+    }
+
+    priv fn copy_lines(&mut self, names: bool) {
+        let targets = self.targets()
+        if targets.is_empty() {
+            return
+        }
+        let mut text = String.new()
+        for i in 0..targets.len() {
+            if i > 0 {
+                text.push_str("\n")
+            }
+            text.push_str(if names { name_of(targets[i].fs) } else { targets[i].fs.clone() })
+        }
+        let _ = copy_text(text)
+        let told = self.tr(if targets.len() > 1 { "dlg.copied_many" } else { "dlg.copied_one" })
+        self.say(told)
+    }
+
+    fn copy_path(&mut self) {
+        self.copy_lines(false)
+    }
+
+    fn copy_name(&mut self) {
+        self.copy_lines(true)
+    }
+
+    // ------------------------------------------------------------------
+    // Deleting
+    // ------------------------------------------------------------------
+
+    /// Delete performs the configured default action.
+    fn trash_item(&mut self) {
+        let targets = self.targets()
+        let permanent = self.settings.ops.default_delete == DeleteAction.Permanent
+        self.confirm_delete_targets(targets, permanent)
+    }
+
+    /// Shift+Delete always does the opposite of the Delete key.
+    fn delete_item(&mut self) {
+        let targets = self.targets()
+        let permanent = self.settings.ops.default_delete == DeleteAction.Recycle
+        self.confirm_delete_targets(targets, permanent)
+    }
+
+    /// Confirm (as configured) and queue a delete of the selection, or of the deletion basket.
+    fn confirm_delete_targets(&mut self, targets: List<Target>, permanent: bool) {
+        if self.is_refreshing() || targets.is_empty() {
+            return
+        }
+        for t in targets.iter() {
+            if t.path.is_empty() {
+                let text = self.tr("dlg.root_note")
+                self.notify_warning("", text)
+                return
+            }
+        }
+        if !self.targets_on_disk(&targets) {
+            self.notify_saved_missing()
+            return
+        }
+        let ask = if permanent { self.settings.ops.confirm_permanent } else { self.settings.ops.confirm_recycle }
+        if !ask {
+            self.run_delete(targets, permanent)
+            return
+        }
+        let size = self.bytes(total_size(&targets))
+        let what = if targets.len() == 1 {
+            let t = &targets[0]
+            if t.is_dir {
+                let tree = self.tree.clone() orelse return
+                let items = tree.get().read(|n: &Tree| match n.get(t.path.as_slice()) {
+                        Option.Some(node) => node.items(),
+                        Option.None => 0,
+                    })
+                self.tr_fmt("dlg.what_folder", [("name", "{t.fs}"), ("size", size), ("items", self.count(items))])
+            } else {
+                self.tr_fmt("dlg.what_file", [("name", "{t.fs}"), ("size", size)])
+            }
+        } else {
+            let mut folders: usize = 0
+            for t in targets.iter() {
+                if t.is_dir {
+                    folders += 1
+                }
+            }
+            self.tr_fmt("dlg.what_multi", [
+                ("n", "{targets.len()}"),
+                ("dirs", "{folders}"),
+                ("files", "{targets.len() - folders}"),
+                ("size", size),
+            ])
+        }
+        let trash = self.trash_name()
+        let recycle = self.tr_fmt("dlg.title_recycle", [("trash", trash.clone())])
+        let alert = Alert {
+            title: if permanent { self.tr("dlg.title_perm") } else { recycle.clone() },
+            about: if permanent {
+                self.tr_fmt("dlg.confirm_perm", [("what", what)])
+            } else {
+                self.tr_fmt("dlg.confirm_recycle", [("what", what), ("trash", trash)])
+            },
+            ok: if permanent { self.tr("dlg.ok_delete") } else { recycle },
+            danger: true,
+            cancel: self.tr("action.cancel"),
+        }
+        self.ask(alert, act(|app: &mut FastDir| app.run_delete(targets.clone(), permanent)))
+    }
+
+    /// Queue a delete; it starts right away when nothing else is running.
+    fn run_delete(&mut self, targets: List<Target>, permanent: bool) {
+        // The confirmation dialog may outlive the item on disk.
+        if !self.targets_on_disk(&targets) {
+            self.notify_saved_missing()
+            return
+        }
+        let label = self.delete_label(&targets, permanent)
+        self.enqueue(targets, PendingKind.Delete { permanent }, label)
+    }
+
+    priv fn delete_label(&self, targets: &List<Target>, permanent: bool): String {
+        let trash = self.trash_name()
+        let total = "{targets.len()}"
+        if targets.len() == 1 {
+            let name = targets[0].fs.clone()
+            if permanent {
+                self.tr_fmt("dlg.op_deleting", [("name", name)])
+            } else {
+                self.tr_fmt("dlg.op_recycling", [("name", name), ("trash", trash)])
+            }
+        } else if permanent {
+            self.tr_fmt("dlg.op_deleting_n", [("total", total)])
+        } else {
+            self.tr_fmt("dlg.op_recycling_n", [("total", total), ("trash", trash)])
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // The queue
+    // ------------------------------------------------------------------
+
+    fn enqueue(&mut self, targets: List<Target>, kind: PendingKind, label: String) {
+        self.next_op_id += 1
+        self.op_queue.push(PendingOp { id: self.next_op_id, label, targets, kind })
+        if self.op.is_none() {
+            self.start_next_op()
+        }
+    }
+
+    /// Start the next queued operation, if any.
+    fn start_next_op(&mut self) {
+        if self.op_queue.is_empty() {
+            return
+        }
+        let next = self.op_queue.remove(0)
+        let (label, targets) = (next.label, next.targets)
+        match next.kind {
+            PendingKind.Delete { permanent } => self.start_delete(targets, permanent),
+            PendingKind.Move { dest } => self.start_move(targets, dest),
+            PendingKind.Compress { options } => self.start_compression(targets, options),
+            PendingKind.Action { run } => self.start_action_run(label, run),
+            PendingKind.HardLink { keep } => self.start_hard_link(targets, keep),
+        }
+    }
+
+    /// Show the progress bar for an operation and keep it repainting.
+    fn begin_op(&mut self, label: String, items: u64, bytes: u64, by_bytes: bool): Shared<OpProgress> {
+        let progress = Shared.new(OpProgress.new())
+        self.op = Option.Some(
+            FileOp { label, progress: progress.clone(), total_items: items, total_bytes: bytes, by_bytes },
+        )
+        self.run(Effect<Msg>.every("op", 100, Msg.Noop))
+        progress
+    }
+
+    /// Clear the running operation. Returns whether it was cancelled.
+    fn end_op(&mut self): bool {
+        self.cancel_timer("op")
+        match self.op.take() {
+            Option.Some(op) => op.progress.get().is_cancelled(),
+            Option.None => false,
+        }
+    }
+
+    /// Cancel the running operation only; queued ones carry on.
+    fn cancel_op(&mut self) {
+        if let Option.Some(op) = self.op {
+            op.progress.get().cancel()
+        }
+    }
+
+    /// Drop one queued operation before it starts.
+    fn cancel_queued(&mut self, id: u64) {
+        self.op_queue.retain(|op| op.id != id)
+        if self.op_queue.is_empty() {
+            self.popup = Option.None
+        }
+    }
+
+    /// Cancel the running operation and drop everything queued behind it.
+    fn cancel_all_ops(&mut self) {
+        self.op_queue.clear()
+        self.cancel_op()
+    }
+
+    priv fn start_delete(&mut self, targets: List<Target>, permanent: bool) {
+        let total = targets.len()
+        let label = self.delete_label(&targets, permanent)
+        let progress = self.begin_op(label, total_items(&targets), total_size(&targets), false)
+        let options = self.scan_options()
+        self.work(
+            || {
+                let (mut items, mut bytes): (u64, u64) = (0, 0)
+                let mut out = List<DeleteOutcome>.new()
+                for t in targets.into_iter() {
+                    let report = fsops.delete_tracked(t.fs, permanent, progress.get())
+                    items += t.items
+                    bytes += t.size
+                    progress.get().reach(items, bytes)
+                    let gone = fs.metadata(t.fs).is_err()
+                    // Part of the folder may be gone: re-measure what is left.
+                    let rest = if !gone && permanent && t.is_dir && !report.complete() {
+                        Option.Some(scanner.scan_subtree(&path.Path.new(t.fs), &options))
+                    } else {
+                        Option.None
+                    }
+                    out.push(DeleteOutcome { path: t.fs, gone, rest, failed: report.failed })
+                }
+                out
+            },
+            |app: &mut FastDir, done: List<DeleteOutcome>| app.finish_delete(done, total, permanent),
+        )
+    }
+
+    priv fn finish_delete(&mut self, results: List<DeleteOutcome>, total: usize, permanent: bool) {
+        let cancelled = self.end_op()
+        // Remember where the user is before rows shift, so the delete can finish without moving
+        // their view (opt-in setting).
+        let keep = if self.settings.ops.keep_selection_after_delete { self.selected_fs_path() } else { Option.None }
+        let mut select: Option<NodePath> = Option.None
+        let mut done = List<String>.new()
+        let mut failed = List<(String, String)>.new()
+        let mut changed = false
+        for r in results.into_iter() {
+            if r.gone {
+                // The last removal leaves the final, valid path.
+                if let Option.Some(parent) = self.remove_from_tree(r.path) {
+                    select = Option.Some(parent)
+                }
+                done.push(r.path)
+                changed = true
+            } else if let Option.Some(node) = r.rest {
+                if let Option.Some(p) = self.splice_subtree(r.path, node) {
+                    select = Option.Some(p)
+                }
+                changed = true
+            }
+            for f in r.failed.into_iter() {
+                failed.push(f)
+            }
+        }
+        if changed {
+            match keep {
+                Option.Some((_, fs, _)) => self.tree_changed_keeping_selection(fs, select),
+                Option.None => self.tree_changed(select),
+            }
+        }
+        let verb = if permanent {
+            self.tr("dlg.done_deleted")
+        } else {
+            self.tr_fmt("dlg.done_recycled", [("trash", self.trash_name())])
+        }
+        if cancelled {
+            let text = if done.is_empty() {
+                self.tr("dlg.cancel_none")
+            } else {
+                self.tr_fmt("dlg.cancel_some", [("verb", verb), ("done", "{done.len()}"), ("total", "{total}")])
+            }
+            let title = self.tr("dlg.cancel_title")
+            self.notify_warning(title, text)
+        } else if !done.is_empty() {
+            let text = if done.len() == 1 {
+                self.tr_fmt("dlg.done_one", [("verb", verb), ("name", done[0])])
+            } else {
+                self.tr_fmt("dlg.done_multi", [("verb", verb), ("n", "{done.len()}")])
+            }
+            self.notify_success("", text)
+        }
+        if !failed.is_empty() {
+            let title = if failed.len() == 1 {
+                self.tr("dlg.fail_one")
+            } else {
+                self.tr_fmt("dlg.fail_multi", [("n", self.count(failed.len() as u64))])
+            }
+            let text = failure_list(&failed, self.lang())
+            self.notify_error(title, text)
+        }
+        self.start_next_op()
+    }
+
+    // ------------------------------------------------------------------
+    // Tree surgery
+    // ------------------------------------------------------------------
+
+    /// Replace the node of a folder with a freshly scanned one. Returns the folder's new path.
+    fn splice_subtree(&mut self, folder: str, fresh: Subtree): Option<NodePath> {
+        let tree = self.tree.clone() orelse return Option.None
+        let fs = path.Path.new(folder)
+        let mut node = fresh
+        tree.get().write(|t: &mut Tree|: Option<NodePath> {
+                let at = t.find(&fs) orelse return Option.None
+                if at.is_empty() {
+                    return Option.None
+                }
+                let open = match t.get(at.as_slice()) {
+                    Option.Some(n) => n.expanded(),
+                    Option.None => false,
+                }
+                node.root_mut().set_expanded(open)
+                if t.remove(at.as_slice()).is_none() {
+                    return Option.None
+                }
+                t.insert(at.as_slice()[0..(at.len() - 1)], node)
+            })
+    }
+
+    /// Remove the node of a path, if it is there. Returns the parent's new path.
+    fn remove_from_tree(&mut self, item: str): Option<NodePath> {
+        let tree = self.tree.clone() orelse return Option.None
+        let fs = path.Path.new(item)
+        tree.get().write(|t: &mut Tree|: Option<NodePath> {
+                let at = t.find(&fs) orelse return Option.None
+                let parent = fs.parent() orelse return Option.None
+                if t.remove(at.as_slice()).is_none() {
+                    return Option.None
+                }
+                t.find(&parent)
+            })
+    }
+
+    // ------------------------------------------------------------------
+    // Renaming
+    // ------------------------------------------------------------------
+
+    fn rename_item(&mut self) {
+        if self.is_busy() || self.is_multi() || self.selected_is_special() {
+            return
+        }
+        let (at, fs, _) = self.selected_fs_path() orelse return
+        if !self.can_touch_path(fs) {
+            self.notify_saved_missing()
+            return
+        }
+        if at.is_empty() {
+            return
+        }
+        self.ui.set_field("rename-name", path.Path.new(fs).file_name() orelse String.new())
+        let _ = self.ui.edit_field("rename-name", |f: &mut fields.Field| f.select_all())
+        let parent = match path.Path.new(fs).parent() {
+            Option.Some(p) => p.as_str().to_string(),
+            Option.None => String.new(),
+        }
+        let title = self.tr("rename.title")
+        let target = fs.clone()
+        let submit = act(|app: &mut FastDir| {
+            let typed = app.ui.field_text("rename-name")
+            if app.do_rename(target, typed) {
+                app.close_dialog()
+            }
+        })
+        let entered = submit.clone()
+        self.open_dialog(
+            Dialog
+                .new(title, 460.0)
+                .body(|app: &FastDir, w: f64|: Element<Msg> {
+                    let ui = &app.ui
+                    let small = ui.style(12.0, ui.c.muted_fg, ui.c.background)
+                    vflex(List.from([
+                            ui.paragraph(app.tr_fmt("rename.in_folder", [("path", parent.clone())]), small, w),
+                            ui
+                                .field("rename-name", w)
+                                .called(app.tr("rename.title"))
+                                .on_enter(entered.clone())
+                                .flush()
+                                .build(),
+                        ]), ui.s(8.0))
+                })
+                .footer(|app: &FastDir, w: f64|: Element<Msg> {
+                    let ui = &app.ui
+                    app.buttons(w, List.from([
+                            ui
+                                .button("rename-cancel")
+                                .look(Look.Outline)
+                                .label(app.tr("action.cancel"))
+                                .on(act(|app: &mut FastDir| app.close_dialog())),
+                            ui.button("rename-ok").look(Look.Primary).label(app.tr("rename.ok")).on(submit.clone()),
+                        ]))
+                }),
+        )
+        self.focus_field("rename-name")
+    }
+
+    /// Returns true when the dialog may close.
+    priv fn do_rename(&mut self, item: str, typed: str): bool {
+        let old = path.Path.new(item).file_name() orelse String.new()
+        if typed.trim() == old.as_str() {
+            return true
+        }
+        if !self.can_touch_path(item) {
+            self.notify_saved_missing()
+            return false
+        }
+        match fsops.rename(item, typed) {
+            Result.Ok(dest) => {
+                let mut select: Option<NodePath> = Option.None
+                if let Option.Some(tree) = self.tree.clone() {
+                    let (from, name) = (path.Path.new(item), name_of(dest))
+                    select = tree.get().write(|t: &mut Tree|: Option<NodePath> {
+                            let at = t.find(&from) orelse return Option.None
+                            t.rename(at.as_slice(), name)
+                        })
+                }
+                self.map_path_moved(item, dest)
+                self.tree_changed(select)
+                let text = self.tr_fmt("rename.done", [("name", dest)])
+                self.notify_success("", text)
+                true
+            }
+            Result.Err(e) => {
+                let title = self.tr("rename.failed")
+                self.notify_error(title, e)
+                false
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Moving
+    // ------------------------------------------------------------------
+
+    fn move_item(&mut self) {
+        if self.is_refreshing() {
+            return
+        }
+        let targets = self.targets()
+        if targets.is_empty() {
+            return
+        }
+        for t in targets.iter() {
+            if t.path.is_empty() {
+                return
+            }
+        }
+        if !self.targets_on_disk(&targets) {
+            self.notify_saved_missing()
+            return
+        }
+        let prompt = self.tr("move.picker")
+        self.choose_path(true, prompt, |app: &mut FastDir, dest: String| {
+            if targets.len() == 1 {
+                // Picking the folder was the confirmation.
+                app.run_move(targets.clone(), dest)
+            } else {
+                app.confirm_move(targets.clone(), dest)
+            }
+        })
+    }
+
+    /// One confirmation for a whole multi-selection, showing its total size.
+    priv fn confirm_move(&mut self, targets: List<Target>, dest: String) {
+        if !self.settings.ops.confirm_move {
+            self.run_move(targets, dest)
+            return
+        }
+        let about = self.tr_fmt("move.desc", [
+            ("n", "{targets.len()}"),
+            ("size", self.bytes(total_size(&targets))),
+            ("dest", dest.clone()),
+        ])
+        let alert = Alert {
+            title: self.tr("move.title"),
+            about,
+            ok: self.tr("move.ok"),
+            danger: false,
+            cancel: self.tr("action.cancel"),
+        }
+        self.ask(alert, act(|app: &mut FastDir| app.run_move(targets.clone(), dest.clone())))
+    }
+
+    fn run_move(&mut self, targets: List<Target>, dest: String) {
+        if !self.targets_on_disk(&targets) {
+            self.notify_saved_missing()
+            return
+        }
+        let label = self.move_label(&targets, dest)
+        self.enqueue(targets, PendingKind.Move { dest }, label)
+    }
+
+    priv fn move_label(&self, targets: &List<Target>, dest: str): String {
+        if targets.len() == 1 {
+            self.tr_fmt("move.op_one", [("src", "{targets[0].fs}"), ("dest", "{dest}")])
+        } else {
+            self.tr_fmt("move.op_many", [("n", "{targets.len()}"), ("dest", "{dest}")])
+        }
+    }
+
+    priv fn start_move(&mut self, targets: List<Target>, dest: String) {
+        let total = targets.len()
+        let label = self.move_label(&targets, dest)
+        let progress = self.begin_op(label, total_items(&targets), total_size(&targets), true)
+        let options = self.scan_options()
+        let folder = dest.clone()
+        self.work(
+            || {
+                let (mut items, mut bytes): (u64, u64) = (0, 0)
+                let mut out = List<(String, Result<MoveOutcome, fsops.MoveError>)>.new()
+                for t in targets.into_iter() {
+                    if progress.get().is_cancelled() {
+                        break
+                    }
+                    let res: Result<MoveOutcome, fsops.MoveError> = match fsops.move_into_tracked(
+                        t.fs,
+                        folder,
+                        progress.get(),
+                    ) {
+                        Result.Ok(moved) => {
+                            // Measure what arrived so the destination's size is right.
+                            let node = measure(moved.dest, &options)
+                            // Whatever could not be removed from the source stays there.
+                            let rest = if !moved.leftover.is_empty() && t.is_dir && fs.metadata(t.fs).is_ok() {
+                                Option.Some(scanner.scan_subtree(&path.Path.new(t.fs), &options))
+                            } else {
+                                Option.None
+                            }
+                            Result.Ok(MoveOutcome { dest: moved.dest, node, leftover: moved.leftover, rest })
+                        }
+                        Result.Err(e) => Result.Err(e),
+                    }
+                    items += t.items
+                    bytes += t.size
+                    progress.get().reach(items, bytes)
+                    out.push((t.fs, res))
+                }
+                out
+            },
+            |app: &mut FastDir, done: List<(String, Result<MoveOutcome, fsops.MoveError>)>| app.finish_move(
+                done,
+                total,
+                dest,
+            ),
+        )
+    }
+
+    priv fn finish_move(
+        &mut self,
+        results: List<(String, Result<MoveOutcome, fsops.MoveError>)>,
+        total: usize,
+        dest: str,
+    ) {
+        let cancelled = self.end_op()
+        let mut select: Option<NodePath> = Option.None
+        let mut moved = List<String>.new()
+        let mut failed = List<(String, String)>.new()
+        let mut leftover = List<(String, String)>.new()
+        for (src, res) in results.into_iter() {
+            match res {
+                Result.Ok(m) => {
+                    let mut sel = match m.rest {
+                        Option.Some(rest) => self.splice_subtree(src, rest),
+                        Option.None => self.remove_from_tree(src),
+                    }
+                    if let Option.Some(tree) = self.tree.clone() {
+                        let into = path.Path.new(dest)
+                        let node = m.node
+                        let placed = tree.get().write(|t: &mut Tree|: Option<Option<NodePath>> {
+                                let dir = t.find(&into) orelse return Option.None
+                                Option.Some(t.insert(dir.as_slice(), node))
+                            })
+                        if let Option.Some(at) = placed {
+                            sel = at
+                        }
+                    }
+                    if sel.is_some() {
+                        select = sel
+                    }
+                    if m.leftover.is_empty() {
+                        self.map_path_moved(src, m.dest)
+                    }
+                    for l in m.leftover.into_iter() {
+                        leftover.push(l)
+                    }
+                    moved.push(m.dest)
+                }
+                Result.Err(fsops.MoveError.Cancelled) => {}
+                Result.Err(fsops.MoveError.Failed(e)) => failed.push((src, e)),
+            }
+        }
+        if !moved.is_empty() {
+            // Remember where things go, for next time.
+            self.settings.ops.last_move_dest = Option.Some(dest.to_string())
+            self.settings.save()
+            self.tree_changed(select)
+        }
+        if cancelled {
+            let text = if moved.is_empty() {
+                self.tr("move.cancel_none")
+            } else {
+                self.tr_fmt("move.cancel_some", [("done", "{moved.len()}"), ("total", "{total}"), ("dest", "{dest}")])
+            }
+            let title = self.tr("move.cancel_title")
+            self.notify_warning(title, text)
+        } else if !moved.is_empty() {
+            let text = if moved.len() == 1 {
+                self.tr_fmt("move.done_one", [("dest", moved[0])])
+            } else {
+                self.tr_fmt("move.done_many", [("n", "{moved.len()}"), ("dest", "{dest}")])
+            }
+            self.notify_success("", text)
+        }
+        if !failed.is_empty() {
+            if total == 1 {
+                let title = self.tr("move.failed_title")
+                self.notify_error(title, failed[0].1)
+            } else {
+                let title = self.tr_fmt("move.failed_body", [("done", "{failed.len()}"), ("total", "{total}")])
+                let text = failure_list(&failed, self.lang())
+                self.notify_error(title, text)
+            }
+        }
+        if !leftover.is_empty() {
+            let title = self.tr("move.partial_title")
+            let text = failure_list(&leftover, self.lang())
+            self.notify_error(title, text)
+        }
+        self.start_next_op()
+    }
+
+    // ------------------------------------------------------------------
+    // Refreshing
+    // ------------------------------------------------------------------
+
+    /// Re-scan just the selected folder and splice it into the tree.
+    fn refresh_item(&mut self) {
+        if self.is_busy() || self.is_multi() || self.selected_is_special() {
+            return
+        }
+        let (at, fs, is_dir) = self.selected_fs_path() orelse return
+        if !self.can_touch_path(fs) {
+            self.notify_saved_missing()
+            return
+        }
+        if at.is_empty() {
+            self.rescan()
+            return
+        }
+        if !is_dir {
+            return
+        }
+        self.busy = Option.Some(self.tr_fmt("move.refreshing", [("name", "{fs}")]))
+        let options = self.scan_options()
+        let folder = "{fs}"
+        self.work(|| scanner.scan_subtree(&path.Path.new(folder), &options), |app: &mut FastDir, node: Subtree| {
+            app.busy = Option.None
+            let select = app.splice_subtree(fs, node)
+            if let (Option.Some(p), Option.Some(tree)) = (select.clone(), app.tree.clone()) {
+                tree.get().write(|t: &mut Tree| {
+                        if let Option.Some(n) = t.get_mut(p.as_slice()) {
+                            n.set_expanded(true)
+                        }
+                    })
+            }
+            app.tree_changed(select)
+        })
+    }
+}

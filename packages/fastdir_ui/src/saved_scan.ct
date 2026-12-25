@@ -1,0 +1,217 @@
+/// Opening a scan saved earlier as JSON or as the compact binary `.fdscan` format.
+///
+/// While a saved scan is shown, file operations only run when the paths really exist here.
+
+use std.path
+
+use fastdir_core.export.ImportedScan
+use fastdir_core.model.{NodePath, Tree}
+use radish.Element
+
+use app.{FastDir, Msg, Phase, act, is_folder}
+use colors.fade
+use compare.read_scan
+use icon.Icon
+use kit.{Btn, Look, Size}
+use lists.ListTab
+use select.Target
+
+/// Where a loaded tree came from, so the UI can mark it offline.
+struct SavedScan : Clone, Debug {
+    /// Unix seconds. `0` when the document does not carry one.
+    scanned_at: i64,
+    /// The saved root folder still exists on this machine.
+    root_exists: bool,
+}
+
+/// What an argument (or dropped file) asks the GUI to open.
+enum OpenTarget : Clone, Eq, Debug {
+    Folder(String),
+    SavedScan(String),
+}
+
+/// Classify a user-supplied path: a folder is scanned, a saved scan file (`.json` or `.fdscan`) is
+/// loaded. Anything else is ignored.
+fn classify_open_path(given: str): Option<OpenTarget> {
+    let p = path.Path.new(given)
+    let ext = (p.extension() orelse String.new()).to_lowercase()
+    let is_dir = is_folder(given)
+    if (ext.as_str() == "json" || ext.as_str() == "fdscan") && !is_dir {
+        Option.Some(OpenTarget.SavedScan(given.to_string()))
+    } else if is_dir {
+        Option.Some(OpenTarget.Folder(given.to_string()))
+    } else {
+        Option.None
+    }
+}
+
+FastDir {
+    /// Pick a saved scan document and load it.
+    fn open_scan(&mut self) {
+        if self.is_busy() {
+            return
+        }
+        let prompt = self.tr("menu.open_scan")
+        self.choose_path(false, prompt, |app: &mut FastDir, file: String| app.load_saved_scan(file))
+    }
+
+    /// Read a saved scan in the background and show it when it is ready.
+    fn load_saved_scan(&mut self, file: str) {
+        if self.is_busy() {
+            return
+        }
+        self.cancel_running_scan()
+        self.busy = Option.Some(self.tr("saved.opening"))
+        let from = file.to_string()
+        self.work(
+            || {
+                let scan = read_scan(from)
+                (from, scan)
+            },
+            |app: &mut FastDir, got: (String, Result<ImportedScan, String>)| {
+                let (file, scan) = got
+                app.busy = Option.None
+                match scan {
+                    Result.Ok(s) => app.show_saved_scan(s),
+                    Result.Err(problem) => {
+                        let title = app.tr("saved.err_title")
+                        let text = app.tr_fmt("saved.err_body", [("path", file), ("error", problem)])
+                        app.notify_error(title, text)
+                    }
+                }
+            },
+        )
+    }
+
+    /// Replace the current view with an imported scan.
+    priv fn show_saved_scan(&mut self, scan: ImportedScan) {
+        self.clear_comparison()
+        let at = scan.scanned_at
+        let mut tree = scan.tree
+        // A scan starts with its root row expanded so the top level is visible.
+        if let Option.Some(root) = tree.get_mut(List<u32>.new().as_slice()) {
+            root.set_expanded(true)
+        }
+        let root = tree.root_path.as_str().to_string()
+        let generation = tree.generation
+        self.phase = Phase.Ready
+        self.saved = Option.Some(SavedScan { scanned_at: at, root_exists: is_folder(root) })
+        self.scan_root = Option.Some(root.clone())
+        self.last_scan = Option.None
+        self.show_tree(Shared.new(RwLock.new(tree)), generation)
+        self.sync_basket()
+        self.refresh_top_files()
+        self.map_set_partial(false)
+        self.title = self.tr_fmt("saved.title", [("path", root)])
+        self.focus_main()
+    }
+
+    /// Put a fresh tree on screen with every list, filter and selection reset.
+    fn show_tree(&mut self, tree: Shared<RwLock<Tree>>, generation: u64) {
+        self.home_drives = true
+        self.last_errors = 0
+        self.reset_duplicates()
+        self.reset_cleanup()
+        self.tree = Option.Some(tree)
+        self.partial_generation = generation
+        self.rows.clear()
+        self.selected = Option.None
+        self.marked.clear()
+        self.anchor = Option.None
+        self.selected_ext = Option.None
+        self.selected_category = Option.None
+        self.selected_owner = Option.None
+        self.tab = ListTab.Tree
+        self.drop_filters()
+        self.top_files.clear()
+        self.top_selected = Option.None
+        self.top_stale = true
+        self.ui.scroll_home("rows")
+        self.rebuild_rows()
+        self.selected = Option.Some(0)
+        self.anchor = self.selected_path()
+        self.map_set_tree()
+    }
+
+    /// Open a path from the command line, a second instance or a file dropped on the window.
+    fn open_path_arg(&mut self, given: str) {
+        match classify_open_path(given) {
+            Option.Some(OpenTarget.Folder(p)) => self.start_scan(p),
+            Option.Some(OpenTarget.SavedScan(p)) => self.load_saved_scan(p),
+            Option.None => {}
+        }
+    }
+
+    /// Handle paths dropped on the window. The first supported one wins.
+    fn open_dropped(&mut self, paths: &List<String>) {
+        for p in paths.iter() {
+            if classify_open_path(p).is_some() {
+                self.open_path_arg(p)
+                return
+            }
+        }
+    }
+
+    /// Whether file operations may touch this path. A live scan always can; a saved scan only when
+    /// the item still exists on disk.
+    fn can_touch_path(&self, fs: str): bool {
+        self.saved.is_none() || path.Path.new(fs).exists()
+    }
+
+    /// `can_touch_path` for the current selection, used to grey out buttons and menu rows.
+    fn can_touch_selected(&self): bool {
+        if self.saved.is_none() {
+            return true
+        }
+        match self.selected_fs_path() {
+            Option.Some((_, fs, _)) => path.Path.new(fs).exists(),
+            Option.None => false,
+        }
+    }
+
+    /// True when every target still exists (always true outside saved scans).
+    fn targets_on_disk(&self, targets: &List<Target>): bool {
+        if self.saved.is_none() {
+            return true
+        }
+        for t in targets.iter() {
+            if !path.Path.new(t.fs).exists() {
+                return false
+            }
+        }
+        true
+    }
+
+    /// Warn that a saved scan cannot touch an item that no longer exists.
+    fn notify_saved_missing(&mut self) {
+        let text = self.tr("saved.missing_item")
+        self.notify_warning("", text)
+    }
+
+    /// Marks a saved scan and its timestamp above the results.
+    fn saved_banner(&self, width: f64): Option<Element<Msg>> {
+        let ui = &self.ui
+        let saved = match self.saved {
+            Option.Some(s) => s.clone(),
+            Option.None => return Option.None,
+        }
+        let root = self.display_fs_path(self.scan_root.clone() orelse return Option.None)
+        let when = if saved.scanned_at > 0 { self.date(saved.scanned_at) } else { "—".to_string() }
+        let mut lines = List<(String, u32)>.new()
+        lines.push((self.tr_fmt("saved.banner", [("root", root), ("when", when)]), ui.c.foreground))
+        if !saved.root_exists {
+            lines.push((self.tr("saved.missing"), ui.c.warning))
+        }
+        let mut buttons = List<Btn>.new()
+        buttons.push(
+            ui
+                .button("saved-rescan")
+                .size(Size.Small)
+                .look(Look.Outline)
+                .icon(Icon.RefreshCw)
+                .label(self.tr("saved.rescan"))
+                .on(act(|app: &mut FastDir| app.rescan())),
+        )
+        Option.Some(self.banner(width, fade(ui.c.primary, 0.08), lines, buttons))
+    }
+}

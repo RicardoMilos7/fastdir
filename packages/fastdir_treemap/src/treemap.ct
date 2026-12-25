@@ -1,0 +1,2023 @@
+/// Squarified cushion treemap, rendered on the CPU in parallel.
+///
+/// This follows the WinDirStat/SequoiaView approach: every rectangle adds a
+/// parabolic "ridge" to a height surface, and each leaf is shaded by the
+/// surface normal against a light source. The result is the familiar field of
+/// little pillow-shaped squares, one per file, coloured by extension.
+///
+/// Layout is a pure function of the tree and the pixel size, so hit-testing
+/// and highlighting re-run the layout only along a single path instead of
+/// keeping millions of rectangles in memory.
+
+use fastdir_core.categories.{FileCategory, builtin_category}
+use fastdir_core.diff
+use fastdir_core.diff.ScanDiff
+use fastdir_core.model.{Arena, DirBuilder, NO_EXT, NO_OWNER, Node, NodeKind, NodePath, Subtree, Tree}
+
+use spread.{Canvas, plain_picture, strip_height, strips}
+
+struct Rect : Copy, Clone, Debug {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+Rect {
+    fn w(&self): f64 {
+        self.x1 - self.x0
+    }
+
+    fn h(&self): f64 {
+        self.y1 - self.y0
+    }
+
+    priv fn contains(&self, x: f64, y: f64): bool {
+        x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
+    }
+}
+
+Rect : Eq {
+    fn eq(&self, other: &Rect): bool {
+        self.x0 == other.x0 && self.y0 == other.y0 && self.x1 == other.x1 && self.y1 == other.y1
+    }
+}
+
+// WinDirStat's default cushion parameters.
+priv const HEIGHT: f64 = 0.38
+priv const SCALE: f64 = 0.91
+priv const AMBIENT: f64 = 0.15
+priv const BRIGHTNESS: f64 = 0.88
+priv const PALETTE_BRIGHTNESS: f64 = 0.6
+priv const LIGHT: (f64, f64, f64) = (-1.0, -1.0, 10.0)
+
+/// Base colours for the top extensions (by bytes). Everything else is grey.
+priv const PALETTE: [(u8, u8, u8); 18] = [
+    (0, 0, 255),
+    (255, 0, 0),
+    (0, 255, 0),
+    (0, 255, 255),
+    (255, 0, 255),
+    (255, 255, 0),
+    (150, 150, 255),
+    (255, 150, 150),
+    (150, 255, 150),
+    (150, 255, 255),
+    (255, 150, 255),
+    (255, 255, 150),
+    (255, 128, 0),
+    (0, 160, 255),
+    (160, 0, 255),
+    (0, 200, 120),
+    (200, 120, 60),
+    (255, 0, 128),
+]
+
+/// Colour-blind friendlier alternative to `PALETTE` (Okabe-Ito inspired,
+/// extended with lighter / darker variants past the first eight).
+priv const COLORBLIND_PALETTE: [(u8, u8, u8); 18] = [
+    (0, 114, 178),
+    (230, 159, 0),
+    (0, 158, 115),
+    (204, 121, 167),
+    (86, 180, 233),
+    (213, 94, 0),
+    (240, 228, 66),
+    (0, 0, 0),
+    (119, 172, 212),
+    (255, 190, 93),
+    (115, 209, 173),
+    (232, 167, 198),
+    (141, 211, 244),
+    (244, 162, 97),
+    (247, 243, 158),
+    (120, 120, 120),
+    (70, 70, 178),
+    (178, 120, 60),
+]
+
+/// WinDirStat colours for the drive pseudo-items.
+const FREE_SPACE_COLOR: (u8, u8, u8) = (128, 128, 128)
+const UNKNOWN_COLOR: (u8, u8, u8) = (255, 255, 0)
+
+/// Colour of a folder's `<Alternate streams>` pseudo-item.
+const STREAMS_COLOR: (u8, u8, u8) = (0, 190, 190)
+priv const OTHER: (u8, u8, u8) = (200, 200, 200)
+
+/// One colour per file-type category, in `FileCategory.all()` order.
+priv const CATEGORY_PALETTE: [(u8, u8, u8); 10] = [
+    (0, 114, 178), // video
+    (0, 158, 115), // images
+    (204, 121, 167), // audio
+    (230, 159, 0), // archives
+    (213, 94, 0), // documents
+    (86, 180, 233), // code
+    (117, 112, 179), // executables
+    (240, 228, 66), // disk images
+    (150, 150, 150), // system
+    (200, 200, 200), // other
+]
+
+/// The display colour for a file-type category index
+/// (`fastdir_core.categories.FileCategory.index`).
+fn category_color(category: usize): (u8, u8, u8) {
+    if category < CATEGORY_PALETTE.len() {
+        CATEGORY_PALETTE[category]
+    } else {
+        OTHER
+    }
+}
+
+/// Normalise so channel overflow spills into the others (keeps hue, avoids clipping).
+fn normalize(r: &mut f64, g: &mut f64, b: &mut f64) {
+    if *r > 255.0 {
+        let over = *r - 255.0
+        *r = 255.0
+        *g += over / 2.0
+        *b += over / 2.0
+    }
+    if *g > 255.0 {
+        let over = *g - 255.0
+        *g = 255.0
+        *r += over / 2.0
+        *b += over / 2.0
+    }
+    if *b > 255.0 {
+        let over = *b - 255.0
+        *b = 255.0
+        *r += over / 2.0
+        *g += over / 2.0
+    }
+    *r = r.min(255.0)
+    *g = g.min(255.0)
+    *b = b.min(255.0)
+}
+
+/// Equalise a colour to the palette brightness (so all hues look equally bright).
+fn bright_color(rgb: (u8, u8, u8)): [f64; 3] {
+    let mut r = (rgb.0 as f64) / 255.0
+    let mut g = (rgb.1 as f64) / 255.0
+    let mut b = (rgb.2 as f64) / 255.0
+    let sum = r + g + b
+    if sum > 0.0 {
+        let f = 3.0 * PALETTE_BRIGHTNESS / sum
+        r *= f
+        g *= f
+        b *= f
+    }
+    let mut r2 = r * 255.0
+    let mut g2 = g * 255.0
+    let mut b2 = b * 255.0
+    normalize(&mut r2, &mut g2, &mut b2)
+    [r2, g2, b2]
+}
+
+/// Which palette maps extension ranks to colours.
+enum Palette : Copy, Clone, Eq, Debug {
+    /// WinDirStat-style rainbow.
+    Default,
+    /// Okabe-Ito inspired, friendlier to red-green colour blindness.
+    ColorBlind,
+    /// Greyscale ramp (prints well, calm).
+    Mono,
+}
+
+Palette : Default {
+    fn default(): Palette {
+        Palette.Default
+    }
+}
+
+/// What decides a leaf's colour.
+enum ColorMode : Copy, Clone, Eq, Debug {
+    /// Colour by file extension (the extension list doubles as a legend).
+    Extension,
+    /// Colour by age: new files are warm, old files are cold.
+    Age,
+    /// Colour by file-type category (video, images, archives, ...).
+    Category,
+    /// Colour by size change against a saved scan (green shrank, red grew).
+    /// Only meaningful while a comparison is active; otherwise everything is
+    /// neutral grey.
+    Change,
+}
+
+ColorMode : Default {
+    fn default(): ColorMode {
+        ColorMode.Extension
+    }
+}
+
+/// The display colour (sRGB 0-255) for an extension rank, as shown in the legend.
+fn ext_color(ext: u16): (u8, u8, u8) {
+    ext_color_with(Palette.Default, ext)
+}
+
+/// `ext_color` for an explicit `Palette`.
+fn ext_color_with(palette: Palette, ext: u16): (u8, u8, u8) {
+    if ext == NO_EXT {
+        return OTHER
+    }
+    let ix = ext as usize
+    match palette {
+        Palette.Default => {
+            if ix < PALETTE.len() {
+                PALETTE[ix]
+            } else {
+                OTHER
+            }
+        }
+        Palette.ColorBlind => {
+            if ix < COLORBLIND_PALETTE.len() {
+                COLORBLIND_PALETTE[ix]
+            } else {
+                OTHER
+            }
+        }
+        Palette.Mono => {
+            // Greyscale ramp by rank; past the ramp everything is mid-grey.
+            let steps: usize = 18
+            if ix < steps {
+                let drop = ((ext * 150) / (steps as u16)) as u8
+                let v = (235 as u8).saturating_sub(drop)
+                (v, v, v)
+            } else {
+                OTHER
+            }
+        }
+    }
+}
+
+/// Display colour for a node: pseudo-items get their WinDirStat colours,
+/// otherwise the extension colour.
+fn node_color(node: &Node): (u8, u8, u8) {
+    node_color_with(Palette.Default, node)
+}
+
+/// `node_color` for an explicit `Palette`.
+fn node_color_with(palette: Palette, node: &Node): (u8, u8, u8) {
+    match node.kind() {
+        NodeKind.FreeSpace => FREE_SPACE_COLOR,
+        NodeKind.Unknown => UNKNOWN_COLOR,
+        NodeKind.Streams => STREAMS_COLOR,
+        _ => ext_color_with(palette, node.ext),
+    }
+}
+
+priv const DAY: i64 = 86400
+priv const WEEK: i64 = 7 * DAY
+priv const MONTH: i64 = 30 * DAY
+priv const HALF_YEAR: i64 = 182 * DAY
+priv const YEAR: i64 = 365 * DAY
+priv const THREE_YEARS: i64 = 3 * YEAR
+
+/// Fixed age buckets used by `ColorMode.Age` and the legend. The order is
+/// newest to oldest so the colour scale and legend read left to right.
+enum AgeBucket : Copy, Clone, Eq, Hash, Debug {
+    /// Less than one week old.
+    Week,
+    /// One week to under one month.
+    Month,
+    /// One month to under six months.
+    SixMonths,
+    /// Six months to under one year.
+    Year,
+    /// One year to under three years.
+    ThreeYears,
+    /// Three years or older.
+    Older,
+    /// No usable modification time.
+    Unknown,
+}
+
+/// Every bucket, newest to oldest. Suitable for legends.
+const ALL_AGE_BUCKETS: [AgeBucket; 7] = [
+    AgeBucket.Week,
+    AgeBucket.Month,
+    AgeBucket.SixMonths,
+    AgeBucket.Year,
+    AgeBucket.ThreeYears,
+    AgeBucket.Older,
+    AgeBucket.Unknown,
+]
+
+AgeBucket {
+    fn all(): [AgeBucket; 7] {
+        ALL_AGE_BUCKETS
+    }
+
+    priv fn index(self): usize {
+        match self {
+            AgeBucket.Week => 0,
+            AgeBucket.Month => 1,
+            AgeBucket.SixMonths => 2,
+            AgeBucket.Year => 3,
+            AgeBucket.ThreeYears => 4,
+            AgeBucket.Older => 5,
+            AgeBucket.Unknown => 6,
+        }
+    }
+}
+
+/// The age bucket for a modification time. `modified` and `now` are Unix
+/// seconds; non-positive timestamps are `AgeBucket.Unknown`. Future
+/// timestamps count as brand new.
+fn age_bucket(modified: i64, now: i64): AgeBucket {
+    if modified <= 0 {
+        return AgeBucket.Unknown
+    }
+    let raw_age = now.saturating_sub(modified)
+    let age = if raw_age < 0 { 0 as i64 } else { raw_age }
+    if age < WEEK {
+        AgeBucket.Week
+    } else if age < MONTH {
+        AgeBucket.Month
+    } else if age < HALF_YEAR {
+        AgeBucket.SixMonths
+    } else if age < YEAR {
+        AgeBucket.Year
+    } else if age < THREE_YEARS {
+        AgeBucket.ThreeYears
+    } else {
+        AgeBucket.Older
+    }
+}
+
+/// Warm-to-cold ramp, one colour per bucket (new to old, then unknown).
+priv const AGE_PALETTE: [(u8, u8, u8); 7] = [
+    (231, 76, 60),
+    (230, 126, 34),
+    (241, 196, 15),
+    (46, 204, 113),
+    (52, 152, 219),
+    (142, 68, 173),
+    (128, 128, 128),
+]
+
+/// Colour-blind-safe variant (Okabe-Ito based), same order.
+priv const AGE_PALETTE_COLORBLIND: [(u8, u8, u8); 7] = [
+    (213, 94, 0),
+    (230, 159, 0),
+    (240, 228, 66),
+    (0, 158, 115),
+    (86, 180, 233),
+    (0, 114, 178),
+    (128, 128, 128),
+]
+
+/// Greyscale ramp for the mono palette (old is darker).
+priv const AGE_PALETTE_MONO: [(u8, u8, u8); 7] = [
+    (225, 225, 225),
+    (200, 200, 200),
+    (175, 175, 175),
+    (150, 150, 150),
+    (120, 120, 120),
+    (90, 90, 90),
+    (128, 128, 128),
+]
+
+/// Display colour for an age bucket under `palette`.
+fn age_bucket_color(bucket: AgeBucket, palette: Palette): (u8, u8, u8) {
+    let ix = bucket.index()
+    match palette {
+        Palette.Default => AGE_PALETTE[ix],
+        Palette.ColorBlind => AGE_PALETTE_COLORBLIND[ix],
+        Palette.Mono => AGE_PALETTE_MONO[ix],
+    }
+}
+
+/// Warm-to-cold colour for a file modified at `modified` ("now" is `now`,
+/// both Unix seconds), using fixed buckets so it matches the legend.
+fn age_color(modified: i64, now: i64, palette: Palette): (u8, u8, u8) {
+    age_bucket_color(age_bucket(modified, now), palette)
+}
+
+/// Neutral grey used by `ColorMode.Change` for unchanged data.
+const CHANGE_NEUTRAL_COLOR: (u8, u8, u8) = (120, 120, 120)
+
+/// Saturated green for data that shrank.
+const CHANGE_SHRANK_COLOR: (u8, u8, u8) = (46, 204, 113)
+
+/// Saturated red for data that grew.
+const CHANGE_GREW_COLOR: (u8, u8, u8) = (231, 76, 60)
+
+/// Diverging colour for a size change: green when `delta` is negative (the
+/// item shrank), red when positive (it grew), neutral at zero. The intensity
+/// follows the magnitude on a log scale, so 1 KB barely tints and 1 GB is
+/// fully saturated.
+fn change_color(delta: i64): (u8, u8, u8) {
+    if delta == 0 {
+        return CHANGE_NEUTRAL_COLOR
+    }
+    let abs_u: u64 = if delta < 0 {
+        let neg_one = (-delta) - 1
+        (neg_one as u64) + 1
+    } else {
+        delta as u64
+    }
+    let mag_u: u64 = if abs_u == 0 { 1 } else { abs_u }
+    let magnitude = mag_u as f64
+    let intensity = (magnitude.log10() / 9.0).clamp(0.18, 1.0)
+    let tgt = if delta < 0 { CHANGE_SHRANK_COLOR } else { CHANGE_GREW_COLOR }
+    let r = ((CHANGE_NEUTRAL_COLOR.0 as f64) + ((tgt.0 as f64) - (CHANGE_NEUTRAL_COLOR.0 as f64)) * intensity)
+        .round()
+        .clamp(0.0, 255.0) as u8
+    let g = ((CHANGE_NEUTRAL_COLOR.1 as f64) + ((tgt.1 as f64) - (CHANGE_NEUTRAL_COLOR.1 as f64)) * intensity)
+        .round()
+        .clamp(0.0, 255.0) as u8
+    let b = ((CHANGE_NEUTRAL_COLOR.2 as f64) + ((tgt.2 as f64) - (CHANGE_NEUTRAL_COLOR.2 as f64)) * intensity)
+        .round()
+        .clamp(0.0, 255.0) as u8
+    (r, g, b)
+}
+
+/// Bytes per age bucket for every real file under `root`, matching the
+/// treemap's size metric. Directories are traversed but not counted, so the
+/// totals add up to the files' bytes without double counting.
+fn age_bucket_totals(tree: &Tree, root: &Node, now: i64, use_disk: bool): [(AgeBucket, u64); 7] {
+    let mut totals: [u64; 7] = [0; 7]
+    let mut stack = List<Node>.new()
+    stack.push(*root)
+    while let Option.Some(node) = stack.pop() {
+        if node.is_dir() {
+            for child in tree.children(&node) {
+                stack.push(child)
+            }
+        } else if !node.is_special() {
+            let bucket = age_bucket(node.modified(), now)
+            totals[bucket.index()] += node_size(&node, use_disk)
+        }
+    }
+    [
+        (AgeBucket.Week, totals[0]),
+        (AgeBucket.Month, totals[1]),
+        (AgeBucket.SixMonths, totals[2]),
+        (AgeBucket.Year, totals[3]),
+        (AgeBucket.ThreeYears, totals[4]),
+        (AgeBucket.Older, totals[5]),
+        (AgeBucket.Unknown, totals[6]),
+    ]
+}
+
+/// Everything about how a treemap looks. Passed as one struct so new display
+/// settings stay a settings-only change.
+struct RenderOptions : Copy, Clone, Debug {
+    /// Extension rank in full colour, everything else dimmed. Ignored when
+    /// `ColorMode.Age` or `ColorMode.Category` is active.
+    highlight: Option<u16>,
+    /// Category index in full colour, everything else dimmed. Takes
+    /// precedence over `highlight` when both are set.
+    highlight_category: Option<u8>,
+    /// Owner index in full colour, everything else dimmed. Takes precedence
+    /// over the category and extension highlights.
+    highlight_owner: Option<u16>,
+    /// Owner of `root`, so a root leaf can be highlighted too.
+    root_owner: u16,
+    /// Lay out the `<Free space>` pseudo-item.
+    show_free: bool,
+    /// Lay out the `<Unknown>` pseudo-item.
+    show_unknown: bool,
+    /// Size cells by allocated (on-disk) bytes instead of logical bytes.
+    use_disk: bool,
+    palette: Palette,
+    color_mode: ColorMode,
+    /// Cushion (SequoiaView pillow) shading, or flat rectangles.
+    cushion: bool,
+    /// Ridge height multiplier for the cushion shading (0.0..=2.0).
+    cushion_strength: f32,
+    /// Leave a 1px gap between cells.
+    borders: bool,
+    /// Stop subdividing once a cell is smaller than this (device px).
+    min_cell: f32,
+    /// Unix timestamp used as "now" for age colours.
+    now: i64,
+}
+
+RenderOptions : Default {
+    fn default(): RenderOptions {
+        let secs = time.SystemTime.now().unix_secs()
+        RenderOptions {
+            highlight: Option.None,
+            highlight_category: Option.None,
+            highlight_owner: Option.None,
+            root_owner: NO_OWNER,
+            show_free: false,
+            show_unknown: false,
+            use_disk: false,
+            palette: Palette.Default,
+            color_mode: ColorMode.Extension,
+            cushion: true,
+            cushion_strength: 1.0,
+            borders: false,
+            min_cell: 1.0,
+            now: if secs > 0 { secs } else { 0 },
+        }
+    }
+}
+
+/// Base colour of `node` under `opts`. `ext` is the extension rank to colour
+/// by: the node's own, or the dominant one for a folder drawn as one shape.
+fn shade_node(
+    tree: &Tree,
+    node: &Node,
+    ext: u16,
+    opts: &RenderOptions,
+    change: Option<&ScanDiff>,
+): [f64; 3] {
+    let rgb = match node.kind() {
+        NodeKind.FreeSpace => FREE_SPACE_COLOR,
+        NodeKind.Unknown => UNKNOWN_COLOR,
+        NodeKind.Streams => STREAMS_COLOR,
+        _ => match opts.color_mode {
+            ColorMode.Extension => ext_color_with(opts.palette, ext),
+            ColorMode.Age => age_color(node.modified(), opts.now, opts.palette),
+            ColorMode.Category => category_color(tree.ext_category(ext).index()),
+            ColorMode.Change => {
+                let delta: i64 = match change {
+                    Option.Some(diff) => match diff.change(node) {
+                        Option.Some(c) => c.delta,
+                        Option.None => 0,
+                    }
+                    Option.None => 0,
+                }
+                change_color(delta)
+            }
+        }
+    }
+    // Change colours already carry their meaning in hue and intensity, so do
+    // not equalise their brightness like the extension palette.
+    if opts.color_mode == ColorMode.Change && !node.is_special() {
+        return [rgb.0 as f64, rgb.1 as f64, rgb.2 as f64]
+    }
+    bright_color(rgb)
+}
+
+/// Whether a shape with dominant extension `ext` and owner `owner` is faded
+/// by the active highlight. An owner highlight wins over a category one,
+/// which works in every colour mode; an extension highlight only applies
+/// when colouring by extension (in the other modes every leaf keeps its own
+/// colour).
+fn is_dimmed(tree: &Tree, ext: u16, owner: u16, opts: &RenderOptions): bool {
+    if let Option.Some(want) = opts.highlight_owner {
+        want != owner
+    } else if let Option.Some(want) = opts.highlight_category {
+        (want as usize) != tree.ext_category(ext).index()
+    } else {
+        match opts.highlight {
+            Option.Some(hl) => opts.color_mode == ColorMode.Extension && hl != ext,
+            Option.None => false,
+        }
+    }
+}
+
+/// Desaturate and darken a colour so non-highlighted leaves fade into the
+/// background without disappearing completely.
+fn dim_color(color: [f64; 3]): [f64; 3] {
+    let dim: f64 = 38.0
+    let keep: f64 = 0.22
+    [
+        dim + (color[0] - dim) * keep,
+        dim + (color[1] - dim) * keep,
+        dim + (color[2] - dim) * keep,
+    ]
+}
+
+/// The metric used to size a cell: logical bytes or allocated bytes.
+fn node_size(node: &Node, use_disk: bool): u64 {
+    if use_disk {
+        node.disk_size
+    } else {
+        node.size
+    }
+}
+
+/// Whether `node` is laid out given the pseudo-item flags.
+fn is_visible(node: &Node, show_free: bool, show_unknown: bool): bool {
+    match node.kind() {
+        NodeKind.FreeSpace => show_free,
+        NodeKind.Unknown => show_unknown,
+        _ => true,
+    }
+}
+
+fn has_hidden_special(children: [Node], show_free: bool, show_unknown: bool): bool {
+    for c in children {
+        if c.is_special() && !is_visible(&c, show_free, show_unknown) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn aspect_ratio(sz: f64, area_per_byte: f64, thickness: f64): f64 {
+    let len = sz * area_per_byte / thickness
+    if len > thickness {
+        len / thickness
+    } else {
+        thickness / len
+    }
+}
+
+/// Squarify `children` (sorted by size, descending) into `rc`. Calls `f`
+/// with each child index and its rectangle. Adjacent rectangles share exact
+/// edge values so pixel rounding never overlaps.
+fn squarify<F: FnMut(usize, Rect)>(children: [Node], total: u64, rc_in: Rect, f_in: F) {
+    let mut f = f_in
+    let mut n: usize = 0
+    while n < children.len() && children[n].size > 0 {
+        n += 1
+    }
+    if n == 0 || total == 0 {
+        return
+    }
+    let mut rc = rc_in
+    let mut remaining = total as f64
+    let mut start: usize = 0
+    while start < n {
+        let w = rc.w()
+        let h = rc.h()
+        if w <= 0.0 || h <= 0.0 {
+            return
+        }
+        // Wide rectangle: lay a column on the left; tall: a row on the top.
+        let horizontal = w >= h
+        let side = if horizontal { h } else { w }
+        let area_per_byte = w * h / remaining
+
+        let max_size = children[start].size as f64
+        let mut end = start
+        let mut row_sum: f64 = 0.0
+        let mut worst: f64 = f64.INFINITY
+        while end < n {
+            let s = children[end].size as f64
+            let new_sum = row_sum + s
+            let thickness = new_sum * area_per_byte / side
+            let r_max = aspect_ratio(max_size, area_per_byte, thickness)
+            let r_cur = aspect_ratio(s, area_per_byte, thickness)
+            let new_worst = r_max.max(r_cur)
+            if end > start && new_worst > worst {
+                break
+            }
+            worst = new_worst
+            row_sum = new_sum
+            end += 1
+        }
+
+        let last_row = end == n
+        let frac = row_sum / remaining
+        if horizontal {
+            let split = if last_row { rc.x1 } else { rc.x0 + w * frac }
+            let mut y = rc.y0
+            for i in start..end {
+                let y_next = if i + 1 == end { rc.y1 } else { y + h * ((children[i].size as f64) / row_sum) }
+                f(
+                    i,
+                    Rect {
+                        x0: rc.x0,
+                        y0: y,
+                        x1: split,
+                        y1: y_next,
+                    },
+                )
+                y = y_next
+            }
+            rc.x0 = split
+        } else {
+            let split = if last_row { rc.y1 } else { rc.y0 + h * frac }
+            let mut x = rc.x0
+            for i in start..end {
+                let x_next = if i + 1 == end { rc.x1 } else { x + w * ((children[i].size as f64) / row_sum) }
+                f(
+                    i,
+                    Rect {
+                        x0: x,
+                        y0: rc.y0,
+                        x1: x_next,
+                        y1: split,
+                    },
+                )
+                x = x_next
+            }
+            rc.y0 = split
+        }
+        remaining -= row_sum
+        start = end
+    }
+}
+
+/// Squarify `sizes` (already sorted descending, all > 0) into `rc`. `sizes[i]`
+/// corresponds to the original child `indices[i]`.
+priv fn squarify_sizes<F: FnMut(usize, Rect)>(
+    sizes: [u64],
+    indices: [usize],
+    total: u64,
+    rc_in: Rect,
+    f_in: F,
+) {
+    let mut f = f_in
+    let n = sizes.len()
+    if n == 0 || total == 0 {
+        return
+    }
+    let mut rc = rc_in
+    let mut remaining = total as f64
+    let mut start: usize = 0
+    while start < n {
+        let w = rc.w()
+        let h = rc.h()
+        if w <= 0.0 || h <= 0.0 {
+            return
+        }
+        let horizontal = w >= h
+        let side = if horizontal { h } else { w }
+        let area_per_byte = w * h / remaining
+
+        let max_size = sizes[start] as f64
+        let mut end = start
+        let mut row_sum: f64 = 0.0
+        let mut worst: f64 = f64.INFINITY
+        while end < n {
+            let s = sizes[end] as f64
+            let new_sum = row_sum + s
+            let thickness = new_sum * area_per_byte / side
+            let r_max = aspect_ratio(max_size, area_per_byte, thickness)
+            let r_cur = aspect_ratio(s, area_per_byte, thickness)
+            let new_worst = r_max.max(r_cur)
+            if end > start && new_worst > worst {
+                break
+            }
+            worst = new_worst
+            row_sum = new_sum
+            end += 1
+        }
+
+        let last_row = end == n
+        let frac = row_sum / remaining
+        if horizontal {
+            let split = if last_row { rc.x1 } else { rc.x0 + w * frac }
+            let mut y = rc.y0
+            for i in start..end {
+                let y_next = if i + 1 == end { rc.y1 } else { y + h * ((sizes[i] as f64) / row_sum) }
+                f(
+                    indices[i],
+                    Rect {
+                        x0: rc.x0,
+                        y0: y,
+                        x1: split,
+                        y1: y_next,
+                    },
+                )
+                y = y_next
+            }
+            rc.x0 = split
+        } else {
+            let split = if last_row { rc.y1 } else { rc.y0 + h * frac }
+            let mut x = rc.x0
+            for i in start..end {
+                let x_next = if i + 1 == end { rc.x1 } else { x + w * ((sizes[i] as f64) / row_sum) }
+                f(
+                    indices[i],
+                    Rect {
+                        x0: x,
+                        y0: rc.y0,
+                        x1: x_next,
+                        y1: split,
+                    },
+                )
+                x = x_next
+            }
+            rc.y0 = split
+        }
+        remaining -= row_sum
+        start = end
+    }
+}
+
+/// Like `squarify`, but skips hidden pseudo-items and can size cells by
+/// their allocated (on-disk) bytes instead of their logical bytes. The
+/// callback still gets the original child indices.
+fn squarify_filtered<F: FnMut(usize, Rect)>(
+    children: [Node],
+    total: u64,
+    rc: Rect,
+    show_free: bool,
+    show_unknown: bool,
+    use_disk: bool,
+    f: F,
+) {
+    if !use_disk && !has_hidden_special(children, show_free, show_unknown) {
+        squarify(children, total, rc, f)
+        return
+    }
+    let mut entries = List<(u64, usize)>.new()
+    for (i, c) in children.iter().enumerate() {
+        if is_visible(&c, show_free, show_unknown) {
+            let sz = node_size(&c, use_disk)
+            if sz > 0 {
+                entries.push((sz, i))
+            }
+        }
+    }
+    if entries.is_empty() {
+        return
+    }
+    if use_disk {
+        entries.sort_unstable_by(|a: &(u64, usize), b: &(u64, usize)|: Ordering { b.0.cmp(&a.0) })
+    }
+    let mut sum_total: u64 = 0
+    let mut sizes = List<u64>.with_capacity(entries.len())
+    let mut indices = List<usize>.with_capacity(entries.len())
+    for e in entries.iter() {
+        sum_total += e.0
+        sizes.push(e.0)
+        indices.push(e.1)
+    }
+    squarify_sizes(sizes.as_slice(), indices.as_slice(), sum_total, rc, f)
+}
+
+priv struct Surface : Copy, Clone {
+    s0: f64,
+    s1: f64,
+    s2: f64,
+    s3: f64,
+}
+
+Surface {
+    priv fn zero(): Surface {
+        Surface { s0: 0.0, s1: 0.0, s2: 0.0, s3: 0.0 }
+    }
+
+    priv fn add_ridge(&mut self, rc: &Rect, h: f64) {
+        let h4 = 4.0 * h
+        let w = rc.w()
+        let hh = rc.h()
+        if w > 0.0 {
+            let wf = h4 / w
+            self.s2 += wf * (rc.x1 + rc.x0)
+            self.s0 -= wf
+        }
+        if hh > 0.0 {
+            let hf = h4 / hh
+            self.s3 += hf * (rc.y1 + rc.y0)
+            self.s1 -= hf
+        }
+    }
+}
+
+priv fn px_range(a: f64, b: f64, max: usize): (usize, usize) {
+    let ar = a.round()
+    let br = b.round()
+    let lo_f = if ar < 0.0 { 0.0 } else { ar }
+    let hi_f = if br < 0.0 { 0.0 } else { br }
+    let lo_u = lo_f as usize
+    let hi_u = hi_f as usize
+    let lo = if lo_u < max { lo_u } else { max }
+    let hi = if hi_u < max { hi_u } else { max }
+    (lo, hi)
+}
+
+priv struct Light : Copy, Clone {
+    lx: f64,
+    ly: f64,
+    lz: f64,
+}
+
+priv struct Leaf : Copy, Clone {
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+    s0: f64,
+    s1: f64,
+    s2: f64,
+    s3: f64,
+    r: f64,
+    g: f64,
+    b: f64,
+}
+
+priv fn shade_leaf_into(
+    canvas: &Canvas,
+    y_lo: usize,
+    y_hi: usize,
+    leaf: &Leaf,
+    light: &Light,
+    cushion: bool,
+) {
+    if leaf.x0 >= leaf.x1 || y_lo >= y_hi {
+        return
+    }
+    if !cushion {
+        let r = leaf.r.clamp(0.0, 255.0) as u8
+        let g = leaf.g.clamp(0.0, 255.0) as u8
+        let b = leaf.b.clamp(0.0, 255.0) as u8
+        for iy in y_lo..y_hi {
+            canvas.row(iy).fill(leaf.x0, leaf.x1, [r, g, b])
+        }
+        return
+    }
+    let ia = AMBIENT
+    let is_factor = 1.0 - ia
+    let contrast = BRIGHTNESS / PALETTE_BRIGHTNESS
+    let s0 = leaf.s0
+    let s1 = leaf.s1
+    let s2 = leaf.s2
+    let s3 = leaf.s3
+    let lx = light.lx
+    let ly = light.ly
+    let lz = light.lz
+    for iy in y_lo..y_hi {
+        let ny = -(2.0 * s1 * ((iy as f64) + 0.5) + s3)
+        let ny_sq = ny * ny + 1.0
+        let ny_ly_lz = ny * ly + lz
+        let row = canvas.row(iy)
+        for ix in leaf.x0..leaf.x1 {
+            let nx = -(2.0 * s0 * ((ix as f64) + 0.5) + s2)
+            let mut cosa = (nx * lx + ny_ly_lz) / (nx * nx + ny_sq).sqrt()
+            if cosa > 1.0 {
+                cosa = 1.0
+            }
+            let mut pixel = is_factor * cosa
+            if pixel < 0.0 {
+                pixel = 0.0
+            }
+            pixel += ia
+            pixel *= contrast
+            let mut r = leaf.r * pixel
+            let mut g = leaf.g * pixel
+            let mut b = leaf.b * pixel
+            normalize(&mut r, &mut g, &mut b)
+            row.set(ix, r as u8, g as u8, b as u8)
+        }
+    }
+}
+
+priv fn collect_leaves(
+    tree: &Tree,
+    node: &Node,
+    owner: u16,
+    rc: Rect,
+    surface_in: Surface,
+    h: f64,
+    as_root: bool,
+    w_px: usize,
+    h_px: usize,
+    opts: &RenderOptions,
+    change: Option<&ScanDiff>,
+    out: &mut List<Leaf>,
+) {
+    if rc.w() <= 0.0 || rc.h() <= 0.0 {
+        return
+    }
+    let mut surface = surface_in
+    if !as_root {
+        surface.add_ridge(&rc, h)
+    }
+    let min_cell = (opts.min_cell.max(0.5)) as f64
+    let size = node_size(node, opts.use_disk)
+    let children = tree.children(node)
+    let subdivide = node.is_dir() && size > 0 && !children.is_empty() && rc.w() >= min_cell && rc.h() >= min_cell
+    if !subdivide {
+        let ext = tree.dominant_ext(node)
+        let mut color = shade_node(tree, node, node.ext, opts, change)
+        if is_dimmed(tree, ext, owner, opts) {
+            color = dim_color(color)
+        }
+        let leaf_rc = if opts.borders && rc.w() > 2.0 && rc.h() > 2.0 {
+            Rect {
+                x0: rc.x0 + 0.5,
+                y0: rc.y0 + 0.5,
+                x1: rc.x1 - 0.5,
+                y1: rc.y1 - 0.5,
+            }
+        } else {
+            rc
+        }
+        let (x0, x1) = px_range(leaf_rc.x0, leaf_rc.x1, w_px)
+        let (y0, y1) = px_range(leaf_rc.y0, leaf_rc.y1, h_px)
+        if x0 < x1 && y0 < y1 {
+            out.push(Leaf {
+                x0: x0,
+                x1: x1,
+                y0: y0,
+                y1: y1,
+                s0: surface.s0,
+                s1: surface.s1,
+                s2: surface.s2,
+                s3: surface.s3,
+                r: color[0],
+                g: color[1],
+                b: color[2],
+            })
+        }
+        return
+    }
+    let h_child = h * SCALE
+    squarify_filtered(
+        children,
+        size,
+        rc,
+        opts.show_free,
+        opts.show_unknown,
+        opts.use_disk,
+        |i: usize, r: Rect| {
+            collect_leaves(
+                tree,
+                &children[i],
+                tree.child_owner(node, i),
+                r,
+                surface,
+                h_child,
+                false,
+                w_px,
+                h_px,
+                opts,
+                change,
+                out,
+            )
+        },
+    )
+}
+
+/// The rows `y_start..y_end` of the picture and the leaves that reach into them.
+priv struct TreemapStrip {
+    y_start: usize,
+    y_end: usize,
+    leaf_indices: List<usize>,
+}
+
+/// Render the subtree under `root` (the scan root, or the zoomed-in folder
+/// of `tree`) into a `w`×`h` RGBA8 buffer. All display choices (pseudo-items,
+/// size metric, palette, cushion shading, borders, ...) come from `opts`.
+/// When `highlight` is `Some(ext)`, leaves of that extension stay in full
+/// colour and everything else is dimmed.
+fn render(
+    tree: &Tree,
+    root: &Node,
+    w: u32,
+    h: u32,
+    background: [u8; 3],
+    opts: &RenderOptions,
+): List<u8> {
+    render_with_change(tree, root, w, h, background, opts, Option.None)
+}
+
+/// `render` with a scan comparison, used by `ColorMode.Change` to colour
+/// leaves by how much they grew or shrank. Other modes ignore `change`.
+fn render_with_change(
+    tree: &Tree,
+    root: &Node,
+    w_u32: u32,
+    h_u32: u32,
+    background: [u8; 3],
+    opts: &RenderOptions,
+    change: Option<&ScanDiff>,
+): List<u8> {
+    render_picture(tree, root, w_u32, h_u32, background, opts, change, true)
+}
+
+/// `render_with_change`, on one worker unless `parallel`. The picture is the
+/// same either way.
+priv fn render_picture(
+    tree: &Tree,
+    root: &Node,
+    w_u32: u32,
+    h_u32: u32,
+    background: [u8; 3],
+    opts: &RenderOptions,
+    change: Option<&ScanDiff>,
+    parallel: bool,
+): List<u8> {
+    let w = w_u32 as usize
+    let h = h_u32 as usize
+    let total_pixels = w * h
+    if total_pixels == 0 {
+        return List<u8>.new()
+    }
+    let len = (LIGHT.0 * LIGHT.0 + LIGHT.1 * LIGHT.1 + LIGHT.2 * LIGHT.2).sqrt()
+    let light = Light {
+        lx: LIGHT.0 / len,
+        ly: LIGHT.1 / len,
+        lz: LIGHT.2 / len,
+    }
+    let rc = Rect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: w as f64,
+        y1: h as f64,
+    }
+    let mut leaves = List<Leaf>.new()
+    let start_h = HEIGHT * (opts.cushion_strength.clamp(0.0, 2.0) as f64)
+    collect_leaves(tree, root, opts.root_owner, rc, Surface.zero(), start_h, true, w, h, opts, change, &mut leaves)
+
+    let mut picture = plain_picture(w, h, background)
+    let canvas = Canvas.new(&mut picture, w, h)
+    let cushion = opts.cushion
+    if !parallel || total_pixels <= 4096 || leaves.len() < 16 {
+        for leaf in leaves.iter() {
+            shade_leaf_into(&canvas, leaf.y0, leaf.y1, &leaf, &light, cushion)
+        }
+        return picture
+    }
+
+    let strip_h = strip_height(h)
+    let mut parts = List<TreemapStrip>.new()
+    for (from, to) in strips(h).into_iter() {
+        parts.push(TreemapStrip { y_start: from, y_end: to, leaf_indices: List<usize>.new() })
+    }
+    for (idx, leaf) in leaves.iter().enumerate() {
+        for s in leaf.y0 / strip_h..(leaf.y1 - 1) / strip_h + 1 {
+            parts[s].leaf_indices.push(idx)
+        }
+    }
+    let leaves_ref = leaves.as_slice()
+    parts.par_iter_mut().with_max_len(1).for_each(|strip: &mut TreemapStrip| {
+            for li in strip.leaf_indices.iter() {
+                let leaf = &leaves_ref[li]
+                let y_lo = leaf.y0.max(strip.y_start)
+                let y_hi = leaf.y1.min(strip.y_end)
+                shade_leaf_into(&canvas, y_lo, y_hi, leaf, &light, cushion)
+            }
+        })
+    picture
+}
+
+/// The node under pixel (`x`, `y`), descending as far as the layout goes.
+/// The returned path is relative to `root`, a node of `tree`. Hidden pseudo-items are never
+/// returned.
+fn hit_test(
+    tree: &Tree,
+    root: &Node,
+    w: f64,
+    h: f64,
+    x: f64,
+    y: f64,
+    opts: &RenderOptions,
+): Option<NodePath> {
+    let mut rc = Rect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: w,
+        y1: h,
+    }
+    if !rc.contains(x, y) {
+        return Option.None
+    }
+    let min_cell = (opts.min_cell.max(0.5)) as f64
+    let mut node = *root
+    let mut path = List<u32>.new()
+    loop {
+        let children = tree.children(&node)
+        if !node.is_dir() || children.is_empty() || rc.w() < min_cell || rc.h() < min_cell {
+            return Option.Some(path)
+        }
+        let mut found: Option<(usize, Rect)> = Option.None
+        squarify_filtered(
+            children,
+            node_size(&node, opts.use_disk),
+            rc,
+            opts.show_free,
+            opts.show_unknown,
+            opts.use_disk,
+            |i: usize, r: Rect| {
+                if found.is_none() && r.contains(x, y) {
+                    found = Option.Some((i, r))
+                }
+            },
+        )
+        let Option.Some((i, r)) = found else {
+            return Option.None
+        }
+        path.push(i as u32)
+        node = children[i]
+        rc = r
+    }
+}
+
+/// The rectangle of the node at `path` (relative to `root`, a node of
+/// `tree`), if it is laid out at this size. Returns `None` for hidden pseudo-items.
+fn rect_of(
+    tree: &Tree,
+    root: &Node,
+    w: f64,
+    h: f64,
+    path: [u32],
+    opts: &RenderOptions,
+): Option<Rect> {
+    let mut rc = Rect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: w,
+        y1: h,
+    }
+    let mut node = *root
+    let min_cell = (opts.min_cell.max(0.5)) as f64
+    for want in path {
+        if rc.w() < min_cell || rc.h() < min_cell {
+            return Option.Some(rc)
+        }
+        let children = tree.children(&node)
+        let want_ix = want as usize
+        if want_ix < children.len() && !is_visible(&children[want_ix], opts.show_free, opts.show_unknown) {
+            return Option.None
+        }
+        let mut found: Option<Rect> = Option.None
+        squarify_filtered(
+            children,
+            node_size(&node, opts.use_disk),
+            rc,
+            opts.show_free,
+            opts.show_unknown,
+            opts.use_disk,
+            |i: usize, r: Rect| {
+                if i == want_ix {
+                    found = Option.Some(r)
+                }
+            },
+        )
+        let Option.Some(next_rc) = found else {
+            return Option.None
+        }
+        if want_ix >= children.len() {
+            return Option.None
+        }
+        rc = next_rc
+        node = children[want_ix]
+    }
+    Option.Some(rc)
+}
+
+/// A direction for keyboard navigation between treemap cells.
+enum Direction : Copy, Clone, Eq, Debug {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// The laid-out children of `node` inside `rc` as `(child index, rect)`.
+priv fn child_rects(tree: &Tree, node: &Node, rc: Rect, opts: &RenderOptions): List<(usize, Rect)> {
+    let mut out = List<(usize, Rect)>.new()
+    squarify_filtered(
+        tree.children(node),
+        node_size(node, opts.use_disk),
+        rc,
+        opts.show_free,
+        opts.show_unknown,
+        opts.use_disk,
+        |i: usize, r: Rect| { out.push((i, r)) },
+    )
+    out
+}
+
+/// The cell next to the one at `from` (relative to `root`) in direction
+/// `dir`, for keyboard navigation. Siblings are tried first; when none lies
+/// that way the search moves up a level, so the result may be a folder that
+/// contains the neighbouring cells. An empty `from` yields the first visible
+/// child (the largest). Returns `None` at the edge of the layout.
+fn neighbor(
+    tree: &Tree,
+    root: &Node,
+    w: f64,
+    h: f64,
+    from: [u32],
+    dir: Direction,
+    opts: &RenderOptions,
+): Option<NodePath> {
+    let full = Rect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: w,
+        y1: h,
+    }
+    if from.is_empty() {
+        let rects = child_rects(tree, root, full, opts)
+        if rects.is_empty() {
+            return Option.None
+        }
+        let mut out = List<u32>.new()
+        out.push(rects[0].0 as u32)
+        return Option.Some(out)
+    }
+    let mut level = from.len()
+    while level >= 1 {
+        let parent_path = from[0..level - 1]
+        let mut parent = *root
+        let mut ok = true
+        for i in parent_path {
+            let kids = tree.children(&parent)
+            let ix = i as usize
+            if ix >= kids.len() {
+                ok = false
+                break
+            }
+            parent = kids[ix]
+        }
+        if !ok {
+            return Option.None
+        }
+        let Option.Some(parent_rc) = rect_of(tree, root, w, h, parent_path, opts) else {
+            return Option.None
+        }
+        let cells = child_rects(tree, &parent, parent_rc, opts)
+        let want = from[level - 1] as usize
+        let mut cur_opt: Option<Rect> = Option.None
+        for cell in cells.iter() {
+            if cell.0 == want {
+                cur_opt = Option.Some(cell.1)
+                break
+            }
+        }
+        if let Option.Some(cur) = cur_opt {
+            let cx = (cur.x0 + cur.x1) / 2.0
+            let cy = (cur.y0 + cur.y1) / 2.0
+            let mut best_i: Option<usize> = Option.None
+            let mut best_score: f64 = f64.INFINITY
+            for cell in cells.iter() {
+                if cell.0 == want {
+                    continue
+                }
+                let r = cell.1
+                let rx = (r.x0 + r.x1) / 2.0
+                let ry = (r.y0 + r.y1) / 2.0
+                let (along, across) = match dir {
+                    Direction.Right => (rx - cx, (ry - cy).abs()),
+                    Direction.Left => (cx - rx, (ry - cy).abs()),
+                    Direction.Down => (ry - cy, (rx - cx).abs()),
+                    Direction.Up => (cy - ry, (rx - cx).abs()),
+                }
+                if along > 1e-9 {
+                    let score = along + 2.0 * across
+                    if best_i.is_none() || score.total_cmp(best_score) == Ordering.Less {
+                        best_i = Option.Some(cell.0)
+                        best_score = score
+                    }
+                }
+            }
+            if let Option.Some(i) = best_i {
+                let mut path = List<u32>.with_capacity(parent_path.len() + 1)
+                path.extend_from_slice(parent_path)
+                path.push(i as u32)
+                return Option.Some(path)
+            }
+        }
+        level -= 1
+    }
+    Option.None
+}
+
+// --- Tests -------------------------------------------------------------------
+
+priv fn files_tree(files: [(str, u64, u64)]): Tree {
+    let mut named = List<(str, u64, u64, i64)>.with_capacity(files.len())
+    for f in files {
+        named.push((f.0, f.1, f.2, 0))
+    }
+    files_tree_at(named.as_slice())
+}
+
+priv fn files_tree_at(files: [(str, u64, u64, i64)]): Tree {
+    let mut arena = Arena.new()
+    let mut root = DirBuilder.new(0)
+    for f in files {
+        root.add_file(f.0, f.1, f.2, f.3)
+    }
+    let root_node = root.commit(&mut arena)
+    Tree.new(Subtree.new(arena, "root", root_node), path.Path.new("/root"))
+}
+
+priv fn two_file_root(): Tree {
+    let files = [("large.bin", 6 as u64, 6 as u64), ("small.txt", 4 as u64, 4 as u64)]
+    files_tree(files[0..2])
+}
+
+priv fn children_of(tree: &Tree): [Node] {
+    tree.children(tree.root())
+}
+
+priv fn test_rect(): Rect {
+    Rect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: 100.0,
+        y1: 80.0,
+    }
+}
+
+priv fn all_opaque(buf: [u8]): bool {
+    let mut i: usize = 3
+    while i < buf.len() {
+        if buf[i] != 255 {
+            return false
+        }
+        i += 4
+    }
+    true
+}
+
+priv fn rng_next(state: &mut u64): u64 {
+    let mut x = *state
+    if x == 0 {
+        x = 11400714819323198485
+    }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    *state = x
+    x
+}
+
+priv fn check_cover_no_overlap_proportional(
+    children: [Node],
+    total: u64,
+    rc: Rect,
+    cells: [(usize, Rect)],
+): Result<()> {
+    let parent_area = rc.w() * rc.h()
+    let mut area: f64 = 0.0
+    for c in cells {
+        area += c.1.w() * c.1.h()
+    }
+    let area_tol = 1e-6 * parent_area.max(1.0)
+    assert((area - parent_area).abs() <= area_tol)?
+    for c in cells {
+        let r = c.1
+        assert(r.x0 >= rc.x0 - 1e-9 && r.y0 >= rc.y0 - 1e-9)?
+        assert(r.x1 <= rc.x1 + 1e-9 && r.y1 <= rc.y1 + 1e-9)?
+        assert(r.w() > 0.0 && r.h() > 0.0)?
+    }
+    for c in cells {
+        let i = c.0
+        let r = c.1
+        let expected = ((children[i].size as f64) / (total as f64)) * parent_area
+        let got = r.w() * r.h()
+        let tol = 1e-6 * expected.max(1.0)
+        assert((got - expected).abs() <= tol)?
+    }
+    for a in 0..cells.len() {
+        for b in (a + 1)..cells.len() {
+            let ra = cells[a].1
+            let rb = cells[b].1
+            let x_overlap = ra.x0 < rb.x1 - 1e-9 && rb.x0 < ra.x1 - 1e-9
+            let y_overlap = ra.y0 < rb.y1 - 1e-9 && rb.y0 < ra.y1 - 1e-9
+            assert(!(x_overlap && y_overlap))?
+        }
+    }
+    let mut x0: f64 = f64.INFINITY
+    let mut x1: f64 = f64.NEG_INFINITY
+    let mut y0: f64 = f64.INFINITY
+    let mut y1: f64 = f64.NEG_INFINITY
+    for c in cells {
+        x0 = x0.min(c.1.x0)
+        x1 = x1.max(c.1.x1)
+        y0 = y0.min(c.1.y0)
+        y1 = y1.max(c.1.y1)
+    }
+    assert((x0 - rc.x0).abs() <= 1e-9 && (x1 - rc.x1).abs() <= 1e-9)?
+    assert((y0 - rc.y0).abs() <= 1e-9 && (y1 - rc.y1).abs() <= 1e-9)?
+    Result.Ok(())
+}
+
+priv fn random_nested_tree(): Tree {
+    let mut state: u64 = 1311768467463790321
+    let mut arena = Arena.new()
+    let mut top = DirBuilder.new(0)
+    for d in 0..3 {
+        let mut inner = DirBuilder.new(0)
+        let n_files = 2 + ((rng_next(&mut state) % 4) as usize)
+        for f in 0..n_files {
+            let size = 5 + (rng_next(&mut state) % 900)
+            inner.add_file("d{d}f{f}.bin", size, size, 0)
+        }
+        top.add_dir("dir{d}", inner.commit(&mut arena))
+    }
+    for f in 0..4 {
+        let size = 5 + (rng_next(&mut state) % 900)
+        let nm = if f % 2 == 0 { "top{f}.txt" } else { "top{f}.log" }
+        top.add_file(nm, size, size, 0)
+    }
+    let root_node = top.commit(&mut arena)
+    Tree.new(Subtree.new(arena, "root", root_node), path.Path.new("/root"))
+}
+
+priv fn collect_paths(tree: &Tree): List<NodePath> {
+    let mut out = List<NodePath>.new()
+    let mut stack = List<(NodePath, Node)>.new()
+    stack.push((List<u32>.new(), *tree.root()))
+    while let Option.Some((p, node)) = stack.pop() {
+        out.push(p.clone())
+        let kids = tree.children(&node)
+        for (i, child) in kids.iter().enumerate() {
+            let mut cp = p.clone()
+            cp.push(i as u32)
+            stack.push((cp, child))
+        }
+    }
+    out
+}
+
+test "squarify_tiles_the_whole_rect_without_gaps" {
+    let files = [("a", 6 as u64, 6 as u64), ("b", 3 as u64, 3 as u64), ("c", 1 as u64, 1 as u64)]
+    let tree = files_tree(files[0..3])
+    let rc = test_rect()
+    let mut cells = List<(usize, Rect)>.new()
+    squarify(children_of(&tree), 10, rc, |i: usize, r: Rect| { cells.push((i, r)) })
+    assert_eq(cells.len(), 3)?
+    let mut area: f64 = 0.0
+    for c in cells.iter() {
+        area += c.1.w() * c.1.h()
+    }
+    assert((area - 8000.0).abs() < 0.01)?
+    for c in cells.iter() {
+        let r = c.1
+        assert(r.w() > 0.0 && r.h() > 0.0)?
+        assert(r.x0 >= 0.0 && r.y0 >= 0.0 && r.x1 <= 100.0 && r.y1 <= 80.0)?
+    }
+}
+
+test "squarify_ignores_zero_sized_children" {
+    let files = [("a", 5 as u64, 5 as u64), ("b", 5 as u64, 5 as u64), ("empty", 0 as u64, 0 as u64)]
+    let tree = files_tree(files[0..3])
+    let rc = Rect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: 10.0,
+        y1: 10.0,
+    }
+    let mut cells = List<(usize, Rect)>.new()
+    squarify(children_of(&tree), 10, rc, |i: usize, r: Rect| { cells.push((i, r)) })
+    assert_eq(cells.len(), 2)?
+    assert_eq(cells[0].0, 0 as usize)?
+    assert_eq(cells[1].0, 1 as usize)?
+}
+
+test "rect_of_and_hit_test_agree" {
+    let tree = two_file_root()
+    let root = tree.root()
+    let opts = RenderOptions.default()
+    let p0: [u32; 1] = [0]
+    let p99: [u32; 1] = [99]
+    let r = rect_of(&tree, root, 100.0, 100.0, p0[0..1], &opts).unwrap()
+    let x = (r.x0 + r.x1) / 2.0
+    let y = (r.y0 + r.y1) / 2.0
+    let hit = hit_test(&tree, root, 100.0, 100.0, x, y, &opts).unwrap()
+    assert_eq(hit.len(), 1)?
+    assert_eq(hit[0], 0 as u32)?
+    assert(hit_test(&tree, root, 100.0, 100.0, -1.0, 0.0, &opts).is_none())?
+    assert(rect_of(&tree, root, 100.0, 100.0, p99[0..1], &opts).is_none())?
+}
+
+test "disk_mode_sizes_cells_by_allocated_bytes" {
+    let files = [("compressed.bin", 100 as u64, 512 as u64), ("small.bin", 10 as u64, 8192 as u64)]
+    let tree = files_tree(files[0..2])
+    let root = tree.root()
+    let kids = children_of(&tree)
+    let mut compressed: u32 = 0
+    let mut small: u32 = 0
+    for (i, n) in kids.iter().enumerate() {
+        let nm = tree.name(&n)
+        if nm == "compressed.bin" {
+            compressed = i as u32
+        } else if nm == "small.bin" {
+            small = i as u32
+        }
+    }
+    let pc: [u32; 1] = [compressed]
+    let ps: [u32; 1] = [small]
+    let logical = rect_of(&tree, root, 100.0, 100.0, pc[0..1], &RenderOptions.default()).unwrap()
+    let mut disk_opts = RenderOptions.default()
+    disk_opts.use_disk = true
+    let disk = rect_of(&tree, root, 100.0, 100.0, ps[0..1], &disk_opts).unwrap()
+    assert(disk.w() * disk.h() > logical.w() * logical.h())?
+}
+
+test "colours_follow_the_extension_rank" {
+    assert_eq(ext_color(NO_EXT), (200 as u8, 200 as u8, 200 as u8))?
+    assert_eq(ext_color(0), (0 as u8, 0 as u8, 255 as u8))?
+    assert_eq(ext_color(1), (255 as u8, 0 as u8, 0 as u8))?
+    assert_eq(ext_color(65534), (200 as u8, 200 as u8, 200 as u8))?
+}
+
+test "category_colours_are_distinct_and_indexed" {
+    let mut seen = List<(u8, u8, u8)>.new()
+    for category in FileCategory.all().iter() {
+        let colour = category_color(category.index())
+        assert(!seen.contains(&colour))?
+        seen.push(colour)
+    }
+    let max_u: usize = 999999
+    assert_eq(category_color(max_u), OTHER)?
+}
+
+test "category_mode_and_highlight_render_opaque_buffers" {
+    let files = [("video.mp4", 6 as u64, 6 as u64), ("notes.txt", 4 as u64, 4 as u64)]
+    let tree = files_tree(files[0..2])
+    let mut opts = RenderOptions.default()
+    opts.color_mode = ColorMode.Category
+    opts.highlight_category = Option.Some(builtin_category("txt").index() as u8)
+    let buf = render(&tree, tree.root(), 16, 16, [24, 24, 27], &opts)
+    assert_eq(buf.len(), 16 * 16 * 4)?
+    assert(all_opaque(buf.as_slice()))?
+}
+
+test "palettes_stay_distinct_per_rank" {
+    let mut a = List<(u8, u8, u8)>.new()
+    let mut b = List<(u8, u8, u8)>.new()
+    for r in 0..8 {
+        a.push(ext_color_with(Palette.ColorBlind, r as u16))
+        b.push(ext_color(r as u16))
+    }
+    assert_ne(a, b)?
+    let mut distinct = a.clone()
+    distinct.sort()
+    distinct.dedup()
+    assert_eq(distinct.len(), 8)?
+    let m0 = ext_color_with(Palette.Mono, 0)
+    let m1 = ext_color_with(Palette.Mono, 5)
+    assert_eq(m0.0, m0.1)?
+    assert_eq(m0.1, m0.2)?
+    assert(m0.0 > m1.0)?
+    assert_eq(ext_color_with(Palette.Mono, 65534), (200 as u8, 200 as u8, 200 as u8))?
+}
+
+priv fn color_dist(a: (u8, u8, u8), b: (u8, u8, u8)): i32 {
+    let dr = (a.0 as i32) - (b.0 as i32)
+    let dg = (a.1 as i32) - (b.1 as i32)
+    let db = (a.2 as i32) - (b.2 as i32)
+    dr.abs() + dg.abs() + db.abs()
+}
+
+test "change_colours_diverge_around_neutral" {
+    assert_eq(change_color(0), CHANGE_NEUTRAL_COLOR)?
+    let one_mb: i64 = 1048576
+    let grew = change_color(one_mb)
+    let shrank = change_color(-one_mb)
+    assert(grew.0 > CHANGE_NEUTRAL_COLOR.0)?
+    assert(grew.1 < CHANGE_NEUTRAL_COLOR.1)?
+    assert(shrank.1 > CHANGE_NEUTRAL_COLOR.1)?
+    assert(shrank.0 < CHANGE_NEUTRAL_COLOR.0)?
+    let tiny = change_color(1)
+    let huge: i64 = 34359738368
+    let huge_c = change_color(huge)
+    assert(color_dist(tiny, CHANGE_NEUTRAL_COLOR) < color_dist(grew, CHANGE_NEUTRAL_COLOR))?
+    assert(color_dist(huge_c, CHANGE_NEUTRAL_COLOR) > color_dist(grew, CHANGE_NEUTRAL_COLOR))?
+}
+
+test "age_bucket_mapping_uses_fixed_boundaries" {
+    let now: i64 = 1800000000
+    assert_eq(age_bucket(0, now), AgeBucket.Unknown)?
+    assert_eq(age_bucket(-5, now), AgeBucket.Unknown)?
+    assert_eq(age_bucket(now + 100, now), AgeBucket.Week)?
+    assert_eq(age_bucket(now, now), AgeBucket.Week)?
+    assert_eq(age_bucket(now - (7 * DAY - 1), now), AgeBucket.Week)?
+    assert_eq(age_bucket(now - 7 * DAY, now), AgeBucket.Month)?
+    assert_eq(age_bucket(now - (30 * DAY - 1), now), AgeBucket.Month)?
+    assert_eq(age_bucket(now - 30 * DAY, now), AgeBucket.SixMonths)?
+    assert_eq(age_bucket(now - (HALF_YEAR - 1), now), AgeBucket.SixMonths)?
+    assert_eq(age_bucket(now - HALF_YEAR, now), AgeBucket.Year)?
+    assert_eq(age_bucket(now - (YEAR - 1), now), AgeBucket.Year)?
+    assert_eq(age_bucket(now - YEAR, now), AgeBucket.ThreeYears)?
+    assert_eq(age_bucket(now - (THREE_YEARS - 1), now), AgeBucket.ThreeYears)?
+    assert_eq(age_bucket(now - THREE_YEARS, now), AgeBucket.Older)?
+}
+
+test "age_colours_are_distinct_per_bucket_and_palette" {
+    let mut all = List<(u8, u8, u8)>.new()
+    for b in AgeBucket.all().iter() {
+        all.push(age_bucket_color(b, Palette.Default))
+    }
+    let mut d1 = all.clone()
+    d1.sort()
+    d1.dedup()
+    assert_eq(d1.len(), all.len())?
+
+    let mut cb = List<(u8, u8, u8)>.new()
+    for b in AgeBucket.all().iter() {
+        cb.push(age_bucket_color(b, Palette.ColorBlind))
+    }
+    assert_ne(all, cb)?
+    let mut d2 = cb.clone()
+    d2.sort()
+    d2.dedup()
+    assert_eq(d2.len(), cb.len())?
+
+    let mut mono = List<(u8, u8, u8)>.new()
+    for b in AgeBucket.all().iter() {
+        let c = age_bucket_color(b, Palette.Mono)
+        assert(c.0 == c.1 && c.1 == c.2)?
+        mono.push(c)
+    }
+    let mut d3 = mono.clone()
+    d3.sort()
+    d3.dedup()
+    assert_eq(d3.len(), mono.len())?
+}
+
+test "age_colour_uses_buckets_for_known_and_unknown_times" {
+    let now: i64 = 1800000000
+    assert_eq(age_color(now, now, Palette.Default), (231 as u8, 76 as u8, 60 as u8))?
+    assert_eq(age_color(now - 4 * YEAR, now, Palette.Default), (142 as u8, 68 as u8, 173 as u8))?
+    assert_eq(age_color(0, now, Palette.Default), (128 as u8, 128 as u8, 128 as u8))?
+}
+
+test "age_totals_sum_files_per_bucket" {
+    let now: i64 = 1800000000
+    let files = [
+        ("new.bin", 10 as u64, 10 as u64, now - 2 * DAY),
+        ("month.bin", 20 as u64, 20 as u64, now - 20 * DAY),
+        ("old.bin", 30 as u64, 30 as u64, now - 4 * YEAR),
+        ("unknown.bin", 5 as u64, 5 as u64, 0 as i64),
+    ]
+    let tree = files_tree_at(files[0..4])
+    let totals = age_bucket_totals(&tree, tree.root(), now, false)
+    assert_eq(totals[0].1, 10 as u64)?
+    assert_eq(totals[1].1, 20 as u64)?
+    assert_eq(totals[2].1, 0 as u64)?
+    assert_eq(totals[3].1, 0 as u64)?
+    assert_eq(totals[4].1, 0 as u64)?
+    assert_eq(totals[5].1, 30 as u64)?
+    assert_eq(totals[6].1, 5 as u64)?
+    let mut sum: u64 = 0
+    for t in totals.iter() {
+        sum += t.1
+    }
+    assert_eq(sum, 65 as u64)?
+}
+
+test "pseudo_item_colours_match_windirstat" {
+    let files = [("a.txt", 1 as u64, 1 as u64)]
+    let mut tree = files_tree(files[0..1])
+    tree.attach_volume_info(100, 50)
+    let mut found_free = false
+    let mut found_unk = false
+    let mut found_file = false
+    for n in children_of(&tree) {
+        if n.kind() == NodeKind.FreeSpace {
+            assert_eq(node_color(&n), FREE_SPACE_COLOR)?
+            found_free = true
+        } else if n.kind() == NodeKind.Unknown {
+            assert_eq(node_color(&n), UNKNOWN_COLOR)?
+            found_unk = true
+        } else if n.kind() == NodeKind.File {
+            assert_eq(node_color(&n), ext_color(0))?
+            found_file = true
+        }
+    }
+    assert(found_free && found_unk && found_file)?
+    assert_eq(node_color(Subtree.file("x", 1, 0).root()), OTHER)?
+}
+
+test "render_writes_an_opaque_rgba_buffer" {
+    let tree = two_file_root()
+    let buf = render(&tree, tree.root(), 16, 16, [24, 24, 27], &RenderOptions.default())
+    assert_eq(buf.len(), 16 * 16 * 4)?
+    assert(all_opaque(buf.as_slice()))?
+}
+
+test "flat_and_bordered_renders_stay_opaque" {
+    let tree = two_file_root()
+    let mut o1 = RenderOptions.default()
+    o1.cushion = false
+    let mut o2 = RenderOptions.default()
+    o2.borders = true
+    let mut o3 = RenderOptions.default()
+    o3.color_mode = ColorMode.Age
+    o3.palette = Palette.ColorBlind
+    for opts in [o1, o2, o3].iter() {
+        let buf = render(&tree, tree.root(), 16, 16, [24, 24, 27], &opts)
+        assert_eq(buf.len(), 16 * 16 * 4)?
+        assert(all_opaque(buf.as_slice()))?
+    }
+    let mut flat = RenderOptions.default()
+    flat.cushion = false
+    flat.min_cell = 100.0
+    let buf = render(&tree, tree.root(), 8, 8, [0, 0, 0], &flat)
+    assert(all_opaque(buf.as_slice()))?
+}
+
+test "parallel_render_matches_single_threaded_output" {
+    let tree = random_nested_tree()
+    let opts = RenderOptions.default()
+    let par = render(&tree, tree.root(), 160, 120, [24, 24, 27], &opts)
+    let seq = render_picture(&tree, tree.root(), 160, 120, [24, 24, 27], &opts, Option.None, false)
+    assert_eq(par.len(), 160 * 120 * 4)?
+    assert_eq(par, seq)?
+    assert(all_opaque(par.as_slice()))?
+}
+
+test "render_with_change_colours_grown_shrunk_and_unchanged" {
+    let old_files: [(str, u64, u64); 3] = [
+        ("same.txt", 100, 100),
+        ("grew.bin", 100, 100),
+        ("shrank.log", 300, 300),
+    ]
+    let new_files: [(str, u64, u64); 3] = [
+        ("same.txt", 100, 100),
+        ("grew.bin", 500, 500),
+        ("shrank.log", 100, 100),
+    ]
+    let old = files_tree(old_files[0..3])
+    let new = files_tree(new_files[0..3])
+    let diff_res = diff.build(&old, &new)
+    let mut opts = RenderOptions.default()
+    opts.color_mode = ColorMode.Change
+    opts.cushion = false
+    let w: u32 = 120
+    let h: u32 = 80
+    let buf = render_with_change(&new, new.root(), w, h, [0, 0, 0], &opts, Option.Some(&diff_res))
+    assert(all_opaque(buf.as_slice()))?
+    for (i, child) in children_of(&new).iter().enumerate() {
+        let p: [u32; 1] = [i as u32]
+        let r = rect_of(&new, new.root(), w as f64, h as f64, p[0..1], &opts).unwrap()
+        let cx = ((r.x0 + r.x1) / 2.0) as usize
+        let cy = ((r.y0 + r.y1) / 2.0) as usize
+        let off = (cy * (w as usize) + cx) * 4
+        let got = (buf[off], buf[off + 1], buf[off + 2])
+        let delta: i64 = match diff_res.change(&child) {
+            Option.Some(c) => c.delta,
+            Option.None => 0,
+        }
+        assert_eq(got, change_color(delta))?
+    }
+}
+
+test "hidden_pseudo_items_are_skipped" {
+    let files = [("real", 50 as u64, 50 as u64)]
+    let mut tree = files_tree(files[0..1])
+    tree.attach_volume_info(100, 30)
+    let root = tree.root()
+    assert_eq(root.size, 100 as u64)?
+    assert_eq(tree.name(&children_of(&tree)[0]), "real")?
+
+    let mut cells = List<(usize, Rect)>.new()
+    squarify_filtered(children_of(&tree), root.size, test_rect(), false, false, false, |i: usize, r: Rect| {
+        cells.push((i, r))
+    })
+    assert_eq(cells.len(), 1)?
+    assert_eq(cells[0].0, 0 as usize)?
+    assert((cells[0].1.w() * cells[0].1.h() - 8000.0).abs() < 0.01)?
+
+    let mut cells2 = List<(usize, Rect)>.new()
+    squarify_filtered(children_of(&tree), root.size, test_rect(), true, true, false, |i: usize, r: Rect| {
+        cells2.push((i, r))
+    })
+    assert_eq(cells2.len(), 3)?
+
+    let hidden_opts = RenderOptions.default()
+    let hit = hit_test(&tree, root, 100.0, 80.0, 50.0, 40.0, &hidden_opts).unwrap()
+    assert_eq(hit.len(), 1)?
+    assert_eq(hit[0], 0 as u32)?
+    let p1: [u32; 1] = [1]
+    assert(rect_of(&tree, root, 100.0, 80.0, p1[0..1], &hidden_opts).is_none())?
+    let mut shown_opts = RenderOptions.default()
+    shown_opts.show_free = true
+    assert(rect_of(&tree, root, 100.0, 80.0, p1[0..1], &shown_opts).is_some())?
+}
+
+test "squarify_covers_parent_without_overlap_and_proportional_areas" {
+    let mut names25 = List<String>.new()
+    for i in 0..25 {
+        names25.push("f{i}")
+    }
+    let mut c5 = List<(str, u64, u64)>.new()
+    for i in 0..25 {
+        let sz = (10 + i * 37) as u64
+        c5.push((names25[i as usize].as_str(), sz, sz))
+    }
+    let c1: [(str, u64, u64); 3] = [("a", 6, 6), ("b", 3, 3), ("c", 1, 1)]
+    let c2: [(str, u64, u64); 3] = [("big", 1000, 1000), ("mid", 100, 100), ("tiny", 1, 1)]
+    let c3: [(str, u64, u64); 4] = [("a", 5, 5), ("b", 5, 5), ("c", 5, 5), ("d", 5, 5)]
+    let c4: [(str, u64, u64); 1] = [("only", 42, 42)]
+
+    let rects: [Rect; 5] = [
+        Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 80.0 },
+        Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 100.0 },
+        Rect { x0: 0.0, y0: 0.0, x1: 200.0, y1: 50.0 },
+        Rect { x0: 0.0, y0: 0.0, x1: 50.0, y1: 200.0 },
+        Rect { x0: 10.0, y0: 20.0, x1: 110.0, y1: 100.0 },
+    ]
+    let cases = [c1[0..3], c2[0..3], c3[0..4], c4[0..1], c5.as_slice()]
+    for files in cases.iter() {
+        let tree = files_tree(files)
+        let children = children_of(&tree)
+        let total = tree.root().size
+        for rc in rects.iter() {
+            let mut cells = List<(usize, Rect)>.new()
+            squarify(children, total, rc, |i: usize, r: Rect| { cells.push((i, r)) })
+            let mut expected: usize = 0
+            for ch in children {
+                if ch.size > 0 {
+                    expected += 1
+                }
+            }
+            assert_eq(cells.len(), expected)?
+            if expected > 0 {
+                check_cover_no_overlap_proportional(children, total, rc, cells.as_slice())?
+            }
+        }
+    }
+}
+
+test "hit_test_and_rect_of_agree_on_random_nested_trees" {
+    let tree = random_nested_tree()
+    let w: f64 = 1000.0
+    let h: f64 = 800.0
+    let opts = RenderOptions.default()
+    let root_rect = Rect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: w,
+        y1: h,
+    }
+    let paths = collect_paths(&tree)
+    assert(paths.len() > 10)?
+    for p in paths.iter() {
+        let r = rect_of(&tree, tree.root(), w, h, p.as_slice(), &opts).unwrap()
+        assert(r.w() > 0.0 && r.h() > 0.0)?
+        assert(
+            r.x0 >= root_rect.x0 - 1e-9
+                && r.y0 >= root_rect.y0 - 1e-9
+                && r.x1 <= root_rect.x1 + 1e-9
+                && r.y1 <= root_rect.y1 + 1e-9,
+        )?
+    }
+
+    for p in paths.iter() {
+        let node = tree.get(p.as_slice()).unwrap()
+        if !node.is_dir() || tree.children(node).is_empty() {
+            continue
+        }
+        let parent_rect = rect_of(&tree, tree.root(), w, h, p.as_slice(), &opts).unwrap()
+        let parent_size = node.size
+        let kids = tree.children(node)
+        let mut cells = List<(usize, Rect)>.new()
+        for (i, _) in kids.iter().enumerate() {
+            let mut cp = p.clone()
+            cp.push(i as u32)
+            let r = rect_of(&tree, tree.root(), w, h, cp.as_slice(), &opts).unwrap()
+            cells.push((i, r))
+        }
+        let parent_area = parent_rect.w() * parent_rect.h()
+        for c in cells.iter() {
+            let expected = ((kids[c.0].size as f64) / (parent_size as f64)) * parent_area
+            let got = c.1.w() * c.1.h()
+            assert((got - expected).abs() <= 1e-6 * expected.max(1.0))?
+        }
+        for a in 0..cells.len() {
+            for b in (a + 1)..cells.len() {
+                let ra = cells[a].1
+                let rb = cells[b].1
+                let overlap =
+                    ra.x0 < rb.x1 - 1e-9 && rb.x0 < ra.x1 - 1e-9 && ra.y0 < rb.y1 - 1e-9 && rb.y0 < ra.y1 - 1e-9
+                assert(!overlap)?
+            }
+        }
+    }
+
+    for p in paths.iter() {
+        let node = tree.get(p.as_slice()).unwrap()
+        let r = rect_of(&tree, tree.root(), w, h, p.as_slice(), &opts).unwrap()
+        let x = (r.x0 + r.x1) / 2.0
+        let y = (r.y0 + r.y1) / 2.0
+        let hit = hit_test(&tree, tree.root(), w, h, x, y, &opts).unwrap()
+        if node.is_dir() && !tree.children(node).is_empty() {
+            assert(hit.as_slice().starts_with(p.as_slice()))?
+        } else {
+            assert_eq(hit, p)?
+        }
+        let hr = rect_of(&tree, tree.root(), w, h, hit.as_slice(), &opts).unwrap()
+        assert(x >= hr.x0 - 1e-9 && x < hr.x1 + 1e-9 && y >= hr.y0 - 1e-9 && y < hr.y1 + 1e-9)?
+    }
+
+    for gx in 0..20 {
+        for gy in 0..16 {
+            let x = (((gx as f64) + 0.5) / 20.0) * w
+            let y = (((gy as f64) + 0.5) / 16.0) * h
+            let hit = hit_test(&tree, tree.root(), w, h, x, y, &opts).unwrap()
+            let r = rect_of(&tree, tree.root(), w, h, hit.as_slice(), &opts).unwrap()
+            assert(x >= r.x0 - 1e-9 && x < r.x1 + 1e-9 && y >= r.y0 - 1e-9 && y < r.y1 + 1e-9)?
+        }
+    }
+}
+
+test "neighbor_moves_between_siblings_and_stops_at_edges" {
+    let tree = two_file_root()
+    let opts = RenderOptions.default()
+    let root = tree.root()
+    let first = child_rects(
+        &tree,
+        root,
+        Rect { x0: 0.0, y0: 0.0, x1: 100.0, y1: 20.0 },
+        &opts,
+    )
+    let a = first[0].0 as u32
+    let b = first[1].0 as u32
+    let pa: [u32; 1] = [a]
+    let pb: [u32; 1] = [b]
+    let empty: [u32; 0] = []
+    assert_eq(neighbor(&tree, root, 100.0, 20.0, pa[0..1], Direction.Right, &opts), Option.Some(List.from([b])))?
+    assert_eq(neighbor(&tree, root, 100.0, 20.0, pb[0..1], Direction.Left, &opts), Option.Some(List.from([a])))?
+    assert(neighbor(&tree, root, 100.0, 20.0, pa[0..1], Direction.Left, &opts).is_none())?
+    assert(neighbor(&tree, root, 100.0, 20.0, pa[0..1], Direction.Up, &opts).is_none())?
+    assert_eq(neighbor(&tree, root, 100.0, 20.0, empty[0..0], Direction.Down, &opts), Option.Some(List.from([a])))?
+}

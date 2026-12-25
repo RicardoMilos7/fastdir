@@ -1,0 +1,3205 @@
+use std.atomic.{AtomicBool, AtomicU64, AtomicUsize}
+use std.encoding
+use std.sync.{Condvar, Mutex, RwLock}
+
+use categories.{CategoryMap, FileCategory}
+/// Parallel directory scanner.
+///
+/// Every directory is listed on an OS-thread pool (`std.thread`, not `std.task`,
+/// so blocking kernel I/O runs inline without helper-pool round trips); its
+/// sub-directories are fanned out through a shared LIFO work queue, so all
+/// cores stay busy and the disk queue stays deep. On Windows the listing uses
+/// `GetFileInformationByHandleEx(FileIdExtdDirectoryInfo)`, which returns
+/// name, size, allocation size, attributes, timestamps and the file ID for a
+/// whole batch of entries in one kernel call — no per-file `stat`, and no 8.3
+/// short names. Filesystems that reject that class fall back to
+/// `FindFirstFileExW` with `FIND_FIRST_EX_LARGE_FETCH` and the basic info level.
+///
+/// Anything that is constant for a volume (cluster size, whether the file-ID
+/// class works) is looked up once per scan and passed down, never per folder.
+///
+/// A listing does not report NTFS alternate data streams. When the scan
+/// counts them (`ScanOptions.count_streams`) every file is opened once to ask
+/// for its streams, and each folder gets an `<Alternate streams>` item.
+
+use mft
+use model.{Arena, DirBuilder, NO_OWNER, Node, OwnerTable, Subtree, Tree}
+
+// ---------------------------------------------------------------------------
+// Win32 C FFI & constants
+// ---------------------------------------------------------------------------
+
+priv struct FileTimeWin : C, Copy, Clone {
+    dw_low_date_time: u32,
+    dw_high_date_time: u32,
+}
+
+priv struct Win32FindDataW : C, Copy, Clone {
+    dw_file_attributes: u32,
+    ft_creation_time: FileTimeWin,
+    ft_last_access_time: FileTimeWin,
+    ft_last_write_time: FileTimeWin,
+    n_file_size_high: u32,
+    n_file_size_low: u32,
+    dw_reserved0: u32,
+    dw_reserved1: u32,
+    c_file_name: [u16; 260],
+    c_alternate_file_name: [u16; 14],
+}
+
+priv struct Win32FileAttributeData : C, Copy, Clone {
+    dw_file_attributes: u32,
+    ft_creation_time: FileTimeWin,
+    ft_last_access_time: FileTimeWin,
+    ft_last_write_time: FileTimeWin,
+    n_file_size_high: u32,
+    n_file_size_low: u32,
+}
+
+c {
+    fn GetFileAttributesExW(
+        lp_file_name: CPtr<u16>,
+        f_info_level_id: i32,
+        lp_file_information: CPtr<CVoid>,
+    ): i32
+    fn CreateFileW(
+        lp_file_name: CPtr<u16>,
+        dw_desired_access: u32,
+        dw_share_mode: u32,
+        lp_security_attributes: CPtr<CVoid>,
+        dw_creation_disposition: u32,
+        dw_flags_and_attributes: u32,
+        h_template_file: CPtr<CVoid>,
+    ): CPtr<CVoid>
+    fn CloseHandle(h_object: CPtr<CVoid>): i32
+    fn GetLastError(): u32
+    fn GetFileInformationByHandleEx(
+        h_file: CPtr<CVoid>,
+        file_information_class: i32,
+        lp_file_information: CPtr<CVoid>,
+        dw_buffer_size: u32,
+    ): i32
+    fn FindFirstFileExW(
+        lp_file_name: CPtr<u16>,
+        f_info_level_id: i32,
+        lp_find_file_data: CPtr<CVoid>,
+        f_search_op: i32,
+        lp_search_filter: CPtr<CVoid>,
+        dw_additional_flags: u32,
+    ): CPtr<CVoid>
+    fn FindNextFileW(h_find_file: CPtr<CVoid>, lp_find_file_data: CPtr<CVoid>): i32
+    fn FindClose(h_find_file: CPtr<CVoid>): i32
+    fn GetCompressedFileSizeW(lp_file_name: CPtr<u16>, lp_file_size_high: CPtr<u32>): u32
+    fn GetDiskFreeSpaceW(
+        lp_root_path_name: CPtr<u16>,
+        lp_sectors_per_cluster: CPtr<u32>,
+        lp_bytes_per_sector: CPtr<u32>,
+        lp_number_of_free_clusters: CPtr<u32>,
+        lp_total_number_of_clusters: CPtr<u32>,
+    ): i32
+    fn GetVolumeInformationW(
+        lp_root_path_name: CPtr<u16>,
+        lp_volume_name_buffer: CPtr<u16>,
+        n_volume_name_size: u32,
+        lp_volume_serial_number: CPtr<u32>,
+        lp_maximum_component_length: CPtr<u32>,
+        lp_file_system_flags: CPtr<u32>,
+        lp_file_system_name_buffer: CPtr<u16>,
+        n_file_system_name_size: u32,
+    ): i32
+    fn GetFileAttributesW(lp_file_name: CPtr<u16>): u32
+    fn SetFileAttributesW(lp_file_name: CPtr<u16>, dw_file_attributes: u32): i32
+    fn LocalFree(h_mem: CPtr<CVoid>): CPtr<CVoid>
+    fn GetNamedSecurityInfoW(
+        p_object_name: CPtr<u16>,
+        object_type: i32,
+        security_info: u32,
+        pp_sid_owner: CPtr<CPtr<CVoid>>,
+        pp_sid_group: CPtr<CPtr<CVoid>>,
+        pp_dacl: CPtr<CPtr<CVoid>>,
+        pp_sacl: CPtr<CPtr<CVoid>>,
+        pp_security_descriptor: CPtr<CPtr<CVoid>>,
+    ): u32
+    fn LookupAccountSidW(
+        lp_system_name: CPtr<u16>,
+        sid: CPtr<CVoid>,
+        name: CPtr<u16>,
+        cch_name: CPtr<u32>,
+        referenced_domain_name: CPtr<u16>,
+        cch_referenced_domain_name: CPtr<u32>,
+        pe_use: CPtr<i32>,
+    ): i32
+    fn ConvertSidToStringSidW(sid: CPtr<CVoid>, string_sid: CPtr<CPtr<u16>>): i32
+    fn CreateHardLinkW(
+        lp_file_name: CPtr<u16>,
+        lp_existing_file_name: CPtr<u16>,
+        lp_security_attributes: CPtr<CVoid>,
+    ): i32
+    fn CreateSymbolicLinkW(
+        lp_symlink_file_name: CPtr<u16>,
+        lp_target_file_name: CPtr<u16>,
+        dw_flags: u32,
+    ): u8
+    fn fopen(path: CPtr<u8>, mode: CPtr<u8>): CPtr<CVoid>
+    fn fseek(stream: CPtr<CVoid>, offset: i64, origin: i32): i32
+    fn ftell(stream: CPtr<CVoid>): i64
+    fn fclose(stream: CPtr<CVoid>): i32
+}
+
+priv fn file_size_unix(p: str): u64 {
+    let cpath = std.cstring.CString.from(p)
+    let cmode = std.cstring.CString.from("rb")
+    let seek_end: i32 = 2
+    let f = unsafe { fopen(cpath.as_ptr() as CPtr<u8>, cmode.as_ptr() as CPtr<u8>) }
+    if (unsafe { f as usize }) == 0 {
+        return 0
+    }
+    let _ = unsafe { fseek(f, 0, seek_end) }
+    let pos = unsafe { ftell(f) }
+    let _ = unsafe { fclose(f) }
+    if pos > 0 {
+        pos as u64
+    } else {
+        0
+    }
+}
+
+// Win32 attribute and API constants (bound with explicit types).
+priv const FILE_ATTRIBUTE_HIDDEN: u32 = 2
+priv const FILE_ATTRIBUTE_SYSTEM: u32 = 4
+priv const FILE_ATTRIBUTE_DIRECTORY: u32 = 16
+priv const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 512
+priv const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 1024
+priv const FILE_ATTRIBUTE_COMPRESSED: u32 = 2048
+/// `FILE_ATTRIBUTE_OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS`.
+priv const CLOUD_RECALL_ATTRIBUTES: u32 = 4460544
+priv const FILE_NAMED_STREAMS: u32 = 262144
+priv const FILE_LIST_DIRECTORY: u32 = 1
+priv const FILE_READ_ATTRIBUTES: u32 = 128
+priv const FILE_SHARE_READ: u32 = 1
+priv const FILE_SHARE_WRITE: u32 = 2
+priv const FILE_SHARE_DELETE: u32 = 4
+priv const OPEN_EXISTING: u32 = 3
+priv const FILE_FLAG_BACKUP_SEMANTICS: u32 = 33554432
+priv const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 2097152
+priv const INVALID_FILE_SIZE: u32 = 4294967295
+priv const ERROR_INVALID_FUNCTION: u32 = 1
+priv const ERROR_NO_MORE_FILES: u32 = 18
+priv const ERROR_NOT_SUPPORTED: u32 = 50
+priv const ERROR_INVALID_PARAMETER: u32 = 87
+priv const ERROR_INSUFFICIENT_BUFFER: u32 = 122
+priv const ERROR_INVALID_LEVEL: u32 = 124
+priv const ERROR_MORE_DATA: u32 = 234
+priv const FILE_STREAM_INFO_CLASS: i32 = 7
+priv const FILE_ID_EXTD_DIR_INFO_CLASS: i32 = 19
+priv const FILE_ID_EXTD_DIR_RESTART_INFO_CLASS: i32 = 20
+priv const FIND_EX_INFO_BASIC: i32 = 1
+priv const FIND_EX_SEARCH_NAME_MATCH: i32 = 0
+priv const FIND_FIRST_EX_LARGE_FETCH: u32 = 2
+priv const SE_FILE_OBJECT: i32 = 1
+priv const OWNER_SECURITY_INFORMATION: u32 = 1
+
+/// 128 KiB listing buffer, as `u64`s so field reads are 8-byte aligned.
+priv const LIST_BUF_WORDS: usize = 16384
+
+// ---------------------------------------------------------------------------
+// UTF-16 & byte-reading helpers
+// ---------------------------------------------------------------------------
+
+priv fn wide_extended(p: str): List<u16> {
+    let raw = encoding.to_utf16(p)
+    let mut wide: List<u16> = .with_capacity(raw.len() + 8)
+    let bs: u16 = 92
+    let slash: u16 = 47
+    let q: u16 = 63
+    // Extended-length prefix lifts the MAX_PATH limit.
+    let has_unc = raw.len() >= 2 && raw[0] == bs && raw[1] == bs
+    if !has_unc {
+        wide.push(bs)
+        wide.push(bs)
+        wide.push(q)
+        wide.push(bs)
+    }
+    for c in raw.iter() {
+        if c == slash {
+            wide.push(bs)
+        } else {
+            wide.push(c)
+        }
+    }
+    wide
+}
+
+priv fn wide_z(p: str): List<u16> {
+    let mut wide = wide_extended(p)
+    wide.push(0 as u16)
+    wide
+}
+
+priv fn wide_plain_z(p: str): List<u16> {
+    let mut wide = encoding.to_utf16(p)
+    wide.push(0 as u16)
+    wide
+}
+
+priv fn is_dot_wide(units: [u16]): bool {
+    let dot: u16 = 46
+    if units.len() == 1 {
+        units[0] == dot
+    } else if units.len() == 2 {
+        units[0] == dot && units[1] == dot
+    } else {
+        false
+    }
+}
+
+/// Convert a Windows 100ns-since-1601 timestamp to Unix seconds.
+priv fn filetime_i64_to_unix(t: i64): i64 {
+    t / 10000000 - 11644473600
+}
+
+priv unsafe fn read_u16_raw(base: CPtr<u8>, off: usize): u16 {
+    let p0 = ((base as usize) + off) as CPtr<u8>
+    let p1 = ((base as usize) + off + 1) as CPtr<u8>
+    ((*p0) as u16) | (((*p1) as u16) << 8)
+}
+
+priv unsafe fn read_u32_raw(base: CPtr<u8>, off: usize): u32 {
+    let p = ((base as usize) + off) as CPtr<u32>
+    *p
+}
+
+priv unsafe fn read_i64_raw(base: CPtr<u8>, off: usize): i64 {
+    let p = ((base as usize) + off) as CPtr<i64>
+    *p
+}
+
+priv unsafe fn read_u64_raw(base: CPtr<u8>, off: usize): u64 {
+    let p = ((base as usize) + off) as CPtr<u64>
+    *p
+}
+
+priv unsafe fn read_u128_raw(base: CPtr<u8>, off: usize): u128 {
+    let lo = read_u64_raw(base, off) as u128
+    let hi = read_u64_raw(base, off + 8) as u128
+    lo | (hi << 64)
+}
+
+priv unsafe fn read_wide_to_string(base: CPtr<u8>, off: usize, count: usize): String {
+    let mut tmp: List<u16> = .with_capacity(count)
+    let waddr = (base as usize) + off
+    for i in 0..count {
+        let wp = (waddr + i * 2) as CPtr<u16>
+        tmp.push(*wp)
+    }
+    encoding.from_utf16_lossy(tmp.as_slice())
+}
+
+priv unsafe fn read_wide_is_dot(base: CPtr<u8>, off: usize, count: usize): bool {
+    let dot: u16 = 46
+    let waddr = (base as usize) + off
+    if count == 1 {
+        let p0 = waddr as CPtr<u16>
+        *p0 == dot
+    } else if count == 2 {
+        let p0 = waddr as CPtr<u16>
+        let p1 = (waddr + 2) as CPtr<u16>
+        *p0 == dot && *p1 == dot
+    } else {
+        false
+    }
+}
+
+priv unsafe fn wide_ptr_to_string(ptr: CPtr<u16>): String {
+    let addr = ptr as usize
+    let mut len: usize = 0
+    loop {
+        let wp = (addr + len * 2) as CPtr<u16>
+        if *wp == 0 {
+            break
+        }
+        len += 1
+    }
+    let mut tmp: List<u16> = .with_capacity(len)
+    for i in 0..len {
+        let wp = (addr + i * 2) as CPtr<u16>
+        tmp.push(*wp)
+    }
+    encoding.from_utf16_lossy(tmp.as_slice())
+}
+
+priv fn join_path_str(parent: str, name: str): String {
+    if target.os == target.Os.Windows {
+        if parent.is_empty() {
+            name.to_string()
+        } else if parent.ends_with("\\") || parent.ends_with("/") {
+            "{parent}{name}"
+        } else {
+            "{parent}\\{name}"
+        }
+    } else {
+        if parent.is_empty() {
+            name.to_string()
+        } else if parent.ends_with("/") {
+            "{parent}{name}"
+        } else {
+            "{parent}/{name}"
+        }
+    }
+}
+
+priv fn invalid_handle_val(): usize {
+    let zero: usize = 0
+    let all_ones: usize = zero.wrapping_sub(1)
+    all_ones
+}
+
+// ---------------------------------------------------------------------------
+// Public progress, result, and observer types
+// ---------------------------------------------------------------------------
+
+/// Live counters shared between the scan threads and the UI.
+struct Progress {
+    files: AtomicU64,
+    dirs: AtomicU64,
+    bytes: AtomicU64,
+    errors: AtomicU64,
+    cancel: AtomicBool,
+    current: Mutex<String>,
+}
+
+Progress : Default {
+    fn default(): Progress {
+        Progress.new()
+    }
+}
+
+Progress {
+    fn new(): Progress {
+        Progress {
+            files: AtomicU64.new(0),
+            dirs: AtomicU64.new(0),
+            bytes: AtomicU64.new(0),
+            errors: AtomicU64.new(0),
+            cancel: AtomicBool.new(false),
+            current: Mutex<String>.new(String.new()),
+        }
+    }
+
+    fn cancelled(&self): bool {
+        self.cancel.load()
+    }
+}
+
+struct ScanResult {
+    tree: Tree,
+    elapsed: time.Duration,
+    cancelled: bool,
+    /// The tree was built from the NTFS MFT rather than a directory walk.
+    used_mft: bool,
+}
+
+/// Result of a scan that wrote into a caller-owned live tree.
+struct LiveScanResult {
+    elapsed: time.Duration,
+    cancelled: bool,
+    /// The tree was built from the NTFS MFT rather than a directory walk.
+    used_mft: bool,
+}
+
+/// One entry reported to a `ScanObserver`.
+struct ObservedEntry : Copy, Clone, Debug {
+    name: str,
+    /// Sizes, counts and flags. `ext` is not assigned yet during a scan; use
+    /// `model.extension_of` on `name` instead.
+    node: &Node,
+    /// The owning account, when the scan collects owners.
+    owner: Option<str>,
+}
+
+/// Receives entries while a scan runs, as soon as each one is final, so a
+/// caller can stream results instead of waiting for the whole tree.
+///
+/// Called from the scan threads, concurrently and in no particular order
+/// between folders. Within one folder, `entries` comes before `dir_done`, and
+/// a folder is always done after everything below it (the scan root last).
+/// Every entry is reported exactly once.
+interface ScanObserver requires Sync {
+    /// Entries of the folder `dir` that are final as soon as it is listed:
+    /// its files and the folders the scan does not enter (junctions, other
+    /// volumes). Folders it enters are reported by `dir_done`.
+    fn entries(&self, dir: &path.Path, entries: [ObservedEntry])
+
+    /// The folder at `path` and everything below it is complete; `node`
+    /// carries its totals.
+    fn dir_done(&self, path: &path.Path, node: &Node, owner: Option<str>)
+}
+
+/// No-op observer used for scans that do not stream entries.
+priv struct NoObserver : Copy, Clone {}
+
+NoObserver : ScanObserver {
+    fn entries(&self, _dir: &path.Path, _entries: [ObservedEntry]) {}
+    fn dir_done(&self, _path: &path.Path, _node: &Node, _owner: Option<str>) {}
+}
+
+// ---------------------------------------------------------------------------
+// Hard-link tracking
+// ---------------------------------------------------------------------------
+
+/// File IDs already seen during a scan. Hard links share their ID, so only
+/// the first link adds bytes to the tree; the rest are marked as duplicates.
+///
+/// The set is sharded so the parallel scan threads rarely contend. Entries are
+/// only inserted for files that can actually contribute bytes.
+struct LinkTracker {
+    shards: [Mutex<Set<u128>>; 16],
+}
+
+LinkTracker : Default {
+    fn default(): LinkTracker {
+        LinkTracker.new()
+    }
+}
+
+LinkTracker {
+    fn new(): LinkTracker {
+        LinkTracker {
+            shards: [
+                Mutex<Set<u128>>.new(Set<u128>.new()),
+                Mutex<Set<u128>>.new(Set<u128>.new()),
+                Mutex<Set<u128>>.new(Set<u128>.new()),
+                Mutex<Set<u128>>.new(Set<u128>.new()),
+                Mutex<Set<u128>>.new(Set<u128>.new()),
+                Mutex<Set<u128>>.new(Set<u128>.new()),
+                Mutex<Set<u128>>.new(Set<u128>.new()),
+                Mutex<Set<u128>>.new(Set<u128>.new()),
+                Mutex<Set<u128>>.new(Set<u128>.new()),
+                Mutex<Set<u128>>.new(Set<u128>.new()),
+                Mutex<Set<u128>>.new(Set<u128>.new()),
+                Mutex<Set<u128>>.new(Set<u128>.new()),
+                Mutex<Set<u128>>.new(Set<u128>.new()),
+                Mutex<Set<u128>>.new(Set<u128>.new()),
+                Mutex<Set<u128>>.new(Set<u128>.new()),
+                Mutex<Set<u128>>.new(Set<u128>.new()),
+            ],
+        }
+    }
+
+    /// `true` when `id` was seen before. A zero ID means "unknown" and is
+    /// never treated as a duplicate. IDs are 128-bit so ReFS file IDs (which
+    /// do not fit in 64 bits) stay unique; NTFS and Unix only use the low half.
+    fn is_duplicate(&self, id: u128): bool {
+        if id == 0 {
+            return false
+        }
+        let folded = (id as u64) ^ ((id >> 64) as u64)
+        let golden: u64 = 11400714819323198485
+        let shard = (folded.wrapping_mul(golden) >> 60) as usize
+        !self.shards[shard].lock(|s: &mut Set<u128>|: bool { s.insert(id) })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owner resolution
+// ---------------------------------------------------------------------------
+
+/// Resolves and interns the owning account of scanned entries.
+///
+/// Every arena of one scan gets a snapshot of the same table, so the `u16`
+/// owner indices stored with each block line up across top-level subtrees.
+/// Lookups are cached: a whole scan almost always sees a handful of accounts.
+struct OwnerCollector {
+    /// raw SID -> display name (Windows).
+    win_names: Mutex<Map<String, String>>,
+    /// uid -> user name (Unix).
+    unix_names: Mutex<Map<u32, String>>,
+    table: Mutex<OwnerTable>,
+}
+
+OwnerCollector {
+    priv fn new(): OwnerCollector {
+        OwnerCollector {
+            win_names: Mutex<Map<String, String>>.new(Map<String, String>.new()),
+            unix_names: Mutex<Map<u32, String>>.new(Map<u32, String>.new()),
+            table: Mutex<OwnerTable>.new(OwnerTable.new()),
+        }
+    }
+
+    /// The table as it stands now, for one finished arena.
+    priv fn snapshot(&self): OwnerTable {
+        self.table.lock(|t: &mut OwnerTable|: OwnerTable { (*t).clone() })
+    }
+
+    /// Intern a resolved display name in the owner table.
+    priv fn intern_display(&self, display: str): u16 {
+        self.table.lock(|t: &mut OwnerTable|: u16 { t.intern(display) })
+    }
+
+    /// The owner of the entry at `p`.
+    priv fn owner(&self, p: str, uid: u32): u16 {
+        if target.os == target.Os.Windows {
+            let Option.Some((sid, display)) = owner_of_path_win(p) else {
+                return NO_OWNER
+            }
+            let mut sid_slot: Option<String> = Option.Some(sid)
+            let mut disp_slot: Option<String> = Option.Some(display)
+            let resolved = self.win_names.lock(|m: &mut Map<String, String>|: String {
+                let Option.Some(k) = mem.take(&mut sid_slot) else {
+                    return String.new()
+                }
+                let Option.Some(d) = mem.take(&mut disp_slot) else {
+                    return String.new()
+                }
+                if let Option.Some(existing) = m.get(&k) {
+                    (*existing).clone()
+                } else {
+                    m.insert(k, d.clone())
+                    d
+                }
+            })
+            self.intern_display(resolved)
+        } else {
+            let max_u32: u32 = 4294967295
+            if uid == max_u32 {
+                return NO_OWNER
+            }
+            let resolved = self.unix_names.lock(|m: &mut Map<u32, String>|: String {
+                if let Option.Some(existing) = m.get(&uid) {
+                    (*existing).clone()
+                } else {
+                    let nm = uid.to_string()
+                    m.insert(uid, nm.clone())
+                    nm
+                }
+            })
+            self.intern_display(resolved)
+        }
+    }
+
+    /// The owner of the scanned root folder itself.
+    priv fn owner_of_root(&self, p: str): u16 {
+        if target.os == target.Os.Windows {
+            self.owner(p, 0)
+        } else {
+            let max_u32: u32 = 4294967295
+            self.owner(p, max_u32)
+        }
+    }
+}
+
+/// The raw SID (used as the cache key) and display name of a file's owner.
+/// The name is `DOMAIN\user`, or the raw SID when the account cannot be
+/// resolved (deleted accounts, unreachable domain controllers).
+priv fn owner_of_path_win(p: str): Option<(String, String)> {
+    if target.os != target.Os.Windows {
+        return Option.None
+    }
+    let wide = wide_z(p)
+    let mut sid_raw: usize = 0
+    let mut desc_raw: usize = 0
+    let status = unsafe {
+        let null_pp = 0 as CPtr<CPtr<CVoid>>
+        let mut sid: CPtr<CVoid> = 0 as CPtr<CVoid>
+        let mut desc: CPtr<CVoid> = 0 as CPtr<CVoid>
+        let st = GetNamedSecurityInfoW(
+            &wide[0] as CPtr<u16>,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut sid as CPtr<CPtr<CVoid>>,
+            null_pp,
+            null_pp,
+            null_pp,
+            &mut desc as CPtr<CPtr<CVoid>>,
+        )
+        sid_raw = sid as usize
+        desc_raw = desc as usize
+        st
+    }
+    if status != 0 || sid_raw == 0 {
+        if desc_raw != 0 {
+            let _ = unsafe { LocalFree(desc_raw as CPtr<CVoid>) }
+        }
+        return Option.None
+    }
+
+    let mut sid_string: Option<String> = Option.None
+    let converted = unsafe {
+        let mut raw_ptr: CPtr<u16> = 0 as CPtr<u16>
+        let ok = ConvertSidToStringSidW(sid_raw as CPtr<CVoid>, &mut raw_ptr as CPtr<CPtr<u16>>)
+        if ok != 0 && (raw_ptr as usize) != 0 {
+            let text = wide_ptr_to_string(raw_ptr)
+            let _ = LocalFree(raw_ptr as CPtr<CVoid>)
+            Option.Some(text)
+        } else {
+            Option.None
+        }
+    }
+    sid_string = converted
+
+    // Resolve the SID to `DOMAIN\user`; buffer sizes are in UTF-16 units.
+    let mut name: List<u16> = .with_capacity(256)
+    for _ in 0..256 {
+        name.push(0 as u16)
+    }
+    let mut domain: List<u16> = .with_capacity(256)
+    for _ in 0..256 {
+        domain.push(0 as u16)
+    }
+    let mut name_len: u32 = 256
+    let mut domain_len: u32 = 256
+    let mut pe_use: i32 = 0
+    let mut ok = unsafe {
+        let null_sys = 0 as CPtr<u16>
+        LookupAccountSidW(
+            null_sys,
+            sid_raw as CPtr<CVoid>,
+            &mut name[0] as CPtr<u16>,
+            &mut name_len as CPtr<u32>,
+            &mut domain[0] as CPtr<u16>,
+            &mut domain_len as CPtr<u32>,
+            &mut pe_use as CPtr<i32>,
+        )
+    }
+    if ok == 0 && (unsafe { GetLastError() }) == ERROR_INSUFFICIENT_BUFFER {
+        let want_n = name_len as usize
+        let want_d = domain_len as usize
+        while name.len() < want_n {
+            name.push(0 as u16)
+        }
+        while domain.len() < want_d {
+            domain.push(0 as u16)
+        }
+        name_len = name.len() as u32
+        domain_len = domain.len() as u32
+        ok = unsafe {
+            let null_sys = 0 as CPtr<u16>
+            LookupAccountSidW(
+                null_sys,
+                sid_raw as CPtr<CVoid>,
+                &mut name[0] as CPtr<u16>,
+                &mut name_len as CPtr<u32>,
+                &mut domain[0] as CPtr<u16>,
+                &mut domain_len as CPtr<u32>,
+                &mut pe_use as CPtr<i32>,
+            )
+        }
+    }
+    let resolved: Option<String> = if ok != 0 {
+        let user = encoding.from_utf16_lossy(name.as_slice()[0..(name_len as usize)])
+        let dom = encoding.from_utf16_lossy(domain.as_slice()[0..(domain_len as usize)])
+        if dom.is_empty() {
+            Option.Some(user)
+        } else {
+            Option.Some("{dom}\\{user}")
+        }
+    } else {
+        Option.None
+    }
+
+    let _ = unsafe { LocalFree(desc_raw as CPtr<CVoid>) }
+    let Option.Some(sid) = sid_string else {
+        return Option.None
+    }
+    let display = match resolved {
+        Option.Some(d) => d,
+        Option.None => sid.clone(),
+    }
+    Option.Some((sid, display))
+}
+
+// ---------------------------------------------------------------------------
+// Options, exclusions, and glob matching
+// ---------------------------------------------------------------------------
+
+/// What to scan and with how many threads. Built by the UI from the
+/// persisted settings; the scanner itself never reads global state.
+struct ScanOptions : Clone, Debug {
+    /// Folder/file names to skip. Each pattern is matched case-insensitively
+    /// against the entry's name (`*` and `?` wildcards), e.g. `$Recycle.Bin`.
+    /// The scan root itself is never excluded.
+    excluded_globs: List<String>,
+    /// Skip hidden and system entries (dot-files on Unix).
+    skip_hidden_system: bool,
+    /// Descend into junctions / symlinked folders.
+    follow_junctions: bool,
+    /// Descend into mount points on other volumes.
+    cross_volumes: bool,
+    /// Scan threads, or `None` for automatic (`cores * 2`, clamped 4..=64).
+    threads: Option<usize>,
+    /// Record the owning account of every entry.
+    collect_owners: bool,
+    /// Skip the Windows installation folder (`%SystemRoot%`).
+    skip_windows_dir: bool,
+    /// Build the tree from the NTFS Master File Table instead of walking.
+    use_mft: bool,
+    /// Measure NTFS alternate data streams (ADS) per folder.
+    count_streams: bool,
+}
+
+ScanOptions : Default {
+    fn default(): ScanOptions {
+        ScanOptions.new()
+    }
+}
+
+ScanOptions {
+    fn new(): ScanOptions {
+        ScanOptions {
+            excluded_globs: List<String>.new(),
+            skip_hidden_system: false,
+            follow_junctions: false,
+            cross_volumes: false,
+            threads: Option.None,
+            collect_owners: false,
+            skip_windows_dir: false,
+            use_mft: false,
+            count_streams: false,
+        }
+    }
+
+    /// `true` when the entry `name` matches one of the exclusion patterns.
+    fn is_excluded(&self, name: str): bool {
+        for p in self.excluded_globs.iter() {
+            if matches_glob(p.as_str(), name) {
+                return true
+            }
+        }
+        false
+    }
+}
+
+/// The Windows installation folder (`%SystemRoot%`), or `None` when it is
+/// unknown or the platform is not Windows.
+fn windows_dir(): Option<path.Path> {
+    if target.os != target.Os.Windows {
+        return Option.None
+    }
+    let vars = ["SystemRoot", "windir"]
+    for v in vars.iter() {
+        if let Option.Some(val) = env.get(v) {
+            let p = path.Path.new(val)
+            if p.is_absolute() {
+                return Option.Some(p)
+            }
+        }
+    }
+    Option.None
+}
+
+/// A folder skipped by its full path, split into the comparison key of its
+/// parent and its name so a listing only pays for a name check.
+struct ExcludedDir : Clone, Debug {
+    parent: String,
+    name: String,
+}
+
+ExcludedDir {
+    fn new(dir: &path.Path): Option<ExcludedDir> {
+        let Option.Some(name) = dir.file_name() else {
+            return Option.None
+        }
+        let Option.Some(parent) = dir.parent() else {
+            return Option.None
+        }
+        Option.Some(ExcludedDir {
+            parent: path_key(parent.as_str()),
+            name: name_key(name.as_str()),
+        })
+    }
+
+    /// `true` when the entry `name` listed in `parent` is this folder.
+    fn matches(&self, parent: str, name: str): bool {
+        let same_name = if target.os == target.Os.Windows {
+            self.name.bytes().eq_ignore_ascii_case(name.bytes())
+                || (!name.is_ascii() && name.to_lowercase() == self.name)
+        } else {
+            self.name == name
+        }
+        same_name && path_key(parent) == self.parent
+    }
+}
+
+priv fn name_key(name: str): String {
+    if target.os == target.Os.Windows {
+        name.to_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Comparison form of a folder path: one separator style, no trailing
+/// separator, case-insensitive on Windows, so `C:\`, `C:` and `c:/` agree.
+priv fn path_key(p: str): String {
+    if target.os == target.Os.Windows {
+        let replaced = p.replace("/", "\\").to_lowercase()
+        let stripped = if replaced.starts_with(r#"\\?\"#) { replaced[4..replaced.len()] } else { replaced.as_str() }
+        let mut end = stripped.len()
+        while end > 0 && stripped.as_bytes()[end - 1] == 92 {
+            end -= 1
+        }
+        stripped[0..end].to_string()
+    } else {
+        let mut end = p.len()
+        while end > 0 && p.as_bytes()[end - 1] == 47 {
+            end -= 1
+        }
+        if end == 0 {
+            String.from("/")
+        } else {
+            p[0..end].to_string()
+        }
+    }
+}
+
+/// Case-insensitive `*` / `?` wildcard match of `pattern` against `name`.
+fn matches_glob(pattern: str, name: str): bool {
+    let p_lower = pattern.to_lowercase()
+    let n_lower = name.to_lowercase()
+    let p: List<char> = p_lower.chars().to_list()
+    let n: List<char> = n_lower.chars().to_list()
+    let mut pi: usize = 0
+    let mut ni: usize = 0
+    let mut star: Option<usize> = Option.None
+    let mut mark: usize = 0
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
+            pi += 1
+            ni += 1
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Option.Some(pi)
+            pi += 1
+            mark = ni
+        } else if let Option.Some(s) = star {
+            pi = s + 1
+            mark += 1
+            ni = mark
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1
+    }
+    pi == p.len()
+}
+
+/// The folders `options` skips by full path.
+fn excluded_dirs(options: &ScanOptions): List<ExcludedDir> {
+    let mut dirs = List<ExcludedDir>.new()
+    if options.skip_windows_dir {
+        if let Option.Some(wd) = windows_dir() {
+            if let Option.Some(ed) = ExcludedDir.new(&wd) {
+                dirs.push(ed)
+            }
+        }
+    }
+    dirs
+}
+
+// ---------------------------------------------------------------------------
+// Volume info & Alternate Data Streams
+// ---------------------------------------------------------------------------
+
+/// The volume root (`C:\` or `\\server\share\`) for `p`.
+priv fn volume_root(p: str): String {
+    let mut s = p.to_string()
+    if s.starts_with(r#"\\?\UNC\"#) {
+        let rest = s[8..s.len()]
+        s = "\\\\{rest}"
+    } else if s.starts_with(r#"\\?\"#) {
+        let rest = s[4..s.len()]
+        if rest.starts_with("Volume{{") {
+            if let Option.Some(end) = rest.find_str("\\") {
+                return "\\\\?\\{rest[0..end]}\\"
+            }
+        }
+        s = rest.to_string()
+    }
+    if s.starts_with(r#"\\"#) {
+        let rest = s[2..s.len()]
+        let mut parts = rest.split("\\")
+        if let Option.Some(server) = parts.next() {
+            if let Option.Some(share) = parts.next() {
+                return "\\\\{server}\\{share}\\"
+            }
+        }
+    } else if s.len() >= 2 && s.as_bytes()[1] == 58 {
+        return "{s[0..2]}\\"
+    }
+    s
+}
+
+priv fn volume_key(p: str): Option<String> {
+    if target.os == target.Os.Windows {
+        Option.Some(volume_root(p))
+    } else {
+        Option.None
+    }
+}
+
+priv fn cluster_size(p: str): u64 {
+    if target.os != target.Os.Windows {
+        return 0
+    }
+    let root = volume_root(p)
+    let wide = wide_plain_z(root)
+    let mut sectors: u32 = 0
+    let mut bytes: u32 = 0
+    let ok = unsafe {
+        let null_u32 = 0 as CPtr<u32>
+        GetDiskFreeSpaceW(
+            &wide[0] as CPtr<u16>,
+            &mut sectors as CPtr<u32>,
+            &mut bytes as CPtr<u32>,
+            null_u32,
+            null_u32,
+        )
+    }
+    if ok == 0 {
+        0
+    } else {
+        (sectors as u64) * (bytes as u64)
+    }
+}
+
+/// `n` rounded up to a whole number of clusters (as-is when unknown).
+fn round_up(n: u64, cluster: u64): u64 {
+    if n == 0 || cluster == 0 {
+        n
+    } else {
+        ((n + cluster - 1) / cluster) * cluster
+    }
+}
+
+/// Total size of the alternate data streams of one file or folder.
+struct Streams : Copy, Clone, Default, Eq, Debug {
+    /// Logical bytes.
+    size: u64,
+    /// Allocated bytes, as the file system reports each stream's allocation.
+    disk_size: u64,
+}
+
+Streams {
+    fn new(): Streams {
+        Streams {
+            size: 0,
+            disk_size: 0,
+        }
+    }
+
+    fn is_empty(&self): bool {
+        self.size == 0 && self.disk_size == 0
+    }
+
+    fn add(&mut self, other: Streams) {
+        self.size += other.size
+        self.disk_size += other.disk_size
+    }
+}
+
+/// `true` for a named data stream that is the file's real content rather
+/// than extra data attached to it (`WofCompressedData`).
+fn is_content_stream(name: str): bool {
+    name.bytes().eq_ignore_ascii_case("WofCompressedData".bytes())
+}
+
+priv fn has_named_streams(p: str): bool {
+    if target.os != target.Os.Windows {
+        return false
+    }
+    let root = volume_root(p)
+    let wide = wide_plain_z(root)
+    let mut flags: u32 = 0
+    let ok = unsafe {
+        let null_w = 0 as CPtr<u16>
+        let null_u32 = 0 as CPtr<u32>
+        GetVolumeInformationW(
+            &wide[0] as CPtr<u16>,
+            null_w,
+            0,
+            null_u32,
+            null_u32,
+            &mut flags as CPtr<u32>,
+            null_w,
+            0,
+        )
+    }
+    ok != 0 && (flags & FILE_NAMED_STREAMS) != 0
+}
+
+/// The alternate data streams of the file or folder at `p`: every named
+/// `$DATA` stream except `WofCompressedData`. Empty when unavailable.
+fn named_streams(p: &path.Path): Streams {
+    if target.os != target.Os.Windows {
+        return Streams.new()
+    }
+    named_streams_win(p.as_str())
+}
+
+priv fn named_streams_win(p: str): Streams {
+    let wide = wide_z(p)
+    let bad = invalid_handle_val()
+    let handle_raw = unsafe {
+        let null_sec = 0 as CPtr<CVoid>
+        let h = CreateFileW(
+            &wide[0] as CPtr<u16>,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null_sec,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_sec,
+        )
+        h as usize
+    }
+    if handle_raw == bad {
+        return Streams.new()
+    }
+
+    // 1 KiB holds the usual one or two streams; grow only for long lists.
+    let mut buf: List<u64> = .with_capacity(128)
+    for _ in 0..128 {
+        buf.push(0 as u64)
+    }
+    let max_bytes: usize = 4194304
+    let mut ok = false
+    loop {
+        let bytes = buf.len() * 8
+        let rc = unsafe {
+            GetFileInformationByHandleEx(
+                handle_raw as CPtr<CVoid>,
+                FILE_STREAM_INFO_CLASS,
+                &mut buf[0] as CPtr<u64> as CPtr<CVoid>,
+                bytes as u32,
+            )
+        }
+        if rc != 0 {
+            ok = true
+            break
+        }
+        let code = unsafe { GetLastError() }
+        if code != ERROR_MORE_DATA || bytes >= max_bytes {
+            break
+        }
+        let add = buf.len() * 3
+        for _ in 0..add {
+            buf.push(0 as u64)
+        }
+    }
+    let _ = unsafe { CloseHandle(handle_raw as CPtr<CVoid>) }
+    let mut out = Streams.new()
+    if !ok {
+        return out
+    }
+    let buf_bytes = buf.len() * 8
+    // FILE_STREAM_INFO:
+    //   0: NextEntryOffset (u32)
+    //   4: StreamNameLength (u32)
+    //   8: StreamSize (i64)
+    //  16: StreamAllocationSize (i64)
+    //  24: StreamName (WCHAR[...])
+    let name_at: usize = 24
+    let mut offset: usize = 0
+    while offset + name_at <= buf_bytes {
+        let next = unsafe { read_u32_raw(&buf[0] as CPtr<u64> as CPtr<u8>, offset) } as usize
+        let name_byte_len = unsafe { read_u32_raw(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 4) } as usize
+        let stream_size_raw = unsafe { read_i64_raw(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 8) }
+        let stream_alloc_raw = unsafe { read_i64_raw(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 16) }
+        let avail_u16 = (buf_bytes - offset - name_at) / 2
+        let want_u16 = name_byte_len / 2
+        let count = if want_u16 < avail_u16 { want_u16 } else { avail_u16 }
+        let name = unsafe { read_wide_to_string(&buf[0] as CPtr<u64> as CPtr<u8>, offset + name_at, count) }
+        if name.starts_with(":") && name.ends_with(":$DATA") && name.len() > 7 {
+            let stream = name[1..(name.len() - 6)]
+            if !stream.is_empty() && !is_content_stream(stream) {
+                let sz = if stream_size_raw > 0 { stream_size_raw as u64 } else { 0 }
+                let al = if stream_alloc_raw > 0 { stream_alloc_raw as u64 } else { 0 }
+                out.add(Streams { size: sz, disk_size: al })
+            }
+        }
+        if next == 0 {
+            break
+        }
+        offset += next
+    }
+    out
+}
+
+priv fn compressed_size(p: str): Option<u64> {
+    if target.os != target.Os.Windows {
+        return Option.None
+    }
+    let wide = wide_z(p)
+    let mut high: u32 = 0
+    let low = unsafe { GetCompressedFileSizeW(&wide[0] as CPtr<u16>, &mut high as CPtr<u32>) }
+    if low == INVALID_FILE_SIZE {
+        let err = unsafe { GetLastError() }
+        if err != 0 {
+            return Option.None
+        }
+    }
+    Option.Some(((high as u64) << 32) | (low as u64))
+}
+
+/// Facts about one volume that do not change during a scan.
+struct Volume {
+    cluster: u64,
+    by_id: AtomicBool,
+    streams: bool,
+}
+
+Volume {
+    priv fn for_path(p: str): Volume {
+        if target.os == target.Os.Windows {
+            Volume {
+                cluster: cluster_size(p),
+                by_id: AtomicBool.new(true),
+                streams: has_named_streams(p),
+            }
+        } else {
+            Volume {
+                cluster: 0,
+                by_id: AtomicBool.new(false),
+                streams: false,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scan context
+// ---------------------------------------------------------------------------
+
+struct ScanContext {
+    options: ScanOptions,
+    visited: Mutex<Set<String>>,
+    root_volume: Option<String>,
+    root_info: Shared<Volume>,
+    volumes: Mutex<Map<String, Shared<Volume>>>,
+    owners: Option<Shared<OwnerCollector>>,
+    excluded_dirs: List<ExcludedDir>,
+}
+
+ScanContext {
+    priv fn for_scan(root: &path.Path, options: &ScanOptions): ScanContext {
+        let mut visited_set = Set<String>.new()
+        let resolved_str = match fs.canonicalize(root.as_str()) {
+            Result.Ok(c) => {
+                visited_set.insert(c.clone())
+                c
+            }
+            Result.Err(_) => root.as_str().to_string(),
+        }
+        let root_vol = volume_key(resolved_str)
+        let root_info = Shared.new(Volume.for_path(resolved_str))
+        let owners = if options.collect_owners { Option.Some(Shared.new(OwnerCollector.new())) } else { Option.None }
+        ScanContext {
+            options: (*options).clone(),
+            visited: Mutex<Set<String>>.new(visited_set),
+            root_volume: root_vol,
+            root_info: root_info,
+            volumes: Mutex<Map<String, Shared<Volume>>>.new(Map<String, Shared<Volume>>.new()),
+            owners: owners,
+            excluded_dirs: excluded_dirs(options),
+        }
+    }
+
+    priv fn owner_for(&self, p: str, name: str, uid: u32): u16 {
+        let owners_opt = self.owners.clone()
+        match owners_opt {
+            Option.Some(col) => {
+                if target.os == target.Os.Windows {
+                    col.get().owner(join_path_str(p, name), uid)
+                } else {
+                    col.get().owner("", uid)
+                }
+            }
+            Option.None => NO_OWNER,
+        }
+    }
+
+    priv fn is_excluded_dir(&self, parent: str, name: str): bool {
+        for d in self.excluded_dirs.iter() {
+            if d.matches(parent, name) {
+                return true
+            }
+        }
+        false
+    }
+
+    priv fn volume_info(&self, p: str): Shared<Volume> {
+        let Option.Some(key) = volume_key(p) else {
+            return self.root_info.clone()
+        }
+        let rv_copy = self.root_volume.clone()
+        if let Option.Some(rv) = rv_copy {
+            if rv == key {
+                return self.root_info.clone()
+            }
+        }
+        let mut key_slot: Option<String> = Option.Some(key)
+        self.volumes.lock(|m: &mut Map<String, Shared<Volume>>|: Shared<Volume> {
+            let Option.Some(k) = mem.take(&mut key_slot) else {
+                return self.root_info.clone()
+            }
+            if let Option.Some(existing) = m.get(&k) {
+                (*existing).clone()
+            } else {
+                let v = Shared.new(Volume.for_path(p))
+                m.insert(k, v.clone())
+                v
+            }
+        })
+    }
+
+    priv fn same_volume(&self, p: str): bool {
+        let rv = self.root_volume.clone()
+        match (rv, volume_key(p)) {
+            (Option.Some(a), Option.Some(b)) => a == b,
+            _ => true,
+        }
+    }
+
+    priv fn follow_dir(&self, parent: str, name: str): Option<Shared<Volume>> {
+        let child = join_path_str(parent, name)
+        let canonical = match fs.canonicalize(child) {
+            Result.Ok(c) => c,
+            Result.Err(_) => return Option.None,
+        }
+        let is_dir = match fs.metadata(canonical) {
+            Result.Ok(m) => m.is_dir(),
+            Result.Err(_) => false,
+        }
+        if !is_dir {
+            return Option.None
+        }
+        if !self.options.cross_volumes && !self.same_volume(canonical) {
+            return Option.None
+        }
+        let vol = self.volume_info(canonical)
+        let mut can_slot: Option<String> = Option.Some(canonical)
+        let inserted = self.visited.lock(|s: &mut Set<String>|: bool {
+            match mem.take(&mut can_slot) {
+                Option.Some(c) => s.insert(c),
+                Option.None => false,
+            }
+        })
+        if inserted {
+            Option.Some(vol)
+        } else {
+            Option.None
+        }
+    }
+
+    priv fn report_listed<O: ScanObserver>(&self, dir_str: str, node: &DirBuilder, observer: &O) {
+        let count = node.entry_count()
+        if count == 0 {
+            return
+        }
+        let dir_path = path.Path.new(dir_str)
+        let owners_opt = self.owners.clone()
+        match owners_opt {
+            Option.Some(col) => {
+                let table = col.get().snapshot()
+                let mut entries: List<ObservedEntry> = .with_capacity(count)
+                for i in 0..count {
+                    let (nm, nd, owner_idx) = node.entry_at(i)
+                    entries.push(ObservedEntry {
+                        name: nm,
+                        node: nd,
+                        owner: table.name(owner_idx),
+                    })
+                }
+                observer.entries(&dir_path, entries.as_slice())
+            }
+            Option.None => {
+                let mut entries: List<ObservedEntry> = .with_capacity(count)
+                for i in 0..count {
+                    let (nm, nd, _) = node.entry_at(i)
+                    entries.push(ObservedEntry {
+                        name: nm,
+                        node: nd,
+                        owner: Option.None,
+                    })
+                }
+                observer.entries(&dir_path, entries.as_slice())
+            }
+        }
+    }
+
+    priv fn report_done<O: ScanObserver>(&self, dir_str: str, node: &Node, owner: u16, observer: &O) {
+        let dir_path = path.Path.new(dir_str)
+        let owners_opt = self.owners.clone()
+        match owners_opt {
+            Option.Some(col) => {
+                let table = col.get().snapshot()
+                observer.dir_done(&dir_path, node, table.name(owner))
+            }
+            Option.None => { observer.dir_done(&dir_path, node, Option.None) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thread count
+// ---------------------------------------------------------------------------
+
+/// How many threads the automatic pool uses (also the `threads` default).
+fn default_thread_count(): usize {
+    let cores = thread.available_parallelism()
+    let doubled = cores * 2
+    if doubled < 4 {
+        4
+    } else if doubled > 64 {
+        64
+    } else {
+        doubled
+    }
+}
+
+priv fn effective_thread_count(opt: Option<usize>): usize {
+    match opt {
+        Option.Some(n) => {
+            if n < 1 {
+                1
+            } else if n > 64 {
+                64
+            } else {
+                n
+            }
+        }
+        Option.None => default_thread_count(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Directory entries & listing (Win32 batched + fallback + Unix fallback)
+// ---------------------------------------------------------------------------
+
+priv enum Entry {
+    File {
+        name: String,
+        size: u64,
+        disk_size: u64,
+        modified: i64,
+        file_id: u128,
+        hidden: bool,
+        cloud: bool,
+        uid: u32,
+    },
+    Dir {
+        name: String,
+        modified: i64,
+        hidden: bool,
+        uid: u32,
+    },
+    Link {
+        name: String,
+        modified: i64,
+        hidden: bool,
+        uid: u32,
+    },
+}
+
+priv enum ById {
+    Listed,
+    Unsupported,
+    Failed,
+}
+
+/// Reusable per-worker listing buffer (avoids allocating 128 KiB per folder).
+priv struct ListScratch {
+    buf: List<u64>,
+}
+
+ListScratch {
+    priv fn new(): ListScratch {
+        ListScratch { buf: List<u64>.new() }
+    }
+
+    priv fn ensure_buf(&mut self) {
+        if self.buf.len() < LIST_BUF_WORDS {
+            let need = LIST_BUF_WORDS - self.buf.len()
+            self.buf.reserve(need)
+            for _ in 0..need {
+                self.buf.push(0 as u64)
+            }
+        }
+    }
+}
+
+priv fn list_dir<F: FnMut(Entry)>(p: str, volume: &Volume, scratch: &mut ListScratch, f: F): bool {
+    let mut cb = f
+    if target.os == target.Os.Windows {
+        if volume.by_id.load() {
+            match list_dir_by_id(p, volume.cluster, scratch, &mut cb) {
+                ById.Listed => return true,
+                ById.Unsupported => volume.by_id.store(false),
+                ById.Failed => {}
+            }
+        }
+        list_dir_find(p, volume.cluster, &mut cb)
+    } else {
+        list_dir_unix(p, &mut cb)
+    }
+}
+
+priv fn list_dir_by_id<F: FnMut(Entry)>(p: str, cluster: u64, scratch: &mut ListScratch, cb: &mut F): ById {
+    let wide = wide_z(p)
+    let bad = invalid_handle_val()
+    let handle_raw = unsafe {
+        let null_sec = 0 as CPtr<CVoid>
+        let h = CreateFileW(
+            &wide[0] as CPtr<u16>,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null_sec,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            null_sec,
+        )
+        h as usize
+    }
+    if handle_raw == bad {
+        return ById.Failed
+    }
+    scratch.ensure_buf()
+    let result = read_by_id(handle_raw, &mut scratch.buf, p, cluster, cb)
+    let _ = unsafe { CloseHandle(handle_raw as CPtr<CVoid>) }
+    result
+}
+
+priv fn read_by_id<F: FnMut(Entry)>(
+    handle_raw: usize,
+    buf: &mut List<u64>,
+    p: str,
+    cluster: u64,
+    cb: &mut F,
+): ById {
+    // FILE_ID_EXTD_DIR_INFO field offsets (x64 & x86 Windows):
+    //   0: NextEntryOffset (u32)
+    //   4: FileIndex (u32)
+    //   8: CreationTime (i64)
+    //  16: LastAccessTime (i64)
+    //  24: LastWriteTime (i64)
+    //  32: ChangeTime (i64)
+    //  40: EndOfFile (i64)
+    //  48: AllocationSize (i64)
+    //  56: FileAttributes (u32)
+    //  60: FileNameLength (u32)
+    //  64: EaSize (u32)
+    //  68: ReparsePointTag (u32)
+    //  72: FileId (16 bytes)
+    //  88: FileName (WCHAR[...])
+    let buf_bytes = buf.len() * 8
+    let mut restart = true
+    let zero_128: u128 = 0
+    let max_u128: u128 = zero_128.wrapping_sub(1)
+    loop {
+        let class = if restart { FILE_ID_EXTD_DIR_RESTART_INFO_CLASS } else { FILE_ID_EXTD_DIR_INFO_CLASS }
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle_raw as CPtr<CVoid>,
+                class,
+                &mut buf[0] as CPtr<u64> as CPtr<CVoid>,
+                buf_bytes as u32,
+            )
+        }
+        if ok == 0 {
+            let code = unsafe { GetLastError() }
+            if code == ERROR_NO_MORE_FILES {
+                return ById.Listed
+            }
+            if !restart {
+                return ById.Listed
+            }
+            if code == ERROR_INVALID_PARAMETER
+                || code == ERROR_INVALID_LEVEL
+                || code == ERROR_NOT_SUPPORTED
+                || code == ERROR_INVALID_FUNCTION {
+                return ById.Unsupported
+            }
+            return ById.Failed
+        }
+        restart = false
+
+        let mut offset: usize = 0
+        loop {
+            let next = unsafe { read_u32_raw(&buf[0] as CPtr<u64> as CPtr<u8>, offset) } as usize
+            let name_bytes = unsafe { read_u32_raw(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 60) } as usize
+            let name_units = name_bytes / 2
+            let is_dot = unsafe { read_wide_is_dot(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 88, name_units) }
+            if !is_dot {
+                let name = unsafe { read_wide_to_string(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 88, name_units) }
+                let last_write = unsafe { read_i64_raw(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 24) }
+                let modified = filetime_i64_to_unix(last_write)
+                let attrs = unsafe { read_u32_raw(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 56) }
+                let hidden = (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0
+                if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                        cb(Entry.Link {
+                            name: name,
+                            modified: modified,
+                            hidden: hidden,
+                            uid: 0,
+                        })
+                    } else {
+                        cb(Entry.Dir {
+                            name: name,
+                            modified: modified,
+                            hidden: hidden,
+                            uid: 0,
+                        })
+                    }
+                } else {
+                    let eof = unsafe { read_i64_raw(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 40) }
+                    let alloc_raw = unsafe { read_i64_raw(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 48) }
+                    let size: u64 = if eof > 0 { eof as u64 } else { 0 }
+                    let alloc: u64 = if alloc_raw > 0 { alloc_raw as u64 } else { 0 }
+                    let special =
+                        (
+                            attrs &
+                                (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_REPARSE_POINT)
+                        ) !=
+                            0
+                        || (alloc == 0 && size > 0)
+                    let cloud = (attrs & CLOUD_RECALL_ATTRIBUTES) != 0
+                    let disk_size: u64 = if cloud {
+                        alloc
+                    } else if special {
+                        if alloc > 0 {
+                            alloc
+                        } else if size == 0 {
+                            0
+                        } else {
+                            let full = join_path_str(p, name)
+                            match compressed_size(full) {
+                                Option.Some(s) => s,
+                                Option.None => round_up(size, cluster),
+                            }
+                        }
+                    } else {
+                        round_up(size, cluster)
+                    }
+                    let raw_id = unsafe { read_u128_raw(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 72) }
+                    let file_id = if raw_id == max_u128 { 0 as u128 } else { raw_id }
+                    cb(Entry.File {
+                        name: name,
+                        size: size,
+                        disk_size: disk_size,
+                        modified: modified,
+                        file_id: file_id,
+                        hidden: hidden,
+                        cloud: cloud,
+                        uid: 0,
+                    })
+                }
+            }
+            if next == 0 || offset + next >= buf_bytes {
+                break
+            }
+            offset += next
+        }
+    }
+}
+
+priv fn list_dir_find<F: FnMut(Entry)>(p: str, cluster: u64, cb: &mut F): bool {
+    let mut wide = wide_extended(p)
+    let bs: u16 = 92
+    let star: u16 = 42
+    if wide.is_empty() || wide[wide.len() - 1] != bs {
+        wide.push(bs)
+    }
+    wide.push(star)
+    wide.push(0 as u16)
+
+    let zero_ft = FileTimeWin { dw_low_date_time: 0, dw_high_date_time: 0 }
+    let mut data = Win32FindDataW {
+        dw_file_attributes: 0,
+        ft_creation_time: zero_ft,
+        ft_last_access_time: zero_ft,
+        ft_last_write_time: zero_ft,
+        n_file_size_high: 0,
+        n_file_size_low: 0,
+        dw_reserved0: 0,
+        dw_reserved1: 0,
+        c_file_name: [0 as u16; 260],
+        c_alternate_file_name: [0 as u16; 14],
+    }
+    let bad = invalid_handle_val()
+    let handle_raw = unsafe {
+        let null_filter = 0 as CPtr<CVoid>
+        let h = FindFirstFileExW(
+            &wide[0] as CPtr<u16>,
+            FIND_EX_INFO_BASIC,
+            &mut data as CPtr<Win32FindDataW> as CPtr<CVoid>,
+            FIND_EX_SEARCH_NAME_MATCH,
+            null_filter,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+        h as usize
+    }
+    if handle_raw == bad {
+        return false
+    }
+    loop {
+        let mut len: usize = 260
+        for i in 0..(260 as usize) {
+            if data.c_file_name[i] == 0 {
+                len = i
+                break
+            }
+        }
+        let name_w = data.c_file_name[0..len]
+        if !is_dot_wide(name_w) {
+            let name = encoding.from_utf16_lossy(name_w)
+            let ft_u64 =
+                ((data.ft_last_write_time.dw_high_date_time as u64) << 32) |
+                (data.ft_last_write_time.dw_low_date_time as u64)
+            let modified = filetime_i64_to_unix(ft_u64 as i64)
+            let attrs = data.dw_file_attributes
+            let hidden = (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    cb(Entry.Link {
+                        name: name,
+                        modified: modified,
+                        hidden: hidden,
+                        uid: 0,
+                    })
+                } else {
+                    cb(Entry.Dir {
+                        name: name,
+                        modified: modified,
+                        hidden: hidden,
+                        uid: 0,
+                    })
+                }
+            } else {
+                let size: u64 = ((data.n_file_size_high as u64) << 32) | (data.n_file_size_low as u64)
+                let cloud = (attrs & CLOUD_RECALL_ATTRIBUTES) != 0
+                let disk_size: u64 = if cloud {
+                    0
+                } else if (
+                    attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_REPARSE_POINT)
+                ) !=
+                    0 {
+                    let full = join_path_str(p, name)
+                    match compressed_size(full) {
+                        Option.Some(s) => s,
+                        Option.None => round_up(size, cluster),
+                    }
+                } else {
+                    round_up(size, cluster)
+                }
+                cb(Entry.File {
+                    name: name,
+                    size: size,
+                    disk_size: disk_size,
+                    modified: modified,
+                    file_id: 0,
+                    hidden: hidden,
+                    cloud: cloud,
+                    uid: 0,
+                })
+            }
+        }
+        let more = unsafe { FindNextFileW(handle_raw as CPtr<CVoid>, &mut data as CPtr<Win32FindDataW> as CPtr<CVoid>) }
+        if more == 0 {
+            break
+        }
+    }
+    let _ = unsafe { FindClose(handle_raw as CPtr<CVoid>) }
+    true
+}
+
+priv fn list_dir_unix<F: FnMut(Entry)>(p: str, cb: &mut F): bool {
+    let mut rd = match fs.read_dir_entries(p) {
+        Result.Ok(r) => r,
+        Result.Err(_) => return false,
+    }
+    loop {
+        let batch = rd.next_batch(256)
+        if batch.is_empty() {
+            break
+        }
+        for res in batch.into_iter() {
+            let Result.Ok(entry) = res else {
+                continue
+            }
+            let is_link = entry.is_symlink()
+            let is_dir = entry.is_dir()
+            let full = entry.path
+            let nm = match path.Path.new(full).file_name() {
+                Option.Some(n) => n,
+                Option.None => continue,
+            }
+            let hidden = nm.starts_with(".")
+            let max_u32: u32 = 4294967295
+            if is_link {
+                cb(Entry.Link {
+                    name: nm,
+                    modified: 0,
+                    hidden: hidden,
+                    uid: max_u32,
+                })
+            } else if is_dir {
+                cb(Entry.Dir {
+                    name: nm,
+                    modified: 0,
+                    hidden: hidden,
+                    uid: max_u32,
+                })
+            } else {
+                let sz = file_size_unix(full)
+                cb(Entry.File {
+                    name: nm,
+                    size: sz,
+                    disk_size: sz,
+                    modified: 0,
+                    file_id: 0,
+                    hidden: hidden,
+                    cloud: false,
+                    uid: max_u32,
+                })
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Directory listing & parallel OS-thread worker-pool walker
+// ---------------------------------------------------------------------------
+
+priv struct Subdir {
+    name: String,
+    modified: i64,
+    volume: Option<Shared<Volume>>,
+    owner: u16,
+}
+
+priv struct Listing {
+    node: DirBuilder,
+    subdirs: List<Subdir>,
+}
+
+priv fn list_one(
+    p: str,
+    modified: i64,
+    progress: &Progress,
+    links: &LinkTracker,
+    ctx: &ScanContext,
+    volume: &Volume,
+    scratch: &mut ListScratch,
+): Listing {
+    let mut node = DirBuilder.new(modified)
+    let _ = progress.current.try_lock(|cur: &mut String| {
+        cur.clear()
+        cur.push_str(p)
+    })
+
+    let mut subdirs: List<Subdir> = .new()
+    let mut files: u64 = 0
+    let mut bytes: u64 = 0
+    let count_streams = ctx.options.count_streams && volume.streams
+    let mut streams = if count_streams { named_streams_win(p) } else { Streams.new() }
+    let skip_hidden = ctx.options.skip_hidden_system
+    let collect_owners = ctx.options.collect_owners
+    let follow_junctions = ctx.options.follow_junctions
+    let cross_volumes = ctx.options.cross_volumes
+    let is_win = target.os == target.Os.Windows
+
+    let ok = list_dir(p, volume, scratch, |entry: Entry| {
+        match entry {
+            Entry.File { name, size, disk_size, modified, file_id, hidden, cloud, uid } => {
+                if hidden && skip_hidden {
+                    return
+                }
+                if ctx.options.is_excluded(name) {
+                    return
+                }
+                files += 1
+                bytes += size
+                let owner = if collect_owners { ctx.owner_for(p, name, uid) } else { NO_OWNER }
+                let own_streams = if count_streams && !cloud {
+                    named_streams_win(join_path_str(p, name))
+                } else {
+                    Streams.new()
+                }
+                if (size > 0 || !own_streams.is_empty()) && links.is_duplicate(file_id) {
+                    node.add_hard_link_owned(name, modified, owner)
+                } else {
+                    streams.add(own_streams)
+                    if cloud {
+                        node.add_cloud_file_owned(name, size, disk_size, modified, owner)
+                    } else {
+                        node.add_file_owned(name, size, disk_size, modified, owner)
+                    }
+                }
+            }
+            Entry.Dir { name, modified, hidden, uid } => {
+                if hidden && skip_hidden {
+                    return
+                }
+                if ctx.options.is_excluded(name) || ctx.is_excluded_dir(p, name) {
+                    return
+                }
+                let owner = if collect_owners { ctx.owner_for(p, name, uid) } else { NO_OWNER }
+                if !is_win && !cross_volumes && !ctx.same_volume(join_path_str(p, name)) {
+                    node.add_empty_dir_owned(name, modified, owner)
+                } else {
+                    subdirs.push(Subdir {
+                        name: name,
+                        modified: modified,
+                        volume: Option.None,
+                        owner: owner,
+                    })
+                }
+            }
+            Entry.Link { name, modified, hidden, uid } => {
+                if hidden && skip_hidden {
+                    return
+                }
+                if ctx.options.is_excluded(name) || ctx.is_excluded_dir(p, name) {
+                    return
+                }
+                let owner = if collect_owners { ctx.owner_for(p, name, uid) } else { NO_OWNER }
+                let target_vol = if follow_junctions { ctx.follow_dir(p, name) } else { Option.None }
+                match target_vol {
+                    Option.Some(vol) => subdirs.push(Subdir {
+                        name: name,
+                        modified: modified,
+                        volume: Option.Some(vol),
+                        owner: owner,
+                    }),
+                    Option.None => node.add_empty_dir_owned(name, modified, owner),
+                }
+            }
+        }
+    })
+    if !ok {
+        node.set_error()
+        let _ = progress.errors.fetch_add(1)
+    }
+    node.add_streams(streams.size, streams.disk_size)
+    let _ = progress.files.fetch_add(files)
+    let _ = progress.bytes.fetch_add(bytes + streams.size)
+    let _ = progress.dirs.fetch_add(subdirs.len() as u64)
+    Listing { node: node, subdirs: subdirs }
+}
+
+/// Slot for an in-progress directory in the bottom-up parallel walker.
+priv struct DirSlot {
+    parent: Option<usize>,
+    dir_path: String,
+    name: String,
+    owner: u16,
+    builder: Option<DirBuilder>,
+    pending: usize,
+    /// Workers listing its sub-folders right now.
+    busy: usize,
+    done_children: List<(String, Node, u16)>,
+}
+
+priv struct DirTask {
+    /// Which of the scan's roots it is below, and so which arena it ends up in.
+    root: usize,
+    dir_id: usize,
+    parent: Option<usize>,
+    dir_path: String,
+    name: String,
+    modified: i64,
+    owner: u16,
+    volume: Shared<Volume>,
+}
+
+priv struct WorkState {
+    /// One queue per worker, the newest folder last. NTFS makes threads that open neighbouring
+    /// folders wait for each other, so every worker stays in its own part of the tree.
+    queues: List<List<DirTask>>,
+    slots: List<DirSlot>,
+    in_flight: usize,
+    done: bool,
+}
+
+WorkState {
+    /// The next folder for a worker: the newest one of its own queue. When that is empty it takes
+    /// over the older half of the queue whose oldest folder has the fewest workers beside it.
+    priv fn take(&mut self, worker: usize): Option<DirTask> {
+        if self.queues[worker].is_empty() {
+            let mut from = worker
+            let mut least: usize = 0
+            for i in 0..self.queues.len() {
+                if self.queues[i].is_empty() {
+                    continue
+                }
+                let crowd = match self.queues[i][0].parent {
+                    Option.Some(p) => self.slots[p].busy,
+                    Option.None => 0,
+                }
+                if from == worker || crowd < least {
+                    from = i
+                    least = crowd
+                }
+            }
+            if from == worker {
+                return Option.None
+            }
+            let half = (self.queues[from].len() + 1) / 2
+            let newer = self.queues[from].split_off(half)
+            self.queues[worker] = mem.replace(&mut self.queues[from], newer)
+        }
+        let task = self.queues[worker].pop() orelse return Option.None
+        self.enter(task.parent)
+        Option.Some(task)
+    }
+
+    priv fn enter(&mut self, parent: Option<usize>) {
+        if let Option.Some(p) = parent {
+            self.slots[p].busy += 1
+        }
+    }
+
+    priv fn leave(&mut self, parent: Option<usize>) {
+        if let Option.Some(p) = parent {
+            self.slots[p].busy -= 1
+        }
+    }
+}
+
+/// A folder to scan with everything below it.
+priv struct ScanRoot {
+    path: String,
+    modified: i64,
+    owner: u16,
+    volume: Shared<Volume>,
+}
+
+/// Scan `root_path` into `arena`.
+priv fn scan_dir_parallel<O: ScanObserver>(
+    root_path: str,
+    modified: i64,
+    root_owner: u16,
+    progress: &Progress,
+    links: &LinkTracker,
+    arena: &Mutex<Arena>,
+    ctx: &ScanContext,
+    root_volume: &Shared<Volume>,
+    observer: Option<&O>,
+): Node {
+    let found = Mutex<Option<Node>>.new(Option.None)
+    let roots = List.from([
+        ScanRoot {
+            path: root_path.to_string(),
+            modified: modified,
+            owner: root_owner,
+            volume: (*root_volume).clone(),
+        },
+    ])
+    let arenas = List.from([arena])
+    scan_roots(roots, arenas.as_slice(), progress, links, ctx, observer, |_root: usize, node: Node| {
+        found.lock(|f: &mut Option<Node>| { *f = Option.Some(node) })
+    })
+    match found.into_inner() {
+        Option.Some(n) => n,
+        Option.None => DirBuilder.new(modified).commit_shared(arena),
+    }
+}
+
+/// Scan some folders on one OS-thread pool with work stealing and bottom-up arena commits (zero
+/// recursion, zero task-scheduler round trips). Each has its own arena, and `finished` gets its
+/// index and node, on a scan thread, as soon as it is complete.
+priv fn scan_roots<O: ScanObserver, D: Fn(usize, Node) + Sync>(
+    roots: List<ScanRoot>,
+    arenas: [&Mutex<Arena>],
+    progress: &Progress,
+    links: &LinkTracker,
+    ctx: &ScanContext,
+    observer: Option<&O>,
+    finished: D,
+) {
+    let n_threads = effective_thread_count(ctx.options.threads).max(1)
+    let count = roots.len()
+    let mut slots: List<DirSlot> = .new()
+    let mut queues: List<List<DirTask>> = .new()
+    for _ in 0..n_threads {
+        queues.push(List<DirTask>.new())
+    }
+    for (i, root) in roots.into_iter().enumerate() {
+        slots.push(DirSlot {
+            parent: Option.None,
+            dir_path: root.path.clone(),
+            name: String.new(),
+            owner: root.owner,
+            builder: Option.None,
+            pending: 0,
+            busy: 0,
+            done_children: List<(String, Node, u16)>.new(),
+        })
+        let task = DirTask {
+            root: i,
+            dir_id: i,
+            parent: Option.None,
+            dir_path: root.path,
+            name: String.new(),
+            modified: root.modified,
+            owner: root.owner,
+            volume: root.volume,
+        }
+        queues[i % n_threads].push(task)
+    }
+    let state = Mutex<WorkState>.new(WorkState {
+        queues: queues,
+        slots: slots,
+        in_flight: count,
+        done: false,
+    })
+    let cond = Condvar.new()
+
+    if n_threads == 1 {
+        let mut scratch = ListScratch.new()
+        worker_loop(0, &state, &cond, progress, links, arenas, ctx, observer, &finished, &mut scratch)
+    } else {
+        let numbers = AtomicUsize.new(0)
+        thread.scope(|s| {
+            for _ in 0..n_threads {
+                s.spawn(|| {
+                    let mut scratch = ListScratch.new()
+                    let worker = numbers.fetch_add(1)
+                    worker_loop(worker, &state, &cond, progress, links, arenas, ctx, observer, &finished, &mut scratch)
+                })
+            }
+        })
+    }
+}
+
+priv fn worker_loop<O: ScanObserver, D: Fn(usize, Node) + Sync>(
+    worker: usize,
+    state: &Mutex<WorkState>,
+    cond: &Condvar,
+    progress: &Progress,
+    links: &LinkTracker,
+    arenas: [&Mutex<Arena>],
+    ctx: &ScanContext,
+    observer: Option<&O>,
+    finished: &D,
+    scratch: &mut ListScratch,
+) {
+    let mut local_task: Option<DirTask> = Option.None
+    loop {
+        let task = match mem.take(&mut local_task) {
+            Option.Some(t) => t,
+            Option.None => {
+                let maybe = state.lock(|st: &mut WorkState|: Option<DirTask> {
+                    if let Option.Some(t) = st.take(worker) {
+                        Option.Some(t)
+                    } else if st.done || st.in_flight == 0 {
+                        st.done = true
+                        cond.notify_all()
+                        Option.None
+                    } else {
+                        Option.None
+                    }
+                })
+                match maybe {
+                    Option.Some(t) => t,
+                    Option.None => {
+                        let got = cond.wait_until(state, |st: &mut WorkState|: Option<Option<DirTask>> {
+                            if let Option.Some(t) = st.take(worker) {
+                                Option.Some(Option.Some(t))
+                            } else if st.done || st.in_flight == 0 {
+                                st.done = true
+                                Option.Some(Option.None)
+                            } else {
+                                Option.None
+                            }
+                        })
+                        match got {
+                            Option.Some(t) => t,
+                            Option.None => return,
+                        }
+                    }
+                }
+            }
+        }
+
+        let arena = arenas[task.root]
+        if progress.cancelled() {
+            let tmod = task.modified
+            let mut b = DirBuilder.new(tmod)
+            b.finish()
+            let node = b.commit_shared(arena)
+            complete_chain(
+                state,
+                cond,
+                task.root,
+                task.dir_id,
+                task.parent,
+                task.name,
+                task.owner,
+                node,
+                true,
+                progress,
+                arena,
+                ctx,
+                observer,
+                finished,
+            )
+            continue
+        }
+
+        let Listing { node: builder, subdirs } = list_one(
+            task.dir_path,
+            task.modified,
+            progress,
+            links,
+            ctx,
+            task.volume.get(),
+            scratch,
+        )
+        if let Option.Some(obs) = observer {
+            ctx.report_listed(task.dir_path, &builder, obs)
+        }
+
+        if subdirs.is_empty() {
+            let tmod = task.modified
+            let mut b = builder
+            b.finish()
+            if let Option.Some(obs) = observer {
+                if !progress.cancelled() {
+                    ctx.report_done(task.dir_path, b.node(), task.owner, obs)
+                }
+            }
+            let node = b.commit_shared(arena)
+            complete_chain(
+                state,
+                cond,
+                task.root,
+                task.dir_id,
+                task.parent,
+                task.name,
+                task.owner,
+                node,
+                false,
+                progress,
+                arena,
+                ctx,
+                observer,
+                finished,
+            )
+        } else {
+            let count = subdirs.len()
+            let parent_path = task.dir_path
+            let parent_id = task.dir_id
+            let root = task.root
+            let parent_vol = task.volume
+            let mut b_slot: Option<DirBuilder> = Option.Some(builder)
+            let mut sd_slot: Option<List<Subdir>> = Option.Some(subdirs)
+            let next_local = state.lock(|st: &mut WorkState|: Option<DirTask> {
+                st.slots[parent_id].builder = mem.take(&mut b_slot)
+                st.slots[parent_id].pending = count
+                let above = st.slots[parent_id].parent
+                st.leave(above)
+                st.enter(Option.Some(parent_id))
+                let Option.Some(sd_list) = mem.take(&mut sd_slot) else {
+                    return Option.None
+                }
+                let mut first: Option<DirTask> = Option.None
+                let mut pushed: usize = 0
+                for sub in sd_list.into_iter() {
+                    let child_id = st.slots.len()
+                    let child_path = join_path_str(parent_path, sub.name)
+                    let child_vol = match sub.volume {
+                        Option.Some(v) => v,
+                        Option.None => parent_vol.clone(),
+                    }
+                    st.slots.push(DirSlot {
+                        parent: Option.Some(parent_id),
+                        dir_path: child_path.clone(),
+                        name: sub.name.clone(),
+                        owner: sub.owner,
+                        builder: Option.None,
+                        pending: 0,
+                        busy: 0,
+                        done_children: List<(String, Node, u16)>.new(),
+                    })
+                    let t = DirTask {
+                        root: root,
+                        dir_id: child_id,
+                        parent: Option.Some(parent_id),
+                        dir_path: child_path,
+                        name: sub.name,
+                        modified: sub.modified,
+                        owner: sub.owner,
+                        volume: child_vol,
+                    }
+                    if first.is_none() {
+                        first = Option.Some(t)
+                    } else {
+                        st.queues[worker].push(t)
+                        pushed += 1
+                    }
+                }
+                // Net change: -1 (finished listing parent) + count (new subdirs).
+                st.in_flight = st.in_flight + count - 1
+                if pushed > 0 {
+                    if pushed == 1 {
+                        cond.notify_one()
+                    } else {
+                        cond.notify_all()
+                    }
+                }
+                first
+            })
+            local_task = next_local
+        }
+    }
+}
+
+priv fn complete_chain<O: ScanObserver, D: Fn(usize, Node) + Sync>(
+    state: &Mutex<WorkState>,
+    cond: &Condvar,
+    root: usize,
+    start_id: usize,
+    start_parent: Option<usize>,
+    start_name: String,
+    start_owner: u16,
+    start_node: Node,
+    was_cancelled: bool,
+    progress: &Progress,
+    arena: &Mutex<Arena>,
+    ctx: &ScanContext,
+    observer: Option<&O>,
+    finished: &D,
+) {
+    let mut cur_id = start_id
+    let mut cur_parent = start_parent
+    let mut cur_name = start_name
+    let mut cur_owner = start_owner
+    let mut cur_node = start_node
+    let mut decrement_in_flight = true
+    let _ = cur_id
+
+    loop {
+        let dec = decrement_in_flight
+        decrement_in_flight = false
+        let mut cur_name_slot: Option<String> = Option.Some(cur_name)
+        let parent_copy = cur_parent
+        let node_copy = cur_node
+        let owner_copy = cur_owner
+        let (ready, notify) = state.lock(
+            |st: &mut WorkState|: (
+                Option<(usize, Option<usize>, String, String, u16, DirBuilder, List<(String, Node, u16)>)>,
+                bool,
+            ) {
+                if dec {
+                    st.leave(parent_copy)
+                    st.in_flight -= 1
+                }
+                match parent_copy {
+                    Option.None => {
+                        if st.in_flight == 0 {
+                            st.done = true
+                            (Option.None, true)
+                        } else {
+                            (Option.None, false)
+                        }
+                    }
+                    Option.Some(pid) => {
+                        let nm = mem.take(&mut cur_name_slot) orelse String.new()
+                        st.slots[pid].done_children.push((nm, node_copy, owner_copy))
+                        st.slots[pid].pending -= 1
+                        if st.slots[pid].pending == 0 {
+                            let b = mem.take(&mut st.slots[pid].builder) orelse DirBuilder.new(0)
+                            let kids = mem.take(&mut st.slots[pid].done_children)
+                            let p_grand = st.slots[pid].parent
+                            let p_path = mem.take(&mut st.slots[pid].dir_path)
+                            let p_name = mem.take(&mut st.slots[pid].name)
+                            let p_owner = st.slots[pid].owner
+                            (Option.Some((pid, p_grand, p_path, p_name, p_owner, b, kids)), false)
+                        } else {
+                            if st.in_flight == 0 {
+                                st.done = true
+                                (Option.None, true)
+                            } else {
+                                (Option.None, false)
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        if notify {
+            cond.notify_all()
+        }
+        if cur_parent.is_none() {
+            finished(root, cur_node)
+        }
+        match ready {
+            Option.None => return,
+            Option.Some((pid, p_grand, p_path, p_name, p_owner, mut builder, kids)) => {
+                for (cname, cnode, cowner) in kids.into_iter() {
+                    builder.add_dir_owned(cname, cnode, cowner)
+                }
+                builder.finish()
+                if !was_cancelled {
+                    if let Option.Some(obs) = observer {
+                        if !progress.cancelled() {
+                            ctx.report_done(p_path, builder.node(), p_owner, obs)
+                        }
+                    }
+                }
+                let node = builder.commit_shared(arena)
+                cur_id = pid
+                cur_parent = p_grand
+                cur_name = p_name
+                cur_owner = p_owner
+                cur_node = node
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public scan entry points
+// ---------------------------------------------------------------------------
+
+/// Scan `root` (blocking). Call from a background thread.
+fn scan(root: path.Path, progress: Shared<Progress>, options: &ScanOptions): ScanResult {
+    let no_obs: Option<&NoObserver> = Option.None
+    scan_inner(root, progress, options, no_obs)
+}
+
+/// `scan` that reports every entry to `observer` as soon as it is final. An
+/// MFT scan yields the whole tree at once, so its entries are reported right
+/// after it is read instead.
+fn scan_observed<O: ScanObserver>(
+    root: path.Path,
+    progress: Shared<Progress>,
+    options: &ScanOptions,
+    observer: &O,
+): ScanResult {
+    let result = scan_inner(root, progress, options, Option.Some(observer))
+    if result.used_mft && !result.cancelled {
+        let empty: [u32; 0] = []
+        replay(&result.tree, empty[0..0], observer)
+    }
+    result
+}
+
+priv fn scan_inner<O: ScanObserver>(
+    root: path.Path,
+    progress: Shared<Progress>,
+    options: &ScanOptions,
+    observer: Option<&O>,
+): ScanResult {
+    let start = time.Instant.now()
+    let name = root.as_str().to_string()
+    let (mut sub, used_mft) = match mft.scan(&root, name, progress.get(), options) {
+        Option.Some(s) => (s, true),
+        Option.None => (scan_detached(&root, name, progress.get(), options, observer), false),
+    }
+    sub.root_mut().set_expanded(true)
+    let tree = Tree.new(sub, root)
+    ScanResult {
+        tree: tree,
+        elapsed: start.elapsed(),
+        cancelled: progress.get().cancelled(),
+        used_mft: used_mft,
+    }
+}
+
+/// Scan `root` into `live`, which the caller can read while the scan runs.
+///
+/// Each finished top-level directory is moved into `live` as soon as its
+/// subtree is complete, so the UI can show and browse it before the scan
+/// ends. The root's own files are inserted up front. The final tree is the
+/// same object `live` holds: nothing is built twice.
+fn scan_live(
+    root: path.Path,
+    progress: Shared<Progress>,
+    live: Shared<RwLock<Tree>>,
+    options: &ScanOptions,
+): LiveScanResult {
+    let start = time.Instant.now()
+    let name = root.as_str().to_string()
+    if let Option.Some(mut sub) = mft.scan(&root, name, progress.get(), options) {
+        sub.root_mut().set_expanded(true)
+        let (categories, prev_gen) = live
+            .get()
+            .read(|t: &Tree|: (CategoryMap, u64) { ((*t.categories()).clone(), t.generation) })
+        let mut tree = Tree.new(sub, root)
+        tree.set_category_map(categories)
+        let next_gen = prev_gen.wrapping_add(1)
+        if next_gen > tree.generation {
+            tree.generation = next_gen
+        }
+        let mut tree_slot: Option<Tree> = Option.Some(tree)
+        live.get().write(|t: &mut Tree| {
+                if let Option.Some(nt) = mem.take(&mut tree_slot) {
+                    *t = nt
+                }
+            })
+        return LiveScanResult {
+            elapsed: start.elapsed(),
+            cancelled: progress.get().cancelled(),
+            used_mft: true,
+        }
+    }
+
+    let links = LinkTracker.new()
+    let ctx = ScanContext.for_scan(&root, options)
+    let mut scratch = ListScratch.new()
+    let Listing { node, subdirs } = if progress.get().cancelled() {
+        Listing {
+            node: DirBuilder.new(0),
+            subdirs: List<Subdir>.new(),
+        }
+    } else {
+        list_one(root.as_str(), 0, progress.get(), &links, &ctx, ctx.root_info.get(), &mut scratch)
+    }
+    let mut arena = Arena.new()
+    let root_node = node.commit(&mut arena)
+    let mut sub = match ctx.owners.clone() {
+        Option.Some(owners) => {
+            let root_owner = owners.get().owner_of_root(root.as_str())
+            arena.set_owners(owners.get().snapshot())
+            Subtree.new_owned(arena, name, root_node, root_owner)
+        }
+        Option.None => Subtree.new(arena, name, root_node),
+    }
+    sub.root_mut().set_expanded(true)
+    let saved_cats = live.get().read(|t: &Tree|: CategoryMap { (*t.categories()).clone() })
+    let mut init_tree = Tree.new(sub, root.clone())
+    init_tree.set_category_map(saved_cats)
+    let mut init_slot: Option<Tree> = Option.Some(init_tree)
+    live.get().write(|t: &mut Tree| {
+            if let Option.Some(nt) = mem.take(&mut init_slot) {
+                *t = nt
+            }
+        })
+
+    if !subdirs.is_empty() {
+        let mut roots: List<ScanRoot> = .with_capacity(subdirs.len())
+        let mut child_arenas: List<Mutex<Arena>> = .with_capacity(subdirs.len())
+        for sd in subdirs.iter() {
+            roots.push(ScanRoot {
+                path: join_path_str(root.as_str(), sd.name),
+                modified: sd.modified,
+                owner: sd.owner,
+                volume: match sd.volume {
+                    Option.Some(v) => v.clone(),
+                    Option.None => ctx.root_info.clone(),
+                },
+            })
+            child_arenas.push(Mutex<Arena>.new(Arena.new()))
+        }
+        let mut arenas: List<&Mutex<Arena>> = .with_capacity(subdirs.len())
+        for i in 0..child_arenas.len() {
+            arenas.push(&child_arenas[i])
+        }
+        let no_obs: Option<&NoObserver> = Option.None
+        scan_roots(roots, arenas.as_slice(), progress.get(), &links, &ctx, no_obs, |i: usize, node: Node| {
+            let sd = &subdirs[i]
+            let mut arena = child_arenas[i].lock(|a: &mut Arena|: Arena { mem.replace(a, Arena.new()) })
+            let child = match ctx.owners.clone() {
+                Option.Some(owners) => {
+                    arena.set_owners(owners.get().snapshot())
+                    Subtree.new_owned(arena, sd.name, node, sd.owner)
+                }
+                Option.None => Subtree.new(arena, sd.name, node),
+            }
+            let empty: [u32; 0] = []
+            let mut slot: Option<Subtree> = Option.Some(child)
+            live.get().write(|t: &mut Tree| {
+                    if let Option.Some(c) = mem.take(&mut slot) {
+                        let _ = t.adopt(empty[0..0], c)
+                    }
+                })
+        })
+    }
+
+    live.get().write(|t: &mut Tree| {
+            t.rebuild_extensions()
+            t.generation = t.generation.wrapping_add(1)
+        })
+
+    LiveScanResult {
+        elapsed: start.elapsed(),
+        cancelled: progress.get().cancelled(),
+        used_mft: false,
+    }
+}
+
+/// Scan a single directory into a detached subtree (used after a move so the
+/// destination reflects reality).
+fn scan_subtree(p: &path.Path, options: &ScanOptions): Subtree {
+    let progress = Progress.new()
+    let name = match p.file_name() {
+        Option.Some(nm) => nm,
+        Option.None => p.as_str().to_string(),
+    }
+    let no_obs: Option<&NoObserver> = Option.None
+    scan_detached(p, name, &progress, options, no_obs)
+}
+
+/// Report the finished folder at `at` (an index path in `tree`) and
+/// everything below it to `observer`, in the order a scan would: each
+/// folder's files, then its sub-folders, then the folder itself. Does
+/// nothing when `at` is not a folder.
+fn replay<O: ScanObserver>(tree: &Tree, at: [u32], observer: &O) {
+    let Option.Some(node) = tree.get(at) else {
+        return
+    }
+    let Option.Some(fs_p) = tree.fs_path(at) else {
+        return
+    }
+    if node.is_dir() {
+        replay_dir(tree, node, tree.owner_at(at), &fs_p, observer)
+    }
+}
+
+priv fn replay_dir<O: ScanObserver>(tree: &Tree, node: &Node, owner: u16, p: &path.Path, observer: &O) {
+    let children = tree.children(node)
+    let mut files: List<ObservedEntry> = .new()
+    for (i, c) in children.iter().enumerate() {
+        if !c.is_dir() {
+            files.push(ObservedEntry {
+                name: tree.name(&c),
+                node: &children[i],
+                owner: tree.owner_name(tree.child_owner(node, i)),
+            })
+        }
+    }
+    if !files.is_empty() {
+        observer.entries(p, files.as_slice())
+    }
+    for (i, child) in children.iter().enumerate() {
+        if child.is_dir() {
+            let child_path = p.join(tree.name(&child))
+            replay_dir(tree, &children[i], tree.child_owner(node, i), &child_path, observer)
+        }
+    }
+    observer.dir_done(p, node, tree.owner_name(owner))
+}
+
+priv fn scan_detached<O: ScanObserver>(
+    p: &path.Path,
+    name: str,
+    progress: &Progress,
+    options: &ScanOptions,
+    observer: Option<&O>,
+): Subtree {
+    let arena = Mutex<Arena>.new(Arena.new())
+    let links = LinkTracker.new()
+    let ctx = ScanContext.for_scan(p, options)
+    let root_owner = match ctx.owners.clone() {
+        Option.Some(col) => col.get().owner_of_root(p.as_str()),
+        Option.None => NO_OWNER,
+    }
+    let root = scan_dir_parallel(
+        p.as_str(),
+        0,
+        root_owner,
+        progress,
+        &links,
+        &arena,
+        &ctx,
+        &ctx.root_info,
+        observer,
+    )
+    let mut finished = arena.into_inner()
+    match ctx.owners.clone() {
+        Option.Some(col) => {
+            finished.set_owners(col.get().snapshot())
+            Subtree.new_owned(finished, name, root, root_owner)
+        }
+        Option.None => Subtree.new(finished, name, root),
+    }
+}
+
+/// Allocated size of a single file (compressed/sparse aware where the OS
+/// exposes it). Used for files that were moved into the tree without a scan.
+fn allocated_size(p: &path.Path): u64 {
+    if target.os == target.Os.Windows {
+        let s = p.as_str()
+        let wide = wide_z(s)
+        let info_standard: i32 = 0
+        let zft = FileTimeWin { dw_low_date_time: 0, dw_high_date_time: 0 }
+        let mut data = Win32FileAttributeData {
+            dw_file_attributes: 0,
+            ft_creation_time: zft,
+            ft_last_access_time: zft,
+            ft_last_write_time: zft,
+            n_file_size_high: 0,
+            n_file_size_low: 0,
+        }
+        let ok =
+            unsafe {
+                GetFileAttributesExW(
+                    &wide[0] as CPtr<u16>,
+                    info_standard,
+                    &mut data as CPtr<Win32FileAttributeData> as CPtr<CVoid>,
+                )
+            } !=
+            0
+        let valid_attrs: u32 = if ok { data.dw_file_attributes } else { 0 }
+        let logical: u64 = if ok { ((data.n_file_size_high as u64) << 32) | (data.n_file_size_low as u64) } else { 0 }
+        let cluster = cluster_size(s)
+        let special =
+            (valid_attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_REPARSE_POINT)) != 0
+        if special {
+            if let Option.Some(sz) = compressed_size(s) {
+                return sz
+            }
+        }
+        if let Option.Some(sz) = compressed_size(s) {
+            if sz.saturating_add(cluster) <= logical {
+                return sz
+            }
+        }
+        round_up(logical, cluster)
+    } else {
+        file_size_unix(p.as_str())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn make_temp_dir(tag: str): path.Path {
+    let base = match env.get("TEMP") {
+        Option.Some(v) => v,
+        Option.None => match env.get("TMPDIR") {
+            Option.Some(v) => v,
+            Option.None => String.from("."),
+        }
+    }
+    let dir = path.Path.new(base).join("fastdir-scanner-test-{tag}-{time.SystemTime.now().unix_nanos()}")
+    let _ = fs.remove_dir_all(dir.as_str())
+    let _ = fs.create_dir_all(dir.as_str())
+    dir
+}
+
+priv fn write_zeros(p: &path.Path, len: usize) {
+    let mut buf: List<u8> = .with_capacity(len)
+    for _ in 0..len {
+        buf.push(0 as u8)
+    }
+    let _ = fs.write(p.as_str(), buf.as_slice())
+}
+
+test "scans_files_and_subdirectories" {
+    let dir = make_temp_dir("basic")
+    let _ = fs.write(dir.join("a.txt").as_str(), "hello".as_bytes())
+    let _ = fs.create_dir_all(dir.join("sub").as_str())
+    write_zeros(&dir.join("sub").join("b.bin"), 10)
+    let _ = fs.write(dir.join("sub").join("empty.dat").as_str(), "".as_bytes())
+
+    let result = scan(dir.clone(), Shared.new(Progress.new()), &ScanOptions.new())
+    assert(!result.cancelled)?
+    assert_eq(result.tree.root().files, 3 as u32)?
+    assert_eq(result.tree.root().dirs, 1 as u32)?
+    assert_eq(result.tree.root().size, 15 as u64)?
+    assert(result.tree.root().expanded())?
+    assert(result.tree.find(&dir.join("sub").join("b.bin")).is_some())?
+
+    let sub = result.tree.find(&dir.join("sub")).unwrap()
+    assert_eq(result.tree.get(sub.as_slice()).unwrap().size, 10 as u64)?
+
+    let _ = fs.remove_dir_all(dir.as_str())
+    return Result.Ok(())
+}
+
+test "records_the_allocated_size_on_disk" {
+    let dir = make_temp_dir("disksize")
+    let _ = fs.write(dir.join("a.txt").as_str(), "hello".as_bytes())
+    let _ = fs.write(dir.join("empty.dat").as_str(), "".as_bytes())
+
+    let result = scan(dir.clone(), Shared.new(Progress.new()), &ScanOptions.new())
+    let a_path = result.tree.find(&dir.join("a.txt")).unwrap()
+    let a = result.tree.get(a_path.as_slice()).unwrap()
+    assert_eq(a.size, 5 as u64)?
+    assert(a.disk_size >= a.size)?
+    assert_eq(allocated_size(&dir.join("a.txt")), a.disk_size)?
+
+    let e_path = result.tree.find(&dir.join("empty.dat")).unwrap()
+    let empty = result.tree.get(e_path.as_slice()).unwrap()
+    assert_eq(empty.size, 0 as u64)?
+    assert_eq(empty.disk_size, 0 as u64)?
+
+    let _ = fs.remove_dir_all(dir.as_str())
+    return Result.Ok(())
+}
+
+test "hard_links_are_counted_once_and_marked" {
+    let dir = make_temp_dir("hardlink")
+    let original = dir.join("original.bin")
+    let link = dir.join("link.bin")
+    write_zeros(&original, 4096)
+    if target.os == target.Os.Windows {
+        let orig_w = wide_z(original.as_str())
+        let link_w = wide_z(link.as_str())
+        let ok = unsafe {
+            let null_sec = 0 as CPtr<CVoid>
+            CreateHardLinkW(&link_w[0] as CPtr<u16>, &orig_w[0] as CPtr<u16>, null_sec)
+        }
+        if ok == 0 {
+            let _ = fs.remove_dir_all(dir.as_str())
+            return Result.Ok(())
+        }
+    } else {
+        let _ = fs.remove_dir_all(dir.as_str())
+        return Result.Ok(())
+    }
+
+    let result = scan(dir.clone(), Shared.new(Progress.new()), &ScanOptions.new())
+    let tree = &result.tree
+    assert_eq(tree.root().files, 2 as u32)?
+    assert_eq(tree.root().size, 4096 as u64)?
+    let mut link_count: usize = 0
+    for c in tree.children(tree.root()) {
+        if c.hard_link() {
+            link_count += 1
+            assert_eq(c.size, 0 as u64)?
+            assert_eq(c.disk_size, 0 as u64)?
+        }
+    }
+    assert_eq(link_count, 1 as usize)?
+
+    let _ = fs.remove_dir_all(dir.as_str())
+    return Result.Ok(())
+}
+
+test "owners_are_collected_only_when_asked" {
+    let dir = make_temp_dir("owners")
+    let _ = fs.write(dir.join("a.txt").as_str(), "hello".as_bytes())
+    let _ = fs.create_dir_all(dir.join("sub").as_str())
+    write_zeros(&dir.join("sub").join("b.bin"), 10)
+
+    let plain = scan(dir.clone(), Shared.new(Progress.new()), &ScanOptions.new())
+    assert(!plain.tree.has_owners())?
+
+    let mut options = ScanOptions.new()
+    options.collect_owners = true
+    let owned = scan(dir.clone(), Shared.new(Progress.new()), &options)
+    let tree = &owned.tree
+    assert(tree.has_owners())?
+    let totals = tree.owner_totals()
+    let mut sum_size: u64 = 0
+    let mut sum_files: u64 = 0
+    for t in totals.iter() {
+        sum_size += t.size
+        sum_files += t.files
+    }
+    assert_eq(sum_size, 15 as u64)?
+    assert_eq(sum_files, 2 as u64)?
+    let a = tree.find(&dir.join("a.txt")).unwrap()
+    assert_ne(tree.owner_at(a.as_slice()), NO_OWNER)?
+    assert(tree.owner_name(tree.owner_at(a.as_slice())).is_some())?
+    assert(tree.owner_name(tree.root_owner()).is_some())?
+
+    let _ = fs.remove_dir_all(dir.as_str())
+    return Result.Ok(())
+}
+
+test "scan_live_keeps_owner_indices_aligned_across_folders" {
+    let dir = make_temp_dir("live-owners")
+    let _ = fs.create_dir_all(dir.join("one").as_str())
+    write_zeros(&dir.join("one").join("a.bin"), 7)
+    let _ = fs.create_dir_all(dir.join("two").as_str())
+    write_zeros(&dir.join("two").join("b.bin"), 11)
+
+    let mut options = ScanOptions.new()
+    options.collect_owners = true
+    let live = Shared.new(RwLock<Tree>.new(Tree.empty(dir.clone())))
+    let _ = scan_live(dir.clone(), Shared.new(Progress.new()), live.clone(), &options)
+    let dir_check = dir.clone()
+    live.get().read(|tree: &Tree|: Result<()> {
+            assert(tree.has_owners())?
+            let a = tree.find(&dir_check.join("one").join("a.bin")).unwrap()
+            let b = tree.find(&dir_check.join("two").join("b.bin")).unwrap()
+            assert_eq(tree.owner_at(a.as_slice()), tree.owner_at(b.as_slice()))?
+            let mut sum: u64 = 0
+            for t in tree.owner_totals().iter() {
+                sum += t.size
+            }
+            assert_eq(sum, 18 as u64)?
+            Result.Ok(())
+        })?
+
+    let _ = fs.remove_dir_all(dir.as_str())
+    return Result.Ok(())
+}
+
+test "scan_subtree_returns_a_detached_node" {
+    let dir = make_temp_dir("subtree")
+    let _ = fs.write(dir.join("one.txt").as_str(), "1234".as_bytes())
+    let sub = scan_subtree(&dir, &ScanOptions.new())
+    let node = sub.root()
+    assert(node.is_dir())?
+    assert_eq(node.files, 1 as u32)?
+    assert_eq(node.size, 4 as u64)?
+    assert_eq(sub.name(&sub.children(node)[0]), "one.txt")?
+    let _ = fs.remove_dir_all(dir.as_str())
+    return Result.Ok(())
+}
+
+test "scan_live_publishes_the_whole_tree" {
+    let dir = make_temp_dir("live")
+    let _ = fs.write(dir.join("root.txt").as_str(), "12345".as_bytes())
+    let _ = fs.create_dir_all(dir.join("one").as_str())
+    write_zeros(&dir.join("one").join("a.bin"), 7)
+    let _ = fs.create_dir_all(dir.join("two").as_str())
+    write_zeros(&dir.join("two").join("b.bin"), 11)
+
+    let live = Shared.new(RwLock<Tree>.new(Tree.empty(dir.clone())))
+    let overrides = List.from([(String.from("video"), List.from([String.from("bin")]))])
+    let mut cats_slot: Option<CategoryMap> = Option.Some(CategoryMap.with_overrides(overrides.as_slice()))
+    live.get().write(|t: &mut Tree| {
+            if let Option.Some(c) = mem.take(&mut cats_slot) {
+                t.set_category_map(c)
+            }
+        })
+    let result = scan_live(dir.clone(), Shared.new(Progress.new()), live.clone(), &ScanOptions.new())
+    assert(!result.cancelled)?
+    let dir_check = dir.clone()
+    live.get().read(|tree: &Tree|: Result<()> {
+            assert_eq(tree.root().files, 3 as u32)?
+            assert_eq(tree.root().dirs, 2 as u32)?
+            assert_eq(tree.root().size, 23 as u64)?
+            assert(tree.root().expanded())?
+            assert(tree.find(&dir_check.join("one").join("a.bin")).is_some())?
+            assert(tree.find(&dir_check.join("two").join("b.bin")).is_some())?
+            assert(tree.find(&dir_check.join("root.txt")).is_some())?
+            assert_eq(tree.exts[0].name, String.from(".bin"))?
+            assert_eq(tree.exts[0].bytes, 18 as u64)?
+            assert_eq(tree.exts[0].files, 2 as u64)?
+            assert_eq(tree.exts[1].name, String.from(".txt"))?
+            assert_eq(tree.exts[0].category, FileCategory.Video)?
+            assert(tree.generation >= 2)?
+            Result.Ok(())
+        })?
+
+    let _ = fs.remove_dir_all(dir.as_str())
+    return Result.Ok(())
+}
+
+test "mft_option_falls_back_to_the_same_tree_when_unavailable" {
+    let dir = make_temp_dir("mft-fallback")
+    let _ = fs.write(dir.join("a.txt").as_str(), "hello".as_bytes())
+    let _ = fs.create_dir_all(dir.join("sub").as_str())
+    write_zeros(&dir.join("sub").join("b.bin"), 10)
+
+    let walked = scan(dir.clone(), Shared.new(Progress.new()), &ScanOptions.new())
+    let mut options = ScanOptions.new()
+    options.use_mft = true
+    let fast = scan(dir.clone(), Shared.new(Progress.new()), &options)
+    if !elevate.is_elevated() || target.os != target.Os.Windows {
+        assert(!fast.used_mft)?
+    }
+    assert_eq(walked.tree.root().files, 2 as u32)?
+    assert_eq(walked.tree.root().dirs, 1 as u32)?
+    assert_eq(walked.tree.root().size, 15 as u64)?
+    assert_eq(fast.tree.root().files, 2 as u32)?
+    assert_eq(fast.tree.root().dirs, 1 as u32)?
+    assert_eq(fast.tree.root().size, 15 as u64)?
+    assert_eq(walked.tree.root().disk_size, fast.tree.root().disk_size)?
+
+    let mut owned_opt = ScanOptions.new()
+    owned_opt.use_mft = true
+    owned_opt.collect_owners = true
+    assert(!mft.supports(&owned_opt))?
+
+    let _ = fs.remove_dir_all(dir.as_str())
+    return Result.Ok(())
+}
+
+priv struct Recorder {
+    events: Mutex<List<(String, u64, bool)>>,
+}
+
+Recorder : ScanObserver {
+    fn entries(&self, dir: &path.Path, entries: [ObservedEntry]) {
+        self.events.lock(|ev: &mut List<(String, u64, bool)>| {
+            for e in entries {
+                ev.push((dir.join(e.name).as_str().to_string(), e.node.size, false))
+            }
+        })
+    }
+
+    fn dir_done(&self, p: &path.Path, node: &Node, _owner: Option<str>) {
+        self.events.lock(|ev: &mut List<(String, u64, bool)>| { ev.push((p.as_str().to_string(), node.size, true)) })
+    }
+}
+
+test "observed_scan_reports_every_entry_once_children_first" {
+    let dir = make_temp_dir("observed")
+    let _ = fs.create_dir_all(dir.join("a").join("b").as_str())
+    let _ = fs.create_dir_all(dir.join("empty").as_str())
+    write_zeros(&dir.join("top.txt"), 10)
+    write_zeros(&dir.join("a").join("one.bin"), 20)
+    write_zeros(&dir.join("a").join("b").join("two.bin"), 30)
+
+    let recorder = Recorder { events: Mutex<List<(String, u64, bool)>>.new(List<(String, u64, bool)>.new()) }
+    let result = scan_observed(dir.clone(), Shared.new(Progress.new()), &ScanOptions.new(), &recorder)
+    let events = recorder.events.into_inner()
+    assert_eq(events.len(), 7 as usize)?
+    let last = &events[events.len() - 1]
+    assert(last.2)?
+    assert_eq(last.0, dir.as_str().to_string())?
+    assert_eq(last.1, 60 as u64)?
+    assert_eq(result.tree.root().size, 60 as u64)?
+
+    let replayed = Recorder { events: Mutex<List<(String, u64, bool)>>.new(List<(String, u64, bool)>.new()) }
+    let empty: [u32; 0] = []
+    replay(&result.tree, empty[0..0], &replayed)
+    let again = replayed.events.into_inner()
+    assert_eq(again.len(), 7 as usize)?
+
+    let _ = fs.remove_dir_all(dir.as_str())
+    return Result.Ok(())
+}
+
+test "cancellation_stops_the_scan" {
+    let dir = make_temp_dir("cancel")
+    let _ = fs.write(dir.join("a.txt").as_str(), "hello".as_bytes())
+    let progress = Shared.new(Progress.new())
+    progress.get().cancel.store(true)
+    let result = scan(dir.clone(), progress, &ScanOptions.new())
+    assert(result.cancelled)?
+    assert_eq(result.tree.root().files, 0 as u32)?
+    let _ = fs.remove_dir_all(dir.as_str())
+    return Result.Ok(())
+}
+
+test "missing_directory_is_marked_as_an_error" {
+    let dir = make_temp_dir("missing").join("does-not-exist")
+    let result = scan(dir, Shared.new(Progress.new()), &ScanOptions.new())
+    assert(result.tree.root().error())?
+    return Result.Ok(())
+}
+
+test "glob_matching_is_case_insensitive_with_wildcards" {
+    assert(matches_glob("$Recycle.Bin", "$recycle.bin"))?
+    assert(matches_glob("*.tmp", "cache.TMP"))?
+    assert(matches_glob("node_*", "node_modules"))?
+    assert(matches_glob("node_?", "node_X"))?
+    assert(!matches_glob("node_?", "node_"))?
+    assert(!matches_glob("node_?", "node_modules"))?
+    assert(matches_glob("*", "anything at all"))?
+    assert(!matches_glob("*.git", ".gits"))?
+    assert(matches_glob("System*", "system volume information"))?
+    assert(!matches_glob("abc", "abcd"))?
+    return Result.Ok(())
+}
+
+test "excluded_names_are_skipped_everywhere" {
+    let dir = make_temp_dir("excl")
+    let _ = fs.write(dir.join("keep.txt").as_str(), "12345".as_bytes())
+    let _ = fs.create_dir_all(dir.join("node_modules").as_str())
+    write_zeros(&dir.join("node_modules").join("skip.bin"), 100)
+    write_zeros(&dir.join("scratch.tmp"), 7)
+
+    let mut options = ScanOptions.new()
+    options.excluded_globs = List.from([String.from("node_modules"), String.from("*.tmp")])
+    let result = scan(dir.clone(), Shared.new(Progress.new()), &options)
+    assert_eq(result.tree.root().files, 1 as u32)?
+    assert_eq(result.tree.root().size, 5 as u64)?
+    assert(result.tree.find(&dir.join("keep.txt")).is_some())?
+    assert(result.tree.find(&dir.join("node_modules")).is_none())?
+    assert(result.tree.find(&dir.join("scratch.tmp")).is_none())?
+
+    let _ = fs.remove_dir_all(dir.as_str())
+    return Result.Ok(())
+}
+
+test "excluded_dirs_match_by_full_path_only" {
+    let root = make_temp_dir("excldir")
+    let win_dir = root.join("Windows")
+    let ed = ExcludedDir.new(&win_dir).unwrap()
+    assert(ed.matches(root.as_str(), "Windows"))?
+    assert(!ed.matches(root.join("Users").as_str(), "Windows"))?
+    assert(!ed.matches(root.as_str(), "Windows.old"))?
+    if target.os == target.Os.Windows {
+        assert(ed.matches(root.as_str(), "WINDOWS"))?
+        let d = ExcludedDir.new(&path.Path.new(r#"C:\Windows"#)).unwrap()
+        assert(d.matches(r#"C:\"#, "windows"))?
+        assert(d.matches("c:", "Windows"))?
+        assert(d.matches("c:/", "Windows"))?
+        assert(!d.matches(r#"D:\"#, "Windows"))?
+    }
+    let _ = fs.remove_dir_all(root.as_str())
+    return Result.Ok(())
+}
+
+test "hidden_files_are_skipped_only_when_asked" {
+    let dir = make_temp_dir("hidden")
+    let _ = fs.write(dir.join("visible.txt").as_str(), "1234".as_bytes())
+    let hidden_p = dir.join(".hidden")
+    let _ = fs.write(hidden_p.as_str(), "12".as_bytes())
+    if target.os == target.Os.Windows {
+        let hw = wide_z(hidden_p.as_str())
+        let _ = unsafe { SetFileAttributesW(&hw[0] as CPtr<u16>, FILE_ATTRIBUTE_HIDDEN) }
+    }
+
+    let plain = scan(dir.clone(), Shared.new(Progress.new()), &ScanOptions.new())
+    assert_eq(plain.tree.root().files, 2 as u32)?
+
+    let mut options = ScanOptions.new()
+    options.skip_hidden_system = true
+    let hidden = scan(dir.clone(), Shared.new(Progress.new()), &options)
+    assert_eq(hidden.tree.root().files, 1 as u32)?
+    assert(hidden.tree.find(&dir.join("visible.txt")).is_some())?
+
+    let _ = fs.remove_dir_all(dir.as_str())
+    return Result.Ok(())
+}
+
+test "fixed_thread_count_still_scans_everything" {
+    let dir = make_temp_dir("threads")
+    let _ = fs.create_dir_all(dir.join("sub").as_str())
+    write_zeros(&dir.join("sub").join("a.bin"), 9)
+
+    let mut options = ScanOptions.new()
+    options.threads = Option.Some(2 as usize)
+    let result = scan(dir.clone(), Shared.new(Progress.new()), &options)
+    assert_eq(result.tree.root().files, 1 as u32)?
+    assert_eq(result.tree.root().size, 9 as u64)?
+    let dtc = default_thread_count()
+    assert(dtc >= 1 && dtc <= 64)?
+
+    let _ = fs.remove_dir_all(dir.as_str())
+    return Result.Ok(())
+}
+
+test "scan_live_counts_cross_folder_hard_links_once" {
+    let dir = make_temp_dir("live-hardlink")
+    let _ = fs.create_dir_all(dir.join("one").as_str())
+    let _ = fs.create_dir_all(dir.join("two").as_str())
+    let original = dir.join("one").join("original.bin")
+    let link = dir.join("two").join("link.bin")
+    write_zeros(&original, 4096)
+    if target.os == target.Os.Windows {
+        let orig_w = wide_z(original.as_str())
+        let link_w = wide_z(link.as_str())
+        let ok = unsafe {
+            let null_sec = 0 as CPtr<CVoid>
+            CreateHardLinkW(&link_w[0] as CPtr<u16>, &orig_w[0] as CPtr<u16>, null_sec)
+        }
+        if ok == 0 {
+            let _ = fs.remove_dir_all(dir.as_str())
+            return Result.Ok(())
+        }
+    } else {
+        let _ = fs.remove_dir_all(dir.as_str())
+        return Result.Ok(())
+    }
+
+    let live = Shared.new(RwLock<Tree>.new(Tree.empty(dir.clone())))
+    let _ = scan_live(dir.clone(), Shared.new(Progress.new()), live.clone(), &ScanOptions.new())
+    live.get().read(|tree: &Tree|: Result<()> {
+            assert_eq(tree.root().files, 2 as u32)?
+            assert_eq(tree.root().size, 4096 as u64)?
+            let mut links: usize = 0
+            for d in tree.children(tree.root()) {
+                for c in tree.children(&d) {
+                    if c.hard_link() {
+                        links += 1
+                    }
+                }
+            }
+            assert_eq(links, 1 as usize)?
+            Result.Ok(())
+        })?
+
+    let _ = fs.remove_dir_all(dir.as_str())
+    return Result.Ok(())
+}
+
+test "excluded_dirs_are_skipped_during_a_scan" {
+    let root = make_temp_dir("excldir-scan")
+    let _ = fs.create_dir_all(root.join("Windows").join("System32").as_str())
+    write_zeros(&root.join("Windows").join("System32").join("big.dll"), 64)
+    let _ = fs.create_dir_all(root.join("Users").join("Windows").as_str())
+    let _ = fs.write(root.join("Users").join("Windows").join("keep.txt").as_str(), "123".as_bytes())
+
+    let options = ScanOptions.new()
+    let progress = Progress.new()
+    let links = LinkTracker.new()
+    let mut ctx = ScanContext.for_scan(&root, &options)
+    ctx.excluded_dirs = List.from([ExcludedDir.new(&root.join("Windows")).unwrap()])
+    let volume = Volume.for_path(root.as_str())
+    let mut scratch = ListScratch.new()
+    let top = list_one(root.as_str(), 0, &progress, &links, &ctx, &volume, &mut scratch)
+    assert_eq(top.subdirs.len(), 1 as usize)?
+    assert_eq(top.subdirs[0].name, String.from("Users"))?
+    let nested = list_one(root.join("Users").as_str(), 0, &progress, &links, &ctx, &volume, &mut scratch)
+    assert_eq(nested.subdirs.len(), 1 as usize)?
+
+    let _ = fs.remove_dir_all(root.as_str())
+    return Result.Ok(())
+}
+
+test "skip_windows_dir_targets_the_system_root" {
+    if target.os == target.Os.Windows {
+        let mut opts = ScanOptions.new()
+        opts.skip_windows_dir = true
+        let dirs = excluded_dirs(&opts)
+        let win = windows_dir().unwrap()
+        assert_eq(dirs.len(), 1 as usize)?
+        assert(dirs[0].matches(win.parent().unwrap().as_str(), win.file_name().unwrap().as_str()))?
+        assert(excluded_dirs(&ScanOptions.new()).is_empty())?
+    }
+    return Result.Ok(())
+}
+
+test "alternate_data_streams_are_counted_only_when_asked" {
+    if target.os != target.Os.Windows {
+        return Result.Ok(())
+    }
+    let dir = make_temp_dir("ads")
+    let a_file = dir.join("a.txt")
+    let _ = fs.write(a_file.as_str(), "hello".as_bytes())
+    let _ = fs.create_dir_all(dir.join("sub").as_str())
+    let b_file = dir.join("sub").join("b.bin")
+    write_zeros(&b_file, 10)
+    let volume = Volume.for_path(dir.as_str())
+    if !volume.streams {
+        let _ = fs.remove_dir_all(dir.as_str())
+        return Result.Ok(())
+    }
+    let mut zi: List<u8> = .with_capacity(26)
+    for _ in 0..26 {
+        zi.push(1 as u8)
+    }
+    let _ = fs.write("{a_file.as_str()}:Zone.Identifier", zi.as_slice())
+    let mut big: List<u8> = .with_capacity(9000)
+    for _ in 0..9000 {
+        big.push(2 as u8)
+    }
+    let _ = fs.write("{b_file.as_str()}:big", big.as_slice())
+    assert_eq(named_streams(&a_file).size, 26 as u64)?
+    assert_eq(named_streams(&dir.join("missing")).size, 0 as u64)?
+
+    let plain = scan(dir.clone(), Shared.new(Progress.new()), &ScanOptions.new())
+    assert_eq(plain.tree.root().size, 15 as u64)?
+
+    let mut options = ScanOptions.new()
+    options.count_streams = true
+    let counted = scan(dir.clone(), Shared.new(Progress.new()), &options)
+    assert_eq(counted.tree.root().files, 2 as u32)?
+    assert_eq(counted.tree.root().dirs, 1 as u32)?
+    assert_eq(counted.tree.root().size, 9041 as u64)?
+    assert(!counted.tree.is_drive_scan())?
+    assert_eq(counted.tree.scanned_bytes(), counted.tree.root().size)?
+
+    let sub_tree = scan_subtree(&dir.join("sub"), &options)
+    assert_eq(sub_tree.root().size, 9010 as u64)?
+
+    let _ = fs.remove_dir_all(dir.as_str())
+    return Result.Ok(())
+}

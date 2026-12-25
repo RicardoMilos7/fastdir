@@ -1,0 +1,1140 @@
+/// Headless command line interface and MCP server for FastDir.
+///
+/// Everything here is GUI-free: it drives `fastdir_core`'s scanner directly
+/// and prints versioned JSON (see `schema`) or CSV. Two binaries use it:
+///
+/// - `fastdir_cli`, a console program that always stays in the terminal;
+/// - `fastdir` (the GUI), which hands over to `run_cli` when its first
+///   argument is a subcommand such as `scan`, after attaching to the parent
+///   console (see `console`).
+
+use std.channel.{Channel, TryRecv}
+use std.path.Path
+use std.rw.{BufWriter, Write}
+use std.thread
+
+use fastdir_core
+use fastdir_core.duplicates
+use fastdir_core.duplicates.{DuplicateOptions, DuplicateProgress}
+use fastdir_core.export.{ExportOptions, export_csv_filtered}
+use fastdir_core.filter.FilterView
+use fastdir_core.format
+use fastdir_core.fsops
+use fastdir_core.history
+use fastdir_core.model.Tree
+use fastdir_core.scanfile
+use fastdir_core.scanner
+use fastdir_core.scanner.{Progress, ScanOptions}
+use fastdir_core.windows_apps
+use fastdir_locale.{io_text}
+use fastdir_settings
+use fastdir_treemap.{ReportOptions, export_html}
+use json
+
+use args.{
+    Command,
+    ConfigCommand,
+    ConfigSource,
+    DiffCommand,
+    DuplicatesCommand,
+    Format,
+    HelpTopic,
+    McpCommand,
+    OutputArgs,
+    ScanArgs,
+    ScanCommand,
+    TopCommand,
+}
+use config
+use diff
+use jval.JsonVal
+use mcp
+use schema.{ScanMeta, TreeShape, write_scan_json}
+use signal
+use snapshot
+use stream
+
+/// Process exit codes (documented in the README and `--help`).
+const EXIT_OK: i32 = 0
+const EXIT_ERROR: i32 = 1
+const EXIT_USAGE: i32 = 2
+const EXIT_NOT_FOUND: i32 = 3
+const EXIT_PERMISSION: i32 = 4
+const EXIT_CANCELLED: i32 = 130
+
+/// A failure that ends the command with a message on stderr.
+struct CliError : Clone, Debug {
+    code: i32,
+    message: String,
+}
+
+CliError {
+    fn new(code: i32, message: str): CliError {
+        CliError {
+            code: code,
+            message: message.to_string(),
+        }
+    }
+}
+
+/// Whether the arguments (with the program name first) asks for the CLI
+/// rather than the GUI.
+fn is_cli_invocation(full_args: &List<String>): bool {
+    if full_args.len() < 2 {
+        return false
+    }
+    let mut rest = List<String>.with_capacity(full_args.len() - 1)
+    for i in 1..full_args.len() {
+        rest.push(full_args[i].clone())
+    }
+    args.is_cli_invocation(&rest)
+}
+
+/// Run the command line given the arguments (with the program name first)
+/// and return the process exit code.
+fn run_cli(full_args: &List<String>): i32 {
+    let mut rest = List<String>.new()
+    if full_args.len() > 1 {
+        for i in 1..full_args.len() {
+            rest.push(full_args[i].clone())
+        }
+    }
+    run(&rest)
+}
+
+/// Run the command line with `argv` (without the program name) and return
+/// the process exit code.
+fn run(argv: &List<String>): i32 {
+    let command = match args.parse(argv) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            eprintln("fastdir: {e}")
+            eprintln("Run `fastdir --help` for usage.")
+            return EXIT_USAGE
+        }
+    }
+    let res: Result<(), CliError> = match command {
+        Command.Help(topic) => {
+            let text = match topic {
+                HelpTopic.General => args.GENERAL_HELP,
+                HelpTopic.Scan => args.SCAN_HELP,
+                HelpTopic.Top => args.TOP_HELP,
+                HelpTopic.Duplicates => args.DUPLICATES_HELP,
+                HelpTopic.Diff => args.DIFF_HELP,
+                HelpTopic.Snapshot => args.SNAPSHOT_HELP,
+                HelpTopic.History => args.HISTORY_HELP,
+                HelpTopic.Mcp => args.MCP_HELP,
+                HelpTopic.Config => args.CONFIG_HELP,
+            }
+            print_stdout(text)
+            Result.Ok(())
+        }
+        Command.Version => {
+            print_stdout("fastdir {fastdir_core.version()}\n")
+            Result.Ok(())
+        }
+        Command.Scan(c) => {
+            let mut cmd = c
+            match with_config(&mut cmd.scan) {
+                Result.Ok(()) => run_scan_command(&cmd),
+                Result.Err(e) => Result.Err(e),
+            }
+        }
+        Command.Top(c) => {
+            let mut cmd = c
+            match with_config(&mut cmd.scan) {
+                Result.Ok(()) => run_top_command(&cmd),
+                Result.Err(e) => Result.Err(e),
+            }
+        }
+        Command.Duplicates(c) => {
+            let mut cmd = c
+            match with_config(&mut cmd.scan) {
+                Result.Ok(()) => run_duplicates_command(&cmd),
+                Result.Err(e) => Result.Err(e),
+            }
+        }
+        Command.Diff(c) => {
+            let mut cmd = c
+            match with_config(&mut cmd.scan) {
+                Result.Ok(()) => run_diff_command(&cmd),
+                Result.Err(e) => Result.Err(e),
+            }
+        }
+        Command.Snapshot(c) => {
+            let mut cmd = c
+            match with_config(&mut cmd.scan) {
+                Result.Ok(()) => snapshot.run_snapshot_command(&cmd),
+                Result.Err(e) => Result.Err(e),
+            }
+        }
+        Command.History(c) => snapshot.run_history_command(&c),
+        Command.Mcp(c) => run_mcp_command(&c),
+        Command.Config(c) => run_config_command(&c),
+    }
+    match res {
+        Result.Ok(()) => EXIT_OK,
+        Result.Err(e) => {
+            if !e.message.is_empty() {
+                eprintln("fastdir: {e.message}")
+            }
+            e.code
+        }
+    }
+}
+
+/// Applies `--config` to `args`; a bad config file is a usage error (exit 2).
+priv fn with_config(scan_args: &mut ScanArgs): Result<(), CliError> {
+    match config.apply(scan_args) {
+        Result.Ok(()) => Result.Ok(()),
+        Result.Err(e) => Result.Err(CliError.new(EXIT_USAGE, e)),
+    }
+}
+
+priv fn run_mcp_command(c: &McpCommand): Result<(), CliError> {
+    let defaults = match c.config {
+        Option.Some(source) => match config.load(&source) {
+            Result.Ok(s) => config.options_from(&s),
+            Result.Err(e) => return Result.Err(CliError.new(EXIT_USAGE, e)),
+        }
+        Option.None => {
+            let mut d = ScanOptions.default()
+            d.use_mft = true
+            d
+        }
+    }
+    match mcp.serve(c.allow_destructive, defaults) {
+        Result.Ok(()) => Result.Ok(()),
+        Result.Err(e) => Result.Err(io_error(e)),
+    }
+}
+
+priv fn run_config_command(c: &ConfigCommand): Result<(), CliError> {
+    let settings = match config.load(&c.source) {
+        Result.Ok(s) => s,
+        Result.Err(e) => return Result.Err(CliError.new(EXIT_USAGE, e)),
+    }
+    let source = match c.source {
+        ConfigSource.Default => fastdir_settings.config_path() orelse String.new(),
+        ConfigSource.File(p) => p.as_str().to_string(),
+    }
+    let doc = config.describe(&config.options_from(&settings), source.as_str())
+    let text = doc.to_pretty()
+    print_stdout("{text}\n")
+    Result.Ok(())
+}
+
+fn html_not_supported(): CliError {
+    CliError.new(EXIT_USAGE, "--format html is only available for `fastdir scan`")
+}
+
+fn format_unsupported(fmt: Format): CliError {
+    let message = match fmt {
+        Format.Ndjson => "--format ndjson is only valid for scan and top",
+        _ => "--format bin is only valid for scan",
+    }
+    CliError.new(EXIT_USAGE, message)
+}
+
+priv fn print_stdout(text: str) {
+    let mut out = BufWriter.with_capacity(65536, io.stdout())
+    let _ = out.write_all(text.as_bytes())
+    let _ = out.flush()
+}
+
+priv fn io_error(e: io.IoError): CliError {
+    // The reader went away, or on Windows standard output was closed from the start (ERROR_INVALID_HANDLE).
+    if e.kind() == io.IoErrorKind.BrokenPipe || (target.os == target.Os.Windows && e.os_code() == Option.Some(6)) {
+        return CliError.new(EXIT_OK, "")
+    }
+    CliError.new(EXIT_ERROR, "{io_text(&e)}")
+}
+
+/// Convert `p` to an absolute path without requiring it to exist.
+fn make_absolute(p: &Path): Result<Path, CliError> {
+    match fsops.absolute(p.as_str()) {
+        Result.Ok(abs) => Result.Ok(Path.new(abs)),
+        Result.Err(e) => Result.Err(CliError.new(EXIT_NOT_FOUND, "{p.as_str()}: {e}")),
+    }
+}
+
+priv fn classify_path_error(p: &Path, e: io.IoError): CliError {
+    let shown = p.as_str()
+    match e.kind() {
+        io.IoErrorKind.NotFound => CliError.new(EXIT_NOT_FOUND, "{shown}: path not found"),
+        io.IoErrorKind.PermissionDenied => CliError.new(EXIT_PERMISSION, "{shown}: permission denied"),
+        _ => CliError.new(EXIT_ERROR, "{shown}: {io_text(&e)}"),
+    }
+}
+
+/// Make `path` absolute and check it is a readable directory.
+fn resolve_root(p: &Path): Result<Path, CliError> {
+    let abs = make_absolute(p)?
+    let meta = match fs.metadata(abs.as_str()) {
+        Result.Ok(m) => m,
+        Result.Err(e) => return Result.Err(classify_path_error(p, e)),
+    }
+    if !meta.is_dir() {
+        return Result.Err(CliError.new(EXIT_NOT_FOUND, "{p.as_str()}: not a directory"))
+    }
+    if let Result.Err(e) = fs.read_dir(abs.as_str()) {
+        return Result.Err(classify_path_error(p, e))
+    }
+    Result.Ok(abs)
+}
+
+/// A finished scan plus the facts the documents report about it.
+struct Scanned {
+    tree: Tree,
+    meta: ScanMeta,
+}
+
+/// Scan `args.path`, reporting progress on stderr unless `args.quiet`.
+/// `Ctrl+C` cancels the scan and yields `EXIT_CANCELLED`.
+fn scan_with_progress(scan_args: &ScanArgs): Result<Scanned, CliError> {
+    scan_with(scan_args, Option.None)
+}
+
+priv fn scan_with(scan_args: &ScanArgs, obs: Option<&stream.ScanStream>): Result<Scanned, CliError> {
+    let root = resolve_root(&scan_args.path)?
+    signal.install()
+    let progress = Shared.new(Progress.default())
+    let done = Channel<()>.unbounded()
+    let p_clone = progress.clone()
+    let d_clone = done.clone()
+    let quiet = scan_args.quiet
+    let reporter = thread.spawn(|| { report_progress(p_clone.get(), d_clone, quiet) })
+    let scanned_at = schema.now_iso()
+    let options = scan_args.scan_options()
+    let mut result = match obs {
+        Option.Some(s) => {
+            s.start(scanned_at.as_str(), &progress)
+            scanner.scan_observed(root.clone(), progress.clone(), &options, s)
+        }
+        Option.None => scanner.scan(root.clone(), progress.clone(), &options),
+    }
+    let packages: usize = if result.cancelled || signal.interrupted() || progress.get().cancelled() {
+        0
+    } else {
+        match obs {
+            Option.Some(s) => windows_apps.recover_packages_observed(&mut result.tree, &options, progress.get(), s),
+            Option.None => windows_apps.recover_packages(&mut result.tree, &options, progress.get()),
+        }
+    }
+    done.close()
+    let _ = reporter.join()
+    if let Option.Some(s) = obs {
+        if let Option.Some(e) = s.take_error() {
+            return Result.Err(io_error(e))
+        }
+    }
+    if result.cancelled || signal.interrupted() {
+        return Result.Err(CliError.new(EXIT_CANCELLED, "scan cancelled"))
+    }
+    let errors = progress.get().errors.load()
+    let tree = result.tree
+    if !scan_args.quiet {
+        let rn = tree.root()
+        let mut line = "Scanned {root.as_str()}: {format.count(rn.files as u64)} files, {format.count(rn.dirs as u64)} folders, {format.bytes(rn.size)} in {format.duration(result.elapsed)}"
+        if result.used_mft {
+            line.push_str(" (read from the NTFS MFT)")
+        } else if options.use_mft {
+            line.push_str(" (MFT unavailable, walked the folders)")
+        }
+        if errors > 0 {
+            line.push_str(" ({format.count(errors)} unreadable)")
+        }
+        if packages > 0 {
+            line.push_str("; {format.count(packages as u64)} Store packages read individually")
+        }
+        eprintln(line)
+    }
+    Result.Ok(Scanned {
+        tree: tree,
+        meta: ScanMeta {
+            root: root,
+            scanned_at: scanned_at,
+            elapsed_ms: result.elapsed.as_millis() as u64,
+            errors: errors,
+        },
+    })
+}
+
+/// Wait a moment for the work to end. Closing the channel ends the wait at once.
+priv fn waiting(done: &Channel<()>): bool {
+    match done.recv_timeout(time.Duration.from_millis(50)) {
+        TryRecv.Closed => false,
+        _ => true,
+    }
+}
+
+priv fn report_progress(progress: &Progress, done: Channel<()>, quiet: bool) {
+    let live = !quiet && io.stderr().is_terminal()
+    let mut last_draw = time.Instant.now()
+    let mut drew = false
+    while waiting(&done) {
+        if signal.interrupted() {
+            progress.cancel.store(true)
+        }
+        if live && last_draw.elapsed().as_millis() >= 250 {
+            last_draw = time.Instant.now()
+            let cur = progress.current.lock(|s: &mut String|: String { (*s).clone() })
+            let raw = "Scanning... {format.count(progress.files.load())} files, {format.count(progress.dirs.load())} folders, {format.bytes(progress.bytes.load())}  {cur}"
+            let line = clip_pad_110(raw.as_str())
+            eprint("\r{line}")
+            drew = true
+        }
+    }
+    if drew {
+        let mut blanks = String.with_capacity(112)
+        blanks.push('\r')
+        for _ in 0..110 {
+            blanks.push(' ')
+        }
+        blanks.push('\r')
+        eprint(blanks)
+    }
+}
+
+priv fn clip_pad_110(raw: str): String {
+    let mut out = String.with_capacity(110)
+    let mut count: usize = 0
+    for ch in raw.chars() {
+        if count >= 110 {
+            break
+        }
+        out.push(ch)
+        count += 1
+    }
+    while count < 110 {
+        out.push(' ')
+        count += 1
+    }
+    out
+}
+
+/// Open output sink: buffered file or stdout.
+struct CliOutput {
+    stdout: Option<BufWriter<io.Stdout>>,
+    file: Option<BufWriter<fs.File>>,
+}
+
+CliOutput {
+    fn stdout(): CliOutput {
+        CliOutput { stdout: Option.Some(BufWriter.with_capacity(65536, io.stdout())), file: Option.None }
+    }
+
+    fn file(f: BufWriter<fs.File>): CliOutput {
+        CliOutput { stdout: Option.None, file: Option.Some(f) }
+    }
+}
+
+CliOutput : Write {
+    fn write(&mut self, buf: [u8]): Result<usize, io.IoError> {
+        if let Option.Some(mut s) = self.stdout.take() {
+            let res = s.write(buf)
+            self.stdout = Option.Some(s)
+            return res
+        }
+        if let Option.Some(mut f) = self.file.take() {
+            let res = f.write(buf)
+            self.file = Option.Some(f)
+            return res
+        }
+        Result.Ok(buf.len())
+    }
+
+    fn flush(&mut self): Result<(), io.IoError> {
+        if let Option.Some(mut s) = self.stdout.take() {
+            let res = s.flush()
+            self.stdout = Option.Some(s)
+            return res
+        }
+        if let Option.Some(mut f) = self.file.take() {
+            let res = f.flush()
+            self.file = Option.Some(f)
+            return res
+        }
+        Result.Ok(())
+    }
+}
+
+/// Open the destination of `out`: a buffered file or stdout.
+priv fn open_output(out: &OutputArgs): Result<CliOutput, CliError> {
+    match out.output {
+        Option.None => Result.Ok(CliOutput.stdout()),
+        Option.Some(p) => match fs.File.create(p.as_str()) {
+            Result.Ok(f) => Result.Ok(CliOutput.file(BufWriter.new(f))),
+            Result.Err(e) => {
+                let code = if e.kind() == io.IoErrorKind.PermissionDenied { EXIT_PERMISSION } else { EXIT_ERROR }
+                Result.Err(CliError.new(code, "{p.as_str()}: {io_text(&e)}"))
+            }
+        }
+    }
+}
+
+fn write_json_val(out: &OutputArgs, value: &JsonVal): Result<(), CliError> {
+    let mut text = if out.pretty { value.to_pretty() } else { value.to_compact() }
+    text.push('\n')
+    write_text_output(out, text.as_str())
+}
+
+fn write_text_output(out: &OutputArgs, text: str): Result<(), CliError> {
+    let mut w = open_output(out)?
+    if let Result.Err(e) = w.write_all(text.as_bytes()) {
+        return Result.Err(io_error(e))
+    }
+    if let Result.Err(e) = w.flush() {
+        return Result.Err(io_error(e))
+    }
+    Result.Ok(())
+}
+
+priv fn run_scan_command(c: &ScanCommand): Result<(), CliError> {
+    if c.out.format == Format.Html && c.filter.is_active() {
+        return Result.Err(
+            CliError.new(
+                EXIT_USAGE,
+                "filters (--name, --ext, --min-size, ...) are not supported with --format html",
+            ),
+        )
+    }
+    if c.out.format == Format.Ndjson {
+        return run_scan_stream(c)
+    }
+    let scanned = scan_with_progress(&c.scan)?
+    let has_filter = c.filter.is_active()
+    let empty: [u32; 0] = []
+    match c.out.format {
+        Format.Json => {
+            let mut w = open_output(&c.out)?
+            let shape = TreeShape { max_depth: c.max_depth, include_files: c.include_files }
+            let res = if has_filter {
+                let view = FilterView.new(&scanned.tree, &c.filter)
+                write_scan_json(
+                    &mut w,
+                    &scanned.meta,
+                    &scanned.tree,
+                    empty[0..0],
+                    shape,
+                    Option.Some(&view),
+                    c.out.pretty,
+                )
+            } else {
+                write_scan_json(&mut w, &scanned.meta, &scanned.tree, empty[0..0], shape, Option.None, c.out.pretty)
+            }
+            if let Result.Err(e) = res {
+                return Result.Err(io_error(e))
+            }
+            if let Result.Err(e) = w.write_all("\n".as_bytes()) {
+                return Result.Err(io_error(e))
+            }
+            if let Result.Err(e) = w.flush() {
+                return Result.Err(io_error(e))
+            }
+            Result.Ok(())
+        }
+        Format.Csv => {
+            let mut w = open_output(&c.out)?
+            let options = ExportOptions { max_depth: c.max_depth, include_files: c.include_files }
+            let f_opt = if has_filter { Option.Some(&c.filter) } else { Option.None }
+            if let Result.Err(e) = export_csv_filtered(&scanned.tree, empty[0..0], &options, f_opt, &mut w) {
+                return Result.Err(CliError.new(EXIT_ERROR, "{e}"))
+            }
+            if let Result.Err(e) = w.flush() {
+                return Result.Err(io_error(e))
+            }
+            Result.Ok(())
+        }
+        Format.Html => {
+            let mut w = open_output(&c.out)?
+            let mut options = ReportOptions.default()
+            options.max_depth = c.max_depth
+            options.include_files = c.include_files
+            if let Result.Err(e) = export_html(&scanned.tree, empty[0..0], &options, &mut w) {
+                return Result.Err(CliError.new(EXIT_ERROR, "{e}"))
+            }
+            if let Result.Err(e) = w.flush() {
+                return Result.Err(io_error(e))
+            }
+            Result.Ok(())
+        }
+        Format.Binary => {
+            let mut w = open_output(&c.out)?
+            let options = ExportOptions { max_depth: c.max_depth, include_files: c.include_files }
+            let scanned_at = schema.parse_iso(scanned.meta.scanned_at.as_str()) orelse 0
+            let f_opt = if has_filter { Option.Some(&c.filter) } else { Option.None }
+            if let Result.Err(e) = scanfile.export_binary_filtered(
+                &scanned.tree,
+                empty[0..0],
+                &options,
+                scanned_at,
+                f_opt,
+                &mut w,
+            ) {
+                return Result.Err(CliError.new(EXIT_ERROR, "{e}"))
+            }
+            if let Result.Err(e) = w.flush() {
+                return Result.Err(io_error(e))
+            }
+            Result.Ok(())
+        }
+        Format.Ndjson => panic("streamed by run_scan_stream"),
+    }
+}
+
+priv fn run_scan_stream(c: &ScanCommand): Result<(), CliError> {
+    let root = resolve_root(&c.scan.path)?
+    let f_opt = if c.filter.is_active() { Option.Some(c.filter.clone()) } else { Option.None }
+    let sink = match c.out.output {
+        Option.None => stream.StreamSink.stdout(),
+        Option.Some(p) => match fs.File.create(p.as_str()) {
+            Result.Ok(f) => stream.StreamSink.file(f),
+            Result.Err(e) => {
+                let code = if e.kind() == io.IoErrorKind.PermissionDenied { EXIT_PERMISSION } else { EXIT_ERROR }
+                return Result.Err(CliError.new(code, "{p.as_str()}: {io_text(&e)}"))
+            }
+        }
+    }
+    let s = stream.ScanStream.new(root, c.max_depth, c.include_files, f_opt, sink)
+    let scanned = scan_with(&c.scan, Option.Some(&s))?
+    match s.finish(&scanned.meta, &scanned.tree) {
+        Result.Ok(()) => Result.Ok(()),
+        Result.Err(e) => Result.Err(io_error(e)),
+    }
+}
+
+priv fn run_top_command(c: &TopCommand): Result<(), CliError> {
+    let scanned = scan_with_progress(&c.scan)?
+    let empty: [u32; 0] = []
+    let files = scanned.tree.top_files_in_where(
+        empty[0..0],
+        c.limit,
+        |node: &fastdir_core.model.Node, name: str, ext: Option<str>|: bool { c.filter.matches(name, node, ext) },
+    )
+    match c.out.format {
+        Format.Json => {
+            let doc = schema.top_doc(&scanned.meta, &scanned.tree, files.as_slice(), c.limit)
+            write_json_val(&c.out, &doc)
+        }
+        Format.Csv => {
+            let text = schema.top_csv(&scanned.tree, files.as_slice())
+            write_text_output(&c.out, text.as_str())
+        }
+        Format.Html => Result.Err(html_not_supported()),
+        Format.Ndjson => {
+            let mut w = open_output(&c.out)?
+            if let Result.Err(e) = stream.write_top(&mut w, &scanned.meta, &scanned.tree, files.as_slice(), c.limit) {
+                return Result.Err(io_error(e))
+            }
+            Result.Ok(())
+        }
+        Format.Binary => Result.Err(format_unsupported(c.out.format)),
+    }
+}
+
+priv fn run_duplicates_command(c: &DuplicatesCommand): Result<(), CliError> {
+    let scanned = scan_with_progress(&c.scan)?
+    signal.install()
+    let progress = Shared.new(DuplicateProgress.default())
+    let done = Channel<()>.unbounded()
+    let p_clone = progress.clone()
+    let d_clone = done.clone()
+    let quiet = c.scan.quiet
+    let reporter = thread.spawn(|| { report_duplicate_progress(p_clone.get(), d_clone, quiet) })
+    let options = DuplicateOptions {
+        min_size: c.min_size,
+        extensions: c.extensions.clone(),
+        limit: c.limit,
+        threads: c.scan.threads,
+    }
+    let empty: [u32; 0] = []
+    let report = duplicates.find(&scanned.tree, empty[0..0], &options, progress.clone())
+    done.close()
+    let _ = reporter.join()
+    if report.cancelled || signal.interrupted() {
+        return Result.Err(CliError.new(EXIT_CANCELLED, "duplicates cancelled"))
+    }
+    if !c.scan.quiet {
+        let limited = match c.limit {
+            Option.Some(lim) => lim < report.total_groups,
+            Option.None => false,
+        }
+        let shown = if limited {
+            "{format.count(report.total_groups as u64)} (showing {format.count(report.groups.len() as u64)})"
+        } else {
+            format.count(report.total_groups as u64)
+        }
+        let mut line = "Found {shown} duplicate groups: {format.bytes(report.total_wasted)} reclaimable ({format.bytes(report.bytes_hashed)} hashed in {format.duration(report.elapsed)})"
+        if report.hash_errors > 0 {
+            line.push_str(" ({format.count(report.hash_errors)} unreadable)")
+        }
+        eprintln(line)
+    }
+    match c.out.format {
+        Format.Json => {
+            let doc = schema.duplicates_doc(&scanned.meta, &report, &options)
+            write_json_val(&c.out, &doc)
+        }
+        Format.Csv => {
+            let text = schema.duplicates_csv(&report)
+            write_text_output(&c.out, text.as_str())
+        }
+        Format.Html => Result.Err(html_not_supported()),
+        Format.Binary | Format.Ndjson => Result.Err(format_unsupported(c.out.format)),
+    }
+}
+
+priv fn report_duplicate_progress(progress: &DuplicateProgress, done: Channel<()>, quiet: bool) {
+    let live = !quiet && io.stderr().is_terminal()
+    let mut last_draw = time.Instant.now()
+    let mut drew = false
+    while waiting(&done) {
+        if signal.interrupted() {
+            progress.cancel.store(true)
+        }
+        if live && last_draw.elapsed().as_millis() >= 250 {
+            last_draw = time.Instant.now()
+            let cur = progress.current_path()
+            let raw = "Hashing... {format.count(progress.files())} files, {format.bytes(progress.bytes())}  {cur}"
+            let line = clip_pad_110(raw.as_str())
+            eprint("\r{line}")
+            drew = true
+        }
+    }
+    if drew {
+        let mut blanks = String.with_capacity(112)
+        blanks.push('\r')
+        for _ in 0..110 {
+            blanks.push(' ')
+        }
+        blanks.push('\r')
+        eprint(blanks)
+    }
+}
+
+priv struct LoadedScan {
+    tree: Tree,
+    side: diff.DiffSide,
+}
+
+priv fn load_saved_scan(p: &Path): Result<LoadedScan, CliError> {
+    let meta = match fs.metadata(p.as_str()) {
+        Result.Ok(m) => m,
+        Result.Err(e) => return Result.Err(classify_path_error(p, e)),
+    }
+    if !meta.is_file() {
+        return Result.Err(CliError.new(EXIT_NOT_FOUND, "{p.as_str()}: not a saved scan file"))
+    }
+    let file = match fs.File.open(p.as_str()) {
+        Result.Ok(f) => f,
+        Result.Err(e) => return Result.Err(classify_path_error(p, e)),
+    }
+    let imported = match scanfile.import_scan(file) {
+        Result.Ok(imp) => imp,
+        Result.Err(e) => return Result.Err(CliError.new(EXIT_ERROR, "{p.as_str()}: {e}")),
+    }
+    let side = diff.DiffSide.new(imported.tree.root_path.as_str(), schema.iso_time(imported.scanned_at))
+    Result.Ok(LoadedScan { tree: imported.tree, side: side })
+}
+
+priv fn load_new_scan(p: &Path, scan_args: &ScanArgs): Result<LoadedScan, CliError> {
+    let meta = match fs.metadata(p.as_str()) {
+        Result.Ok(m) => m,
+        Result.Err(e) => return Result.Err(classify_path_error(p, e)),
+    }
+    if meta.is_file() {
+        return load_saved_scan(p)
+    }
+    if !meta.is_dir() {
+        return Result.Err(CliError.new(EXIT_NOT_FOUND, "{p.as_str()}: not a file or directory"))
+    }
+    let scanned = scan_with_progress(scan_args)?
+    let side = diff.DiffSide.new(scanned.meta.root.as_str(), Option.Some(scanned.meta.scanned_at.clone()))
+    Result.Ok(LoadedScan { tree: scanned.tree, side: side })
+}
+
+priv fn run_diff_command(c: &DiffCommand): Result<(), CliError> {
+    let old = load_saved_scan(&c.old)?
+    let new = load_new_scan(&c.new, &c.scan)?
+    let scan_diff = fastdir_core.diff.build(&old.tree, &new.tree)
+    let doc = diff.document(&scan_diff, &new.tree, &old.side, &new.side, c.min_change, c.max_depth, c.limit)
+    match c.out.format {
+        Format.Json => {
+            let jdoc = doc.to_json()
+            write_json_val(&c.out, &jdoc)
+        }
+        Format.Csv => {
+            let text = diff.csv(doc.entries.as_slice())
+            write_text_output(&c.out, text.as_str())
+        }
+        Format.Html => Result.Err(html_not_supported()),
+        Format.Binary | Format.Ndjson => Result.Err(format_unsupported(c.out.format)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn mk_argv(list: [str]): List<String> {
+    let mut out = List<String>.with_capacity(list.len())
+    for s in list {
+        out.push(s.to_string())
+    }
+    out
+}
+
+test "cli: resolve_root_classifies_errors" {
+    let missing = Path.new("fastdir-cli-test-definitely-missing")
+    assert_eq(resolve_root(&missing).unwrap_err().code, EXIT_NOT_FOUND)?
+
+    let dir = Path.new("fastdir-cli-test-root")
+    let _ = fs.remove_dir_all(dir.as_str())
+    fs.create_dir_all(dir.as_str()).unwrap()
+    let file = dir.join("f.txt")
+    io.write_file(file.as_str(), "hello").unwrap()
+    assert_eq(resolve_root(&file).unwrap_err().code, EXIT_NOT_FOUND)?
+    let resolved = resolve_root(&dir).unwrap()
+    assert(resolved.is_absolute())?
+    let _ = fs.remove_dir_all(dir.as_str())
+}
+
+test "cli: duplicates_writes_versioned_json_to_a_file" {
+    let dir = Path.new("fastdir-cli-dupes")
+    let _ = fs.remove_dir_all(dir.as_str())
+    fs.create_dir_all(dir.as_str()).unwrap()
+    io.write_file(dir.join("a.bin").as_str(), "identical").unwrap()
+    io.write_file(dir.join("b.bin").as_str(), "identical").unwrap()
+    io.write_file(dir.join("c.bin").as_str(), "different").unwrap()
+    let out = Path.new("fastdir-cli-dupes-out.json")
+    let code = run(&mk_argv(["duplicates", dir.as_str(), "-q", "--min-size", "1", "-o", out.as_str()][0..7]))
+    assert_eq(code, EXIT_OK)?
+    let doc = json.Document.parse(io.read_to_string(out.as_str()).unwrap()).unwrap()
+    assert_eq(doc.pointer("/schema").unwrap().unwrap().as_str(), Option.Some("fastdir.duplicates"))?
+    assert_eq(doc.pointer("/version").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1 as u64))?
+    assert_eq(doc.pointer("/total_groups").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1 as u64))?
+    assert_eq(doc.pointer("/total_wasted").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(9 as u64))?
+    assert_eq(doc.pointer("/groups/0/size").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(9 as u64))?
+    assert_eq(doc.pointer("/groups/0/files").unwrap().unwrap().as_array().unwrap().len(), 2)?
+    let _ = fs.remove_file(out.as_str())
+    let _ = fs.remove_dir_all(dir.as_str())
+}
+
+test "cli: usage_error_exit_code" {
+    assert_eq(run(&mk_argv(["scan"][0..1])), EXIT_USAGE)?
+    assert_eq(run(&mk_argv(["bogus"][0..1])), EXIT_USAGE)?
+    assert_eq(run(&mk_argv(["--version"][0..1])), EXIT_OK)?
+}
+
+test "cli: scan_missing_path_exit_code" {
+    assert_eq(run(&mk_argv(["scan", "-q", "fastdir-cli-test-definitely-missing"][0..3])), EXIT_NOT_FOUND)?
+}
+
+test "cli: scan_writes_versioned_json_to_a_file" {
+    let dir = Path.new("fastdir-cli-scan")
+    let _ = fs.remove_dir_all(dir.as_str())
+    fs.create_dir_all(dir.join("sub").as_str()).unwrap()
+    let mut big = List<u8>.with_capacity(3000)
+    for _ in 0..3000 {
+        big.push(0)
+    }
+    fs.write(dir.join("sub").join("a.bin").as_str(), big.as_slice()).unwrap()
+    io.write_file(dir.join("b.txt").as_str(), "hi").unwrap()
+    let out = Path.new("fastdir-cli-scan-out.json")
+    let code = run(&mk_argv(["scan", dir.as_str(), "-q", "-o", out.as_str()][0..5]))
+    assert_eq(code, EXIT_OK)?
+    let doc = json.Document.parse(io.read_to_string(out.as_str()).unwrap()).unwrap()
+    assert_eq(doc.pointer("/schema").unwrap().unwrap().as_str(), Option.Some("fastdir.scan"))?
+    assert_eq(doc.pointer("/version").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1 as u64))?
+    assert_eq(doc.pointer("/tree/size").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(3002 as u64))?
+    assert_eq(doc.pointer("/tree/files").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(2 as u64))?
+    assert_eq(doc.pointer("/tree/folders").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1 as u64))?
+    assert_eq(doc.pointer("/tree/children/0/name").unwrap().unwrap().as_str(), Option.Some("sub"))?
+    let _ = fs.remove_file(out.as_str())
+    let _ = fs.remove_dir_all(dir.as_str())
+}
+
+test "cli: scan_writes_a_self_contained_html_report" {
+    let dir = Path.new("fastdir-cli-html")
+    let _ = fs.remove_dir_all(dir.as_str())
+    fs.create_dir_all(dir.join("sub").as_str()).unwrap()
+    let mut big = List<u8>.with_capacity(3000)
+    for _ in 0..3000 {
+        big.push(0)
+    }
+    fs.write(dir.join("sub").join("big.bin").as_str(), big.as_slice()).unwrap()
+    io.write_file(dir.join("b.txt").as_str(), "hi").unwrap()
+    let out = Path.new("fastdir-cli-html-out.html")
+    let code = run(&mk_argv(["scan", dir.as_str(), "-q", "--format", "html", "-o", out.as_str()][0..7]))
+    assert_eq(code, EXIT_OK)?
+    let html = io.read_to_string(out.as_str()).unwrap()
+    assert(html.starts_with("<!DOCTYPE html>"))?
+    assert(html.contains("src=\"data:image/png;base64,"))?
+    assert(html.contains("big.bin"))?
+    assert(!html.contains("http://") && !html.contains("https://"))?
+    let _ = fs.remove_file(out.as_str())
+
+    let code2 = run(
+        &mk_argv(["scan", dir.as_str(), "-q", "--format", "html", "--ext", "bin", "-o", out.as_str()][0..9]),
+    )
+    assert_eq(code2, EXIT_USAGE)?
+    let _ = fs.remove_file(out.as_str())
+    let _ = fs.remove_dir_all(dir.as_str())
+}
+
+test "cli: scan_filters_keep_matches_and_ancestors" {
+    let dir = Path.new("fastdir-cli-filter")
+    let _ = fs.remove_dir_all(dir.as_str())
+    fs.create_dir_all(dir.join("sub").as_str()).unwrap()
+    let mut b3000 = List<u8>.with_capacity(3000)
+    for _ in 0..3000 {
+        b3000.push(0)
+    }
+    let mut b2000 = List<u8>.with_capacity(2000)
+    for _ in 0..2000 {
+        b2000.push(0)
+    }
+    let mut b5000 = List<u8>.with_capacity(5000)
+    for _ in 0..5000 {
+        b5000.push(0)
+    }
+    let mut b10 = List<u8>.with_capacity(10)
+    for _ in 0..10 {
+        b10.push(0)
+    }
+    fs.write(dir.join("sub").join("a.iso").as_str(), b3000.as_slice()).unwrap()
+    fs.write(dir.join("sub").join("b.txt").as_str(), b10.as_slice()).unwrap()
+    fs.write(dir.join("c.iso").as_str(), b2000.as_slice()).unwrap()
+    fs.write(dir.join("d.txt").as_str(), b5000.as_slice()).unwrap()
+    let out = Path.new("fastdir-cli-filter-out.json")
+    assert_eq(
+        run(&mk_argv(["scan", dir.as_str(), "-q", "--name", "*.iso", "--min-size", "1KB", "-o", out.as_str()][0..9])),
+        EXIT_OK,
+    )?
+    let doc = json.Document.parse(io.read_to_string(out.as_str()).unwrap()).unwrap()
+    assert_eq(doc.pointer("/tree/size").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(10010 as u64))?
+    assert_eq(doc.pointer("/tree/files").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(4 as u64))?
+    let kids = doc.pointer("/tree/children").unwrap().unwrap().as_array().unwrap()
+    assert_eq(kids.len(), 2)?
+    assert_eq(kids[0].get("name").unwrap().as_str(), Option.Some("sub"))?
+    assert_eq(kids[1].get("name").unwrap().as_str(), Option.Some("c.iso"))?
+    assert_eq(kids[0].get("size").unwrap().as_number().unwrap().as_u64(), Option.Some(3010 as u64))?
+    assert_eq(kids[0].get("files").unwrap().as_number().unwrap().as_u64(), Option.Some(2 as u64))?
+    let sub_kids = kids[0].get("children").unwrap().as_array().unwrap()
+    assert_eq(sub_kids.len(), 1)?
+    assert_eq(sub_kids[0].get("name").unwrap().as_str(), Option.Some("a.iso"))?
+    let _ = fs.remove_file(out.as_str())
+    let _ = fs.remove_dir_all(dir.as_str())
+}
+
+test "cli: top_filters_choose_which_files_are_ranked" {
+    let dir = Path.new("fastdir-cli-top")
+    let _ = fs.remove_dir_all(dir.as_str())
+    fs.create_dir_all(dir.join("sub").as_str()).unwrap()
+    let mut b3000 = List<u8>.with_capacity(3000)
+    for _ in 0..3000 {
+        b3000.push(0)
+    }
+    let mut b2000 = List<u8>.with_capacity(2000)
+    for _ in 0..2000 {
+        b2000.push(0)
+    }
+    let mut b5000 = List<u8>.with_capacity(5000)
+    for _ in 0..5000 {
+        b5000.push(0)
+    }
+    let mut b10 = List<u8>.with_capacity(10)
+    for _ in 0..10 {
+        b10.push(0)
+    }
+    fs.write(dir.join("sub").join("a.iso").as_str(), b3000.as_slice()).unwrap()
+    fs.write(dir.join("sub").join("b.txt").as_str(), b10.as_slice()).unwrap()
+    fs.write(dir.join("c.iso").as_str(), b2000.as_slice()).unwrap()
+    fs.write(dir.join("d.txt").as_str(), b5000.as_slice()).unwrap()
+    let out = Path.new("fastdir-cli-top-out.json")
+    assert_eq(
+        run(&mk_argv(["top", dir.as_str(), "-q", "--ext", ".iso", "-n", "10", "-o", out.as_str()][0..9])),
+        EXIT_OK,
+    )?
+    let doc = json.Document.parse(io.read_to_string(out.as_str()).unwrap()).unwrap()
+    let files = doc.pointer("/files").unwrap().unwrap().as_array().unwrap()
+    assert_eq(files.len(), 2)?
+    assert_eq(files[0].get("name").unwrap().as_str(), Option.Some("a.iso"))?
+    assert_eq(files[1].get("name").unwrap().as_str(), Option.Some("c.iso"))?
+    assert_eq(doc.pointer("/total/size").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(10010 as u64))?
+    let _ = fs.remove_file(out.as_str())
+    let _ = fs.remove_dir_all(dir.as_str())
+}
+
+test "cli: diff_compares_a_saved_scan_with_a_live_folder" {
+    let dir = Path.new("fastdir-cli-diff")
+    let _ = fs.remove_dir_all(dir.as_str())
+    fs.create_dir_all(dir.join("sub").as_str()).unwrap()
+    let mut b1000 = List<u8>.with_capacity(1000)
+    for _ in 0..1000 {
+        b1000.push(0)
+    }
+    fs.write(dir.join("sub").join("a.bin").as_str(), b1000.as_slice()).unwrap()
+    io.write_file(dir.join("gone.txt").as_str(), "bye").unwrap()
+    let old = Path.new("fastdir-cli-diff-old.json")
+    let new_scan = Path.new("fastdir-cli-diff-new.json")
+    let diff_out = Path.new("fastdir-cli-diff-out.json")
+    let csv_out = Path.new("fastdir-cli-diff-out.csv")
+    assert_eq(run(&mk_argv(["scan", dir.as_str(), "-q", "-o", old.as_str()][0..5])), EXIT_OK)?
+
+    let mut b3000 = List<u8>.with_capacity(3000)
+    for _ in 0..3000 {
+        b3000.push(0)
+    }
+    let mut b500 = List<u8>.with_capacity(500)
+    for _ in 0..500 {
+        b500.push(0)
+    }
+    fs.write(dir.join("sub").join("a.bin").as_str(), b3000.as_slice()).unwrap()
+    let _ = fs.remove_file(dir.join("gone.txt").as_str())
+    fs.write(dir.join("added.bin").as_str(), b500.as_slice()).unwrap()
+
+    assert_eq(
+        run(&mk_argv(["diff", old.as_str(), dir.as_str(), "-q", "--pretty", "-o", diff_out.as_str()][0..7])),
+        EXIT_OK,
+    )?
+    let doc = json.Document.parse(io.read_to_string(diff_out.as_str()).unwrap()).unwrap()
+    assert_eq(doc.pointer("/schema").unwrap().unwrap().as_str(), Option.Some("fastdir.diff"))?
+    assert_eq(doc.pointer("/version").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1 as u64))?
+    let abs_dir = make_absolute(&dir).unwrap()
+    assert_eq(doc.pointer("/old/root").unwrap().unwrap().as_str(), Option.Some(abs_dir.as_str()))?
+    assert(doc.pointer("/old/scanned_at").unwrap().unwrap().as_str().is_some())?
+    assert(doc.pointer("/new/scanned_at").unwrap().unwrap().as_str().is_some())?
+    assert_eq(
+        doc.pointer("/total/delta").unwrap().unwrap().as_number().unwrap().as_i64(),
+        Option.Some((2000 + 500 - 3) as i64),
+    )?
+    let entries = doc.pointer("/entries").unwrap().unwrap().as_array().unwrap()
+    assert_eq(entries[0].get("path").unwrap().as_str(), Option.Some(abs_dir.as_str()))?
+    assert_eq(entries[0].get("status").unwrap().as_str(), Option.Some("changed"))?
+
+    assert_eq(run(&mk_argv(["scan", dir.as_str(), "-q", "-o", new_scan.as_str()][0..5])), EXIT_OK)?
+    assert_eq(
+        run(
+            &mk_argv(
+                [
+                    "diff",
+                    old.as_str(),
+                    new_scan.as_str(),
+                    "-q",
+                    "--format",
+                    "csv",
+                    "--min-change",
+                    "400",
+                    "-o",
+                    csv_out.as_str(),
+                ][0..10],
+            ),
+        ),
+        EXIT_OK,
+    )?
+    let csv_text = io.read_to_string(csv_out.as_str()).unwrap()
+    assert(csv_text.starts_with("path,type,status,old_size,new_size,delta,"))?
+    assert(!csv_text.contains("gone.txt"))?
+    assert(csv_text.contains("added.bin"))?
+    let _ = fs.remove_file(old.as_str())
+    let _ = fs.remove_file(new_scan.as_str())
+    let _ = fs.remove_file(diff_out.as_str())
+    let _ = fs.remove_file(csv_out.as_str())
+    let _ = fs.remove_dir_all(dir.as_str())
+}
+
+test "cli: binary_scan_round_trips_through_diff" {
+    let dir = Path.new("fastdir-cli-bin")
+    let _ = fs.remove_dir_all(dir.as_str())
+    fs.create_dir_all(dir.join("sub").as_str()).unwrap()
+    let mut b1000 = List<u8>.with_capacity(1000)
+    for _ in 0..1000 {
+        b1000.push(0)
+    }
+    fs.write(dir.join("sub").join("a.bin").as_str(), b1000.as_slice()).unwrap()
+    let saved = Path.new("fastdir-cli-bin.fdscan")
+    let diff_out = Path.new("fastdir-cli-bin-diff.json")
+    assert_eq(run(&mk_argv(["scan", dir.as_str(), "-q", "--format", "bin", "-o", saved.as_str()][0..7])), EXIT_OK)?
+    let bytes = fs.read(saved.as_str()).unwrap()
+    assert(bytes.len() >= 6)?
+    let mut i: usize = 0
+    while i < 6 {
+        assert_eq(bytes[i], scanfile.MAGIC[i])?
+        i += 1
+    }
+
+    let mut b4000 = List<u8>.with_capacity(4000)
+    for _ in 0..4000 {
+        b4000.push(0)
+    }
+    fs.write(dir.join("sub").join("a.bin").as_str(), b4000.as_slice()).unwrap()
+    assert_eq(run(&mk_argv(["diff", saved.as_str(), dir.as_str(), "-q", "-o", diff_out.as_str()][0..6])), EXIT_OK)?
+    let doc = json.Document.parse(io.read_to_string(diff_out.as_str()).unwrap()).unwrap()
+    assert_eq(doc.pointer("/total/delta").unwrap().unwrap().as_number().unwrap().as_i64(), Option.Some(3000 as i64))?
+    let abs_dir = make_absolute(&dir).unwrap()
+    assert_eq(doc.pointer("/old/root").unwrap().unwrap().as_str(), Option.Some(abs_dir.as_str()))?
+    assert_eq(run(&mk_argv(["top", dir.as_str(), "-q", "--format", "bin"][0..5])), EXIT_USAGE)?
+    let _ = fs.remove_file(saved.as_str())
+    let _ = fs.remove_file(diff_out.as_str())
+    let _ = fs.remove_dir_all(dir.as_str())
+}
+
+test "cli: snapshot_saves_prunes_and_history_reads_the_series" {
+    let base = Path.new("fastdir-cli-snap")
+    let _ = fs.remove_dir_all(base.as_str())
+    let data = base.join("data")
+    let snaps = base.join("snaps")
+    fs.create_dir_all(data.join("sub").as_str()).unwrap()
+    let mut b1000 = List<u8>.with_capacity(1000)
+    for _ in 0..1000 {
+        b1000.push(0)
+    }
+    fs.write(data.join("sub").join("a.bin").as_str(), b1000.as_slice()).unwrap()
+    assert_eq(run(&mk_argv(["snapshot", data.as_str(), "-q", "--dir", snaps.as_str()][0..5])), EXIT_OK)?
+    let root = make_absolute(&data).unwrap()
+    let first = history.list(&snaps, &root).unwrap()
+    assert_eq(first.len(), 1)?
+    assert(load_saved_scan(&first[0].path).is_ok())?
+
+    time.sleep(time.Duration.from_millis(1100))
+    let mut b3000 = List<u8>.with_capacity(3000)
+    for _ in 0..3000 {
+        b3000.push(0)
+    }
+    fs.write(data.join("sub").join("a.bin").as_str(), b3000.as_slice()).unwrap()
+    assert_eq(run(&mk_argv(["snapshot", data.as_str(), "-q", "--dir", snaps.as_str(), "--no-files"][0..6])), EXIT_OK)?
+    time.sleep(time.Duration.from_millis(1100))
+    assert_eq(run(&mk_argv(["snapshot", data.as_str(), "-q", "--dir", snaps.as_str(), "--keep", "2"][0..7])), EXIT_OK)?
+    let listed = history.list(&snaps, &root).unwrap()
+    assert_eq(listed.len(), 2)?
+    for s in listed.iter() {
+        assert(s.path != first[0].path)?
+    }
+
+    let out = base.join("history.json")
+    let sub = root.join("sub")
+    assert_eq(run(&mk_argv(["history", sub.as_str(), "--dir", snaps.as_str(), "-o", out.as_str()][0..6])), EXIT_OK)?
+    let doc = json.Document.parse(io.read_to_string(out.as_str()).unwrap()).unwrap()
+    assert_eq(doc.pointer("/schema").unwrap().unwrap().as_str(), Option.Some("fastdir.history"))?
+    let points = doc.pointer("/points").unwrap().unwrap().as_array().unwrap()
+    assert_eq(points.len(), 2)?
+    assert_eq(points[0].get("size").unwrap().as_number().unwrap().as_u64(), Option.Some(3000 as u64))?
+    assert(points[0].get("delta").unwrap().is_null())?
+    assert_eq(points[1].get("delta").unwrap().as_number().unwrap().as_i64(), Option.Some(0 as i64))?
+    assert_eq(doc.pointer("/change").unwrap().unwrap().as_number().unwrap().as_i64(), Option.Some(0 as i64))?
+    let _ = fs.remove_dir_all(base.as_str())
+}
+
+test "cli: diff_rejects_a_missing_or_non_scan_baseline" {
+    let missing = Path.new("fastdir-cli-diff-definitely-missing.json")
+    let dir = Path.new("fastdir-cli-diff-bad")
+    let _ = fs.remove_dir_all(dir.as_str())
+    fs.create_dir_all(dir.as_str()).unwrap()
+    assert_eq(run(&mk_argv(["diff", missing.as_str(), dir.as_str()][0..3])), EXIT_NOT_FOUND)?
+    let plain = dir.join("plain.json")
+    io.write_file(plain.as_str(), "not json").unwrap()
+    assert_eq(run(&mk_argv(["diff", plain.as_str(), dir.as_str(), "-q"][0..4])), EXIT_ERROR)?
+    let _ = fs.remove_dir_all(dir.as_str())
+}

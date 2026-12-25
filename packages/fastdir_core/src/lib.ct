@@ -1,0 +1,29 @@
+use actions
+use basket
+use categories
+use cleanup
+use compress
+use diff
+use drives
+use duplicates
+use elevate
+use export
+use filter
+use format
+use fsops
+use history
+use importer
+use integration
+use logo
+use mft
+use model
+use page
+use recycle
+use scanfile
+use scanner
+use sysprefs
+use windows_apps
+
+fn version(): str {
+    "0.4.1"
+}

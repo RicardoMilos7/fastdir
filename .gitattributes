@@ -5,3 +5,4 @@ PKGBUILD text eol=lf
 flake.lock text eol=lf
 *.desktop text eol=lf
 *.metainfo.xml text eol=lf
+*.ico binary

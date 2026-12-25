@@ -16,7 +16,8 @@
       # `nix run github:enekocm7/fastdir` starts the GUI;
       # `nix run github:enekocm7/fastdir#fastdir-cli -- scan /` the CLI.
       packages = forAllSystems (pkgs: rec {
-        fastdir = pkgs.callPackage ./packaging/nix/package.nix { };
+        carrot = pkgs.callPackage ./packaging/nix/carrot.nix { };
+        fastdir = pkgs.callPackage ./packaging/nix/package.nix { inherit carrot; };
         fastdir-cli = pkgs.writeShellScriptBin "fastdir-cli" ''exec ${fastdir}/bin/fastdir-cli "$@"'';
         default = fastdir;
       });
@@ -24,12 +25,6 @@
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.fastdir ];
-          packages = [
-            pkgs.cargo
-            pkgs.rustc
-            pkgs.clippy
-            pkgs.rustfmt
-          ];
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (
             self.packages.${pkgs.stdenv.hostPlatform.system}.fastdir.runtimeLibs
           );

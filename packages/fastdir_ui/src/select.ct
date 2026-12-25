@@ -1,0 +1,686 @@
+/// Selection, keyboard navigation and zoom, and opening, revealing and copying the selected item.
+
+use std.path
+
+use fastdir_core.actions
+use fastdir_core.fsops
+use fastdir_core.model.{Node, NodePath, Tree}
+use fastdir_settings.TreemapColorMode
+use fastdir_treemap.Direction
+use radish.{Effect, Input, PointerButton}
+
+use app.{FastDir, Focus, Msg, Phase}
+use lists.{ListTab, Row}
+use scroll.Place
+
+/// What a click does to the selection.
+enum ClickMode : Copy, Clone, Eq, Debug {
+    /// Select just this item.
+    Plain,
+    /// Ctrl+click: add to or remove from the selection.
+    Toggle,
+    /// Shift+click: select everything from the anchor to here.
+    Range,
+    /// Right click: keep a multi-selection if the item is part of it.
+    Context,
+}
+
+/// A press of the main button and the keys held with it.
+struct Press : Copy, Clone, Debug {
+    x: f64,
+    y: f64,
+    shift: bool,
+    /// Ctrl, or Cmd on macOS: the click adds to the selection or removes from it.
+    toggle: bool,
+}
+
+Press {
+    /// The press an input event reports, if it is one.
+    fn from(input: &Input): Option<Press> {
+        match *input {
+            Input.Down(x, y) => Option.Some(Press { x, y, shift: false, toggle: false }),
+            Input.ShiftDown(x, y) => Option.Some(Press { x, y, shift: true, toggle: false }),
+            Input.PointerDown(PointerButton.Primary, x, y, mods) => {
+                let toggle = if target.os == target.Os.MacOs { mods.meta } else { mods.ctrl }
+                Option.Some(Press { x, y, shift: mods.shift, toggle })
+            }
+            _ => Option.None,
+        }
+    }
+
+    /// What a click on a list row with these keys does.
+    fn mode(self): ClickMode {
+        if self.shift {
+            ClickMode.Range
+        } else if self.toggle {
+            ClickMode.Toggle
+        } else {
+            ClickMode.Plain
+        }
+    }
+}
+
+/// An item a file operation works on.
+struct Target : Clone, Debug {
+    path: NodePath,
+    fs: String,
+    is_dir: bool,
+    size: u64,
+    /// Files and folders this item stands for, itself included.
+    items: u64,
+}
+
+/// Document order: a folder comes right before what is inside it.
+fn path_order(a: [u32], b: [u32]): Ordering {
+    let n = a.len().min(b.len())
+    for i in 0..n {
+        if a[i] != b[i] {
+            return a[i].cmp(&b[i])
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+priv fn starts_with(at: [u32], root: [u32]): bool {
+    if at.len() < root.len() {
+        return false
+    }
+    for i in 0..root.len() {
+        if at[i] != root[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Where `at` is in a sorted selection, or where it would go.
+priv fn place_in(list: &List<NodePath>, at: [u32]): (usize, bool) {
+    let mut lo: usize = 0
+    let mut hi = list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match path_order(list[mid].as_slice(), at) {
+            Ordering.Less => lo = mid + 1,
+            Ordering.Greater => hi = mid,
+            Ordering.Equal => return (mid, true),
+        }
+    }
+    (lo, false)
+}
+
+FastDir {
+    // ------------------------------------------------------------------
+    // Queries
+    // ------------------------------------------------------------------
+
+    /// The cursor row of the directory tree, regardless of the active tab.
+    fn selected_tree_path(&self): Option<NodePath> {
+        let ix = self.selected orelse return Option.None
+        match self.rows.get(ix) {
+            Option.Some(r) => Option.Some(r.path.clone()),
+            Option.None => Option.None,
+        }
+    }
+
+    /// The active selection: the tree cursor, the top-files row or the duplicate copy.
+    fn selected_path(&self): Option<NodePath> {
+        match self.tab {
+            ListTab.Tree => self.selected_tree_path(),
+            ListTab.TopFiles => {
+                let ix = self.top_selected orelse return Option.None
+                match self.top_files.get(ix) {
+                    Option.Some(f) => Option.Some(f.path.clone()),
+                    Option.None => Option.None,
+                }
+            }
+            ListTab.Duplicates => self.selected_dup_path(),
+            // Removed items are gone from the tree, and a cleanup suggestion stands for a folder's
+            // contents: nothing here may reach the regular file commands.
+            ListTab.Removed | ListTab.Cleanup => Option.None,
+        }
+    }
+
+    fn is_marked(&self, at: [u32]): bool {
+        place_in(&self.marked, at).1
+    }
+
+    /// Every selected node path, sorted. Without a multi-selection this is just the cursor row.
+    fn selection(&self): List<NodePath> {
+        if !self.marked.is_empty() {
+            return self.marked.clone()
+        }
+        let mut out = List<NodePath>.new()
+        if let Option.Some(p) = self.selected_path() {
+            out.push(p)
+        }
+        out
+    }
+
+    /// Whether a refresh is running. Deletes and moves queue behind each other, but cannot start
+    /// while the tree is being scanned again.
+    fn is_refreshing(&self): bool {
+        self.busy.is_some()
+    }
+
+    fn is_busy(&self): bool {
+        self.busy.is_some() || self.op.is_some()
+    }
+
+    /// More than one item is selected.
+    fn is_multi(&self): bool {
+        self.marked.len() > 1
+    }
+
+    /// The selection as file operations see it: items inside another selected folder are dropped,
+    /// so nothing is counted or deleted twice, and pseudo-items never count.
+    fn targets(&self): List<Target> {
+        let tree = self.tree.clone() orelse return List<Target>.new()
+        let selection = self.selection()
+        tree.get().read(|t: &Tree| {
+                let mut out = List<Target>.new()
+                for at in selection.iter() {
+                    if let Option.Some(last) = out.last() {
+                        if starts_with(at.as_slice(), last.path.as_slice()) {
+                            continue
+                        }
+                    }
+                    let node = t.get(at.as_slice()) orelse continue
+                    let fs = t.fs_path(at.as_slice()) orelse continue
+                    if node.is_special() {
+                        continue
+                    }
+                    out.push(Target {
+                        path: at.clone(),
+                        fs: fs.as_str().to_string(),
+                        is_dir: node.is_dir(),
+                        size: node.size,
+                        items: if node.is_dir() { node.items() + 1 } else { 1 },
+                    })
+                }
+                out
+            })
+    }
+
+    /// Path, file-system path and folder flag of the cursor item.
+    fn selected_fs_path(&self): Option<(NodePath, String, bool)> {
+        let at = self.selected_path() orelse return Option.None
+        let tree = self.tree.clone() orelse return Option.None
+        tree.get().read(|t: &Tree|: Option<(NodePath, String, bool)> {
+                let node = t.get(at.as_slice()) orelse return Option.None
+                let fs = t.fs_path(at.as_slice()) orelse return Option.None
+                Option.Some((at.clone(), fs.as_str().to_string(), node.is_dir()))
+            })
+    }
+
+    /// The selection is exactly the scan root.
+    fn only_root(&self): bool {
+        let sel = self.selection()
+        sel.len() == 1 && sel[0].is_empty()
+    }
+
+    // ------------------------------------------------------------------
+    // Clicks
+    // ------------------------------------------------------------------
+
+    fn select_row(&mut self, at: usize) {
+        if self.rows.is_empty() {
+            return
+        }
+        let ix = at.min(self.rows.len() - 1)
+        self.selected = Option.Some(ix)
+        self.leave_treemap()
+        self.marked = List<NodePath>.new()
+        self.anchor = Option.Some(self.rows[ix].path.clone())
+        self.scroll_list_to(ix, Place.Top)
+        self.announce_selection()
+    }
+
+    /// Move the cursor keeping the anchor, selecting the range between them.
+    priv fn extend_row(&mut self, at: usize) {
+        if self.rows.is_empty() {
+            return
+        }
+        let ix = at.min(self.rows.len() - 1)
+        if self.anchor.is_none() {
+            self.anchor = self.selected_path()
+        }
+        let path = self.rows[ix].path.clone()
+        self.scroll_list_to(ix, Place.Top)
+        self.apply_click(path, ix, ClickMode.Range)
+    }
+
+    /// Apply a click on the item `at`, shown in row `ix`, to the selection.
+    fn apply_click(&mut self, at: NodePath, ix: usize, mode: ClickMode) {
+        // Drive pseudo-items are never part of a multi-selection.
+        let plain = !at.is_empty() && !self.node_is_special(at.as_slice())
+        match mode {
+            ClickMode.Context if self.marked.len() > 1 && self.is_marked(at.as_slice()) => {
+                self.selected = Option.Some(ix)
+            }
+            ClickMode.Toggle if plain => {
+                if self.marked.is_empty() {
+                    if let Option.Some(cur) = self.selected_path() {
+                        if !cur.is_empty() && !self.node_is_special(cur.as_slice()) {
+                            self.marked.push(cur)
+                        }
+                    }
+                }
+                let (place, found) = place_in(&self.marked, at.as_slice())
+                if found {
+                    let _ = self.marked.remove(place)
+                } else {
+                    self.marked.insert(place, at.clone())
+                }
+                // Unticking the last item leaves nothing selected.
+                self.selected = if self.marked.is_empty() { Option.None } else { Option.Some(ix) }
+                self.anchor = Option.Some(at)
+            }
+            ClickMode.Range if plain => {
+                let mut from = self.selected orelse ix
+                if let Option.Some(a) = self.anchor.clone() {
+                    if let Option.Some(found) = self.row_of_path(a.as_slice()) {
+                        from = found
+                    }
+                }
+                let (lo, hi) = (from.min(ix), from.max(ix))
+                let mut marked = List<NodePath>.new()
+                for i in lo..(hi + 1) {
+                    let p = self.rows[i].path.clone()
+                    if !p.is_empty() && !self.node_is_special(p.as_slice()) {
+                        marked.push(p)
+                    }
+                }
+                marked.sort_by(|a: &NodePath, b: &NodePath|: Ordering { path_order(a.as_slice(), b.as_slice()) })
+                self.marked = marked
+                self.selected = Option.Some(ix)
+            }
+            _ => {
+                self.marked = List<NodePath>.new()
+                self.selected = Option.Some(ix)
+                self.anchor = Option.Some(at)
+            }
+        }
+        self.announce_selection()
+    }
+
+    /// The list row that shows an item.
+    fn row_of_path(&self, at: [u32]): Option<usize> {
+        for i in 0..self.rows.len() {
+            if path_order(self.rows[i].path.as_slice(), at) == Ordering.Equal {
+                return Option.Some(i)
+            }
+        }
+        Option.None
+    }
+
+    /// Expand every folder above an item.
+    priv fn expand_above(&mut self, at: [u32]) {
+        let tree = self.tree.clone() orelse return
+        tree.get().write(|t: &mut Tree| {
+                for depth in 0..at.len() {
+                    if let Option.Some(n) = t.get_mut(at[0..depth]) {
+                        n.set_expanded(true)
+                    }
+                }
+            })
+    }
+
+    /// Expand what is above an item, select it and scroll it into view.
+    fn reveal_in_list(&mut self, at: NodePath, mode: ClickMode) {
+        if self.tree.is_none() {
+            return
+        }
+        self.expand_above(at.as_slice())
+        self.rebuild_rows()
+        if let Option.Some(ix) = self.row_of_path(at.as_slice()) {
+            self.scroll_list_to(ix, Place.Center)
+            self.apply_click(at, ix, mode)
+        }
+    }
+
+    /// A file operation changed the tree: rebuild everything that points into it.
+    fn tree_changed(&mut self, select: Option<NodePath>) {
+        // Node ids shifted, so a comparison built before no longer points at the right rows.
+        self.clear_comparison()
+        self.prune_duplicates()
+        self.sync_basket()
+        self.prune_cleanup()
+        let sel = select orelse NodePath.new()
+        self.expand_above(sel.as_slice())
+        self.selected = Option.None
+        self.marked = List<NodePath>.new()
+        self.rebuild_rows()
+        let ix = self.row_of_path(sel.as_slice()) orelse 0
+        self.selected = Option.Some(ix)
+        self.scroll_list_to(ix, Place.Center)
+        self.anchor = self.selected_tree_path()
+        self.top_stale = true
+        if self.tab == ListTab.TopFiles {
+            self.refresh_top_files()
+        }
+        self.map_invalidate()
+    }
+
+    /// Like `tree_changed`, but the cursor and the scroll position stay where they were, as long as
+    /// the item at `previous` is still in the scan and passes the filter.
+    fn tree_changed_keeping_selection(&mut self, previous: str, select: Option<NodePath>) {
+        let place = path.Path.new(previous)
+        let found = match self.tree.clone() {
+            Option.Some(tree) => tree.get().read(|t: &Tree| t.find(&place)),
+            Option.None => Option.None,
+        }
+        let at =
+            found
+            orelse {
+                self.tree_changed(select)
+                return
+            }
+        self.prune_duplicates()
+        self.sync_basket()
+        self.prune_cleanup()
+        self.marked = List<NodePath>.new()
+        self.selected = Option.None
+        self.rebuild_rows()
+        self.selected = self.row_of_path(at.as_slice())
+        if self.selected.is_none() {
+            self.tree_changed(select)
+            return
+        }
+        // Deliberately no scrolling: the view stays put.
+        self.anchor = Option.Some(at)
+        self.top_stale = true
+        if self.tab == ListTab.TopFiles {
+            self.refresh_top_files()
+        }
+        self.map_invalidate()
+    }
+
+    /// Tell screen readers which item is selected.
+    fn announce_selection(&mut self) {
+        let at = self.selected_tree_path() orelse return
+        let tree = self.tree.clone() orelse return
+        let me = &*self
+        let text = tree.get().read(|t: &Tree|: Option<String> {
+                let node = t.get(at.as_slice()) orelse return Option.None
+                let name = me.display_name(t.name(node))
+                let size = me.bytes(node.size)
+                Option.Some("{name}, {size}, {me.percent_of(t, at.as_slice(), node)}")
+            })
+        if let Option.Some(line) = text {
+            self.announce(line)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Keyboard
+    // ------------------------------------------------------------------
+
+    /// Move the cursor in whichever list is showing.
+    priv fn step(&mut self, ix: usize) {
+        match self.tab {
+            ListTab.TopFiles => self.select_top_row(ix),
+            ListTab.Removed => self.select_removed_row(ix),
+            ListTab.Duplicates => self.select_dup_row(ix),
+            ListTab.Cleanup => self.select_cleanup_row(ix),
+            ListTab.Tree => self.select_row(ix),
+        }
+    }
+
+    priv fn step_extend(&mut self, ix: usize) {
+        if self.tab == ListTab.Tree {
+            self.extend_row(ix)
+        } else {
+            self.step(ix)
+        }
+    }
+
+    priv fn current_row(&self): Option<usize> {
+        match self.tab {
+            ListTab.Tree => self.selected,
+            ListTab.TopFiles => self.top_selected,
+            ListTab.Removed => self.removed_selected,
+            ListTab.Duplicates => self.dups.selected,
+            ListTab.Cleanup => self.cleanup.selected,
+        }
+    }
+
+    priv fn row_before(&self): usize {
+        (self.current_row() orelse 0).saturating_sub(1)
+    }
+
+    priv fn row_after(&self): usize {
+        match self.current_row() {
+            Option.Some(i) => i + 1,
+            Option.None => 0,
+        }
+    }
+
+    fn select_prev(&mut self) {
+        if !self.treemap_move(Direction.Up) {
+            let ix = self.row_before()
+            self.step(ix)
+        }
+    }
+
+    fn select_next(&mut self) {
+        if !self.treemap_move(Direction.Down) {
+            let ix = self.row_after()
+            self.step(ix)
+        }
+    }
+
+    fn extend_prev(&mut self) {
+        let ix = self.row_before()
+        self.step_extend(ix)
+    }
+
+    fn extend_next(&mut self) {
+        let ix = self.row_after()
+        self.step_extend(ix)
+    }
+
+    fn select_first(&mut self) {
+        self.step(0)
+    }
+
+    fn select_last(&mut self) {
+        self.step(usize.MAX)
+    }
+
+    fn page_up(&mut self) {
+        let ix = (self.current_row() orelse 0).saturating_sub(20)
+        self.step(ix)
+    }
+
+    fn page_down(&mut self) {
+        let ix = (self.current_row() orelse 0) + 20
+        self.step(ix)
+    }
+
+    /// Show the current row of a flat list in the tree. Returns false on the tree itself.
+    priv fn reveal_current(&mut self): bool {
+        match self.tab {
+            ListTab.Tree => return false,
+            ListTab.TopFiles => {
+                let ix = self.top_selected orelse 0
+                self.reveal_top_file(ix)
+            }
+            ListTab.Duplicates => self.reveal_dup_row(),
+            ListTab.Cleanup => self.reveal_cleanup_row(),
+            ListTab.Removed => {}
+        }
+        true
+    }
+
+    fn expand_item(&mut self) {
+        if self.treemap_move(Direction.Right) || self.reveal_current() {
+            return
+        }
+        let ix = self.selected orelse return
+        if !self.is_expanded(ix) {
+            self.set_expanded(ix, Option.Some(true))
+        } else if ix + 1 < self.rows.len() && self.rows[ix + 1].depth > self.rows[ix].depth {
+            // Already open: step into the first child.
+            self.select_row(ix + 1)
+        }
+    }
+
+    fn collapse_item(&mut self) {
+        if self.treemap_move(Direction.Left) || self.tab != ListTab.Tree {
+            return
+        }
+        let ix = self.selected orelse return
+        if self.is_expanded(ix) {
+            self.set_expanded(ix, Option.Some(false))
+        } else {
+            self.go_parent()
+        }
+    }
+
+    fn toggle_item(&mut self) {
+        if self.map.focused {
+            // Enter zooms the map into the selected folder.
+            self.zoom_in()
+            return
+        }
+        if self.reveal_current() {
+            return
+        }
+        if let Option.Some(ix) = self.selected {
+            self.set_expanded(ix, Option.None)
+        }
+    }
+
+    fn go_parent(&mut self) {
+        if self.map.focused {
+            self.map_zoom_out()
+            return
+        }
+        if self.tab != ListTab.Tree {
+            return
+        }
+        let ix = self.selected orelse return
+        if ix >= self.rows.len() {
+            return
+        }
+        let depth = self.rows[ix].depth
+        let mut i = ix
+        while i > 0 {
+            i -= 1
+            if self.rows[i].depth < depth {
+                self.select_row(i)
+                return
+            }
+        }
+    }
+
+    fn is_expanded(&self, ix: usize): bool {
+        let tree = self.tree.clone() orelse return false
+        let row = self.rows.get(ix) orelse return false
+        tree.get().read(|t: &Tree| match t.get(row.path.as_slice()) {
+                Option.Some(n) => n.expanded(),
+                Option.None => false,
+            })
+    }
+
+    // ------------------------------------------------------------------
+    // Map focus and zoom
+    // ------------------------------------------------------------------
+
+    /// F8 moves the arrow keys to the map and back.
+    fn focus_treemap(&mut self) {
+        let on = !self.map.focused
+        self.focus_main()
+        self.map.focused = on
+        if on && self.selected_path().is_none() {
+            let _ = self.treemap_move(Direction.Down)
+        }
+    }
+
+    /// Tab moves between the search box, the list and the map; `step` is 1 forwards, 2 backwards.
+    fn cycle_region(&mut self, step: usize) {
+        let current: usize = if self.map.focused { 2 } else if self.focus == Focus.Search { 0 } else { 1 }
+        self.focus = Focus.Main
+        if !self.is_ready() {
+            return
+        }
+        match (current + step) % 3 {
+            0 => {
+                self.leave_treemap()
+                self.focus = Focus.Search
+                self.focus_field("search")
+            }
+            1 => {
+                self.leave_treemap()
+                self.focus_main()
+            }
+            _ => {
+                self.focus_main()
+                self.map.focused = true
+                if self.selected_path().is_none() {
+                    let _ = self.treemap_move(Direction.Down)
+                }
+            }
+        }
+    }
+
+    fn leave_treemap(&mut self) {
+        self.map.focused = false
+    }
+
+    /// While the map has the keyboard, select the neighbouring cell. Returns whether it did.
+    fn treemap_move(&mut self, dir: Direction): bool {
+        if !self.map.focused {
+            return false
+        }
+        if let Option.Some(at) = self.map_neighbor(dir) {
+            self.tab = ListTab.Tree
+            self.reveal_in_list(at, ClickMode.Plain)
+        }
+        true
+    }
+
+    /// Root the map at the selected folder, or the selected file's folder.
+    fn zoom_in(&mut self) {
+        if let Option.Some(at) = self.selected_path() {
+            self.set_zoom(at)
+        }
+    }
+
+    fn zoom_out(&mut self) {
+        self.map_zoom_out()
+    }
+
+    /// Whether zooming in would change the map's root.
+    fn can_zoom_in(&self): bool {
+        let tree = self.tree.clone() orelse return false
+        let start = self.selected_path() orelse return false
+        let at = tree.get().read(|t: &Tree|: List<u32> {
+                let mut at = start.clone()
+                while !at.is_empty() {
+                    let is_dir = match t.get(at.as_slice()) {
+                        Option.Some(n) => n.is_dir(),
+                        Option.None => false,
+                    }
+                    if is_dir {
+                        break
+                    }
+                    let _ = at.pop()
+                }
+                at
+            })
+        at != self.map.zoom
+    }
+}
+
+test "document order puts a folder right before its contents" {
+    let a: List<u32> = List.from([1, 2])
+    let b: List<u32> = List.from([1, 2, 0])
+    let c: List<u32> = List.from([1, 3])
+    assert_eq(path_order(a.as_slice(), b.as_slice()), Ordering.Less)?
+    assert_eq(path_order(c.as_slice(), b.as_slice()), Ordering.Greater)?
+    assert(starts_with(b.as_slice(), a.as_slice()))?
+    let list: List<NodePath> = List.from([a.clone(), c.clone()])
+    assert_eq(place_in(&list, b.as_slice()), (1 as usize, false))?
+    assert_eq(place_in(&list, c.as_slice()), (1 as usize, true))?
+}

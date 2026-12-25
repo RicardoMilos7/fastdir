@@ -1,0 +1,121 @@
+//! Treemap and sunburst benchmarks: `carrot bench packages/fastdir_treemap --bench treemap`.
+//!
+//! The trees are built once, on the first run of a bench, and kept.
+
+use std.mem
+use std.path
+
+use fastdir_treemap.{Arena, DirBuilder, Rect, RenderOptions, Subtree, Tree, render, squarify}
+use fastdir_treemap.sunburst
+
+priv const SEED: u64 = 0x9E37_79B9_7F4A_7C15
+
+priv fn next_random(s: &mut u64): u64 {
+    *s ^= *s << 13
+    *s ^= *s >> 7
+    *s ^= *s << 17
+    *s
+}
+
+/// A root with `n` files of pseudo-random sizes (fixed seed).
+priv fn flat_tree(n: usize): Tree {
+    let mut s = SEED
+    let mut arena = Arena.new()
+    let mut b = DirBuilder.new(0)
+    for i in 0..n {
+        b.add_file(format("f{}.dat", i), next_random(&mut s) % 10000000 + 1, 0, 1700000000)
+    }
+    let root = b.commit(&mut arena)
+    Tree.new(Subtree.new(arena, "root", root), path.Path.new("root"))
+}
+
+priv fn nested_dir(arena: &mut Arena, fanout: usize, depth: u32, s: &mut u64): DirBuilder {
+    let mut b = DirBuilder.new(0)
+    for i in 0..fanout {
+        let r = next_random(s)
+        if depth == 0 {
+            b.add_file(format("f{}.dat", i), r % 10000000 + 1, 0, 1700000000)
+        } else {
+            let child = nested_dir(arena, fanout, depth - 1, s)
+            b.add_dir(format("d{}", i), child.commit(arena))
+        }
+    }
+    b
+}
+
+/// `fanout` folders per level, `depth` levels deep, pseudo-random file sizes
+/// at the bottom (fixed seed). Exercises every sunburst ring.
+priv fn nested_tree(fanout: usize, depth: u32): Tree {
+    let mut s = SEED
+    let mut arena = Arena.new()
+    let top = nested_dir(&mut arena, fanout, depth, &mut s)
+    let root = top.commit(&mut arena)
+    Tree.new(Subtree.new(arena, "root", root), path.Path.new("root"))
+}
+
+/// The tree of the running bench. Each bench is a process of its own, so one
+/// slot is enough.
+priv static mut KEPT: usize = 0
+
+priv fn with_tree<F: FnOnce(): Tree, G: FnOnce(&Tree)>(make: F, measure: G) {
+    unsafe {
+        if KEPT == 0 {
+            let kept = mem.ManuallyDrop { value: Heap.new(make()) }
+            KEPT = (&*kept.value as CPtr<Tree>) as usize
+        }
+        measure(&*(KEPT as CPtr<Tree>))
+    }
+}
+
+priv fn squarify_files(n: usize) {
+    with_tree(|| flat_tree(n), |tree: &Tree| {
+        let root = tree.root()
+        let mut acc: f64 = 0.0
+        let rc = Rect { x0: 0.0, y0: 0.0, x1: 1920.0, y1: 1080.0 }
+        squarify(tree.children(root), root.size, rc, |_: usize, r: Rect| { acc += r.w() })
+        let _ = black_box(acc)
+    })
+}
+
+priv fn options(): RenderOptions {
+    let mut opts: RenderOptions = .default()
+    opts.now = 1700000000
+    opts
+}
+
+bench "squarify 1000" {
+    squarify_files(1000)
+}
+
+bench "squarify 10000" {
+    squarify_files(10000)
+}
+
+bench "squarify 100000" {
+    squarify_files(100000)
+}
+
+bench "render 1280x720 10k" {
+    with_tree(|| flat_tree(10000), |tree: &Tree| {
+        let _ = black_box(render(tree, tree.root(), 1280, 720, [0, 0, 0], &options()))
+    })
+}
+
+bench "sunburst render 1280x720 10k" {
+    with_tree(|| flat_tree(10000), |tree: &Tree| {
+        let _ = black_box(sunburst.render(tree, tree.root(), 1280, 720, [0, 0, 0], &options(), Option.None))
+    })
+}
+
+bench "sunburst render 1280x720 nested" {
+    with_tree(|| nested_tree(6, 6), |tree: &Tree| {
+        let _ = black_box(sunburst.render(tree, tree.root(), 1280, 720, [0, 0, 0], &options(), Option.None))
+    })
+}
+
+bench "sunburst hit test nested" {
+    with_tree(|| nested_tree(6, 6), |tree: &Tree| {
+        let at = black_box(900.0)
+        let _ = black_box(sunburst.hit_test(tree, tree.root(), 1280.0, 720.0, at, 500.0, &options()))
+    })
+}

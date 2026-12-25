@@ -1,0 +1,1034 @@
+/// Scan history: timestamped snapshots of a scan, their retention, and the
+/// size of one folder across them (the "growth over time" series).
+///
+/// Layout of a snapshot folder (`base`):
+///
+/// ```text
+/// base/
+///   <root key>/                 one folder per scanned root
+///     root.txt                  the root's full path
+///     20261110T081500Z.json     compact JSON export (see `export`)
+///     20261111T081500Z.json
+/// ```
+///
+/// File names carry the UTC scan time, so listing a history never opens the
+/// (possibly large) documents. Reading a folder's size from a snapshot
+/// (`folder_size` / `folder_size_in`) streams the JSON bytes directly and
+/// skips every sibling subtree without allocating a DOM.
+
+use std.rw.BufWriter
+
+use export
+use export.{ExportError, ExportOptions}
+use model.Tree
+
+/// Name of the file that records which root a snapshot sub-folder belongs to.
+const ROOT_FILE: str = "root.txt"
+
+/// One saved snapshot.
+struct SnapshotInfo : Clone, Debug, Eq {
+    /// The JSON document.
+    path: path.Path,
+    /// The folder or drive that was scanned.
+    root: path.Path,
+    /// When it was scanned, Unix seconds (UTC).
+    scanned_at: i64,
+}
+
+/// How many snapshots to keep per root. The newest snapshot is always kept.
+struct Retention : Copy, Clone, Default, Debug, Eq {
+    /// Keep at most this many (`None` = no limit).
+    keep_count: Option<usize>,
+    /// Remove snapshots older than this many seconds (`None` = no limit).
+    max_age_secs: Option<i64>,
+}
+
+Retention {
+    fn new(): Retention {
+        Retention {
+            keep_count: Option.None,
+            max_age_secs: Option.None,
+        }
+    }
+
+    /// From the settings' `keep_count` / `max_age_days`, where `0` means
+    /// "no limit".
+    fn from_limits(keep_count: u32, max_age_days: u32): Retention {
+        Retention {
+            keep_count: if keep_count > 0 { Option.Some(keep_count as usize) } else { Option.None },
+            max_age_secs: if max_age_days > 0 { Option.Some((max_age_days as i64) * 86400) } else { Option.None },
+        }
+    }
+
+    /// Whether this retention never removes anything.
+    fn is_unlimited(&self): bool {
+        self.keep_count.is_none() && self.max_age_secs.is_none()
+    }
+}
+
+/// Sizes of one folder (or file) in a snapshot.
+struct FolderSize : Copy, Clone, Default, Debug, Eq {
+    size: u64,
+    disk_size: u64,
+    files: u64,
+    dirs: u64,
+}
+
+FolderSize {
+    fn new(): FolderSize {
+        FolderSize {
+            size: 0,
+            disk_size: 0,
+            files: 0,
+            dirs: 0,
+        }
+    }
+}
+
+/// One point of a growth series: a snapshot and the folder's size in it
+/// (`None` when the folder did not exist then, or the document could not be
+/// read).
+struct GrowthPoint : Clone, Debug, Eq {
+    snapshot: SnapshotInfo,
+    size: Option<FolderSize>,
+}
+
+/// Current time, Unix seconds.
+fn now_unix(): i64 {
+    time.SystemTime.now().unix_secs()
+}
+
+priv fn normalized_path(p: &path.Path): String {
+    let win = target.os == target.Os.Windows
+    let mut text = if win { p.as_str().replace("/", "\\").to_lowercase() } else { p.as_str().to_string() }
+    let sep = if win { '\\' } else { '/' }
+    while text.len() > 1 && text.ends_with("{sep}") {
+        if win && text.len() == 3 && text.ends_with(":\\") {
+            break
+        }
+        let _ = text.pop()
+    }
+    if win && text.len() == 2 && text.ends_with(":") {
+        text.push(sep)
+    }
+    text
+}
+
+/// Stable folder name for `root`: a readable slug plus a hash of the
+/// normalized path, e.g. `C_Users-1a2b3c4d5e6f7a8b`.
+fn root_key(root: &path.Path): String {
+    let norm = normalized_path(root)
+    // FNV-1a 64-bit: tiny, stable across versions and platforms.
+    let mut hash: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    for b in norm.bytes() {
+        hash = hash ^ (b as u64)
+        hash = hash.wrapping_mul(prime)
+    }
+    let mut slug = String.new()
+    for c in norm.chars() {
+        let ch = if c.is_alphanumeric() || c == '-' || c == '.' { c } else { '_' }
+        if ch == '_' && slug.ends_with("_") {
+            continue
+        }
+        slug.push(ch)
+    }
+    // Keep the end of long paths: the folder's own name is the useful part.
+    let chars = slug.to_char_list()
+    let mut start = if chars.len() > 48 { chars.len() - 48 } else { 0 }
+    let mut end = chars.len()
+    while start < end && (chars[start] == '_' || chars[start] == '.') {
+        start += 1
+    }
+    while end > start && (chars[end - 1] == '_' || chars[end - 1] == '.') {
+        end -= 1
+    }
+    let mut trimmed = String.new()
+    for i in start..end {
+        trimmed.push(chars[i])
+    }
+    let label = if trimmed.is_empty() { "root" } else { trimmed.as_str() }
+    "{label}-{hash:016x}"
+}
+
+/// The sub-folder of `base` that holds the snapshots of `root`.
+fn root_folder(base: &path.Path, root: &path.Path): path.Path {
+    base.join(root_key(root))
+}
+
+/// File name (without folder) for a snapshot taken at `scanned_at`.
+fn file_name(scanned_at: i64): String {
+    let dt = time.DateTime.from_unix_secs(scanned_at)
+    "{dt.year:04}{dt.month:02}{dt.day:02}T{dt.hour:02}{dt.minute:02}{dt.second:02}Z.json"
+}
+
+priv fn parse_digits(s: str): Option<u32> {
+    if s.is_empty() {
+        return Option.None
+    }
+    for b in s.bytes() {
+        if b < 48 || b > 57 {
+            return Option.None
+        }
+    }
+    match u32.parse(s) {
+        Result.Ok(v) => Option.Some(v),
+        Result.Err(_) => Option.None,
+    }
+}
+
+priv fn parse_stamp(stamp: str): Option<i64> {
+    let bs = stamp.bytes()
+    if bs.len() != 16 || bs[8] != 84 || bs[15] != 90 {
+        return Option.None
+    }
+    let Option.Some(y) = parse_digits(stamp[0..4]) else {
+        return Option.None
+    }
+    let Option.Some(mo) = parse_digits(stamp[4..6]) else {
+        return Option.None
+    }
+    let Option.Some(d) = parse_digits(stamp[6..8]) else {
+        return Option.None
+    }
+    let Option.Some(hh) = parse_digits(stamp[9..11]) else {
+        return Option.None
+    }
+    let Option.Some(mm) = parse_digits(stamp[11..13]) else {
+        return Option.None
+    }
+    let Option.Some(ss) = parse_digits(stamp[13..15]) else {
+        return Option.None
+    }
+    let Option.Some(dt) = time.DateTime.new(y as i32, mo, d, hh, mm, ss, 0) else {
+        return Option.None
+    }
+    Option.Some(dt.to_unix_secs())
+}
+
+priv fn parse_name(name: str): Option<(i64, u32)> {
+    let Option.Some(stem) = name.strip_suffix(".json") else {
+        return Option.None
+    }
+    let (stamp, n) = match stem.find('-') {
+        Option.Some(dash) => {
+            let s = stem[0..dash]
+            let tail = stem[dash + 1..stem.len()]
+            let Option.Some(num) = parse_digits(tail) else {
+                return Option.None
+            }
+            (s, num)
+        }
+        Option.None => (stem, 1 as u32),
+    }
+    let Option.Some(at) = parse_stamp(stamp) else {
+        return Option.None
+    }
+    Option.Some((at, n))
+}
+
+/// The scan time encoded in a snapshot file name, or `None` for any other
+/// file. Accepts the `-2`, `-3`, ... suffixes added on collisions.
+fn parse_file_name(name: str): Option<i64> {
+    match parse_name(name) {
+        Option.Some(pair) => Option.Some(pair.0),
+        Option.None => Option.None,
+    }
+}
+
+priv fn snapshot_suffix(s: &SnapshotInfo): u32 {
+    let Option.Some(nm) = s.path.file_name() else {
+        return 0
+    }
+    match parse_name(nm.as_str()) {
+        Option.Some(pair) => pair.1,
+        Option.None => 0,
+    }
+}
+
+priv fn sort_snapshots(list: &mut List<SnapshotInfo>) {
+    list.sort_by(|a: &SnapshotInfo, b: &SnapshotInfo|: Ordering {
+        let ord = a.scanned_at.cmp(&b.scanned_at)
+        if ord != Ordering.Equal {
+            return ord
+        }
+        let sa = snapshot_suffix(a)
+        let sb = snapshot_suffix(b)
+        let sord = sa.cmp(&sb)
+        if sord != Ordering.Equal {
+            return sord
+        }
+        a.path.as_str().cmp(&b.path.as_str())
+    })
+}
+
+/// Save `tree` as a snapshot under `base`, stamped `scanned_at`. Writes to
+/// a temporary file first, so an interrupted save never leaves a truncated
+/// snapshot behind. Returns the new file.
+fn save(
+    tree: &Tree,
+    scanned_at: i64,
+    base: &path.Path,
+    options: &ExportOptions,
+): Result<path.Path, ExportError> {
+    let folder = root_folder(base, &tree.root_path)
+    fs.create_dir_all(folder.as_str()).map_err(|e| ExportError.io(e))?
+    let root_file = folder.join(ROOT_FILE)
+    if !fs.exists(root_file.as_str()) {
+        fs.write(root_file.as_str(), tree.root_path.as_str().as_bytes()).map_err(|e| ExportError.io(e))?
+    }
+    let base_name = file_name(scanned_at)
+    let stem = base_name.strip_suffix(".json") orelse base_name.as_str()
+    let mut dest = folder.join(base_name.as_str())
+    let mut n: u32 = 2
+    while fs.exists(dest.as_str()) {
+        dest = folder.join("{stem}-{n}.json")
+        n += 1
+    }
+    let tmp = path.Path.new("{dest.as_str()}.tmp")
+    let file = fs.File.create(tmp.as_str()).map_err(|e| ExportError.io(e))?
+    let mut writer = BufWriter.with_capacity(65536, file)
+    let empty: [u32; 0] = []
+    let write_res = export.export_json_compact(tree, empty[0..0], options, scanned_at, &mut writer)
+    if let Result.Err(e) = write_res {
+        let _ = fs.remove_file(tmp.as_str())
+        return Result.Err(e)
+    }
+    if let Result.Err(e) = writer.flush() {
+        let _ = fs.remove_file(tmp.as_str())
+        return Result.Err(ExportError.io(e))
+    }
+    let _ = writer.into_inner()
+    if let Result.Err(e) = fs.rename(tmp.as_str(), dest.as_str()) {
+        let _ = fs.remove_file(tmp.as_str())
+        return Result.Err(ExportError.io(e))
+    }
+    Result.Ok(dest)
+}
+
+priv fn list_folder(folder: &path.Path, root: &path.Path): Result<List<SnapshotInfo>, ExportError> {
+    let names = fs.read_dir(folder.as_str()).map_err(|e| ExportError.io(e))?
+    let mut out = List<SnapshotInfo>.new()
+    for name in names.iter() {
+        let Option.Some(scanned_at) = parse_file_name(name.as_str()) else {
+            continue
+        }
+        let full = folder.join(name.as_str())
+        let Result.Ok(meta) = fs.metadata(full.as_str()) else {
+            continue
+        }
+        if !meta.is_file() {
+            continue
+        }
+        out.push(SnapshotInfo {
+            path: full,
+            root: (*root).clone(),
+            scanned_at: scanned_at,
+        })
+    }
+    sort_snapshots(&mut out)
+    Result.Ok(out)
+}
+
+/// The snapshots of `root` under `base`, oldest first. Empty when there are
+/// none (including when `base` does not exist).
+fn list(base: &path.Path, root: &path.Path): Result<List<SnapshotInfo>, ExportError> {
+    let folder = root_folder(base, root)
+    match list_folder(&folder, root) {
+        Result.Ok(snaps) => Result.Ok(snaps),
+        Result.Err(e) => {
+            if e.kind() == io.IoErrorKind.NotFound {
+                Result.Ok(List<SnapshotInfo>.new())
+            } else {
+                Result.Err(e)
+            }
+        }
+    }
+}
+
+/// Every root with a snapshot folder under `base`, as `(root, folder)`.
+fn roots(base: &path.Path): Result<List<(path.Path, path.Path)>, ExportError> {
+    let names = match fs.read_dir(base.as_str()) {
+        Result.Ok(n) => n,
+        Result.Err(e) => {
+            if e.kind() == io.IoErrorKind.NotFound {
+                return Result.Ok(List<(path.Path, path.Path)>.new())
+            }
+            return Result.Err(ExportError.io(e))
+        }
+    }
+    let mut out = List<(path.Path, path.Path)>.new()
+    for name in names.iter() {
+        let folder = base.join(name.as_str())
+        let Result.Ok(meta) = fs.metadata(folder.as_str()) else {
+            continue
+        }
+        if !meta.is_dir() {
+            continue
+        }
+        let Result.Ok(text) = io.read_to_string(folder.join(ROOT_FILE).as_str()) else {
+            continue
+        }
+        let trimmed = text.trim()
+        if !trimmed.is_empty() {
+            out.push((path.Path.new(trimmed), folder))
+        }
+    }
+    out.sort_by(|a: &(path.Path, path.Path), b: &(path.Path, path.Path)|: Ordering { a.0.as_str().cmp(&b.0.as_str()) })
+    Result.Ok(out)
+}
+
+/// `target_path` relative to `root` as name components, or `None` when
+/// `target_path` is not `root` or below it.
+fn relative_components(root: &path.Path, target_path: &path.Path): Option<List<String>> {
+    let r_norm = path.Path.new(normalized_path(root))
+    let t_norm = path.Path.new(normalized_path(target_path))
+    let r_comps = r_norm.components()
+    let t_comps = t_norm.components()
+    if t_comps.len() < r_comps.len() {
+        return Option.None
+    }
+    for i in 0..r_comps.len() {
+        if r_comps[i] != t_comps[i] {
+            return Option.None
+        }
+    }
+    let mut rel = List<String>.with_capacity(t_comps.len() - r_comps.len())
+    for i in r_comps.len()..t_comps.len() {
+        rel.push(t_comps[i].clone())
+    }
+    Option.Some(rel)
+}
+
+/// All snapshots that contain `target_path`: those of `target_path` itself
+/// and of every folder or drive above it, oldest first.
+fn list_covering(base: &path.Path, target_path: &path.Path): Result<List<SnapshotInfo>, ExportError> {
+    let mut out = List<SnapshotInfo>.new()
+    for (root, folder) in roots(base)?.into_iter() {
+        if relative_components(&root, target_path).is_some() {
+            out.append(list_folder(&folder, &root)?)
+        }
+    }
+    sort_snapshots(&mut out)
+    Result.Ok(out)
+}
+
+/// Which of `snapshots` (oldest first) `retention` removes at `now`, as
+/// indices. The newest snapshot is always kept.
+fn select_prune(snapshots: [SnapshotInfo], retention: &Retention, now: i64): List<usize> {
+    if snapshots.is_empty() {
+        return List<usize>.new()
+    }
+    let newest = snapshots.len() - 1
+    let mut keep = List<bool>.with_capacity(snapshots.len())
+    for _ in 0..snapshots.len() {
+        keep.push(true)
+    }
+    if let Option.Some(max_age) = retention.max_age_secs {
+        let cutoff = now.saturating_sub(max_age)
+        for (i, snap) in snapshots.iter().enumerate() {
+            if i != newest && snap.scanned_at < cutoff {
+                keep[i] = false
+            }
+        }
+    }
+    if let Option.Some(limit_in) = retention.keep_count {
+        let limit = if limit_in < 1 { 1 as usize } else { limit_in }
+        let mut kept: usize = 0
+        for k in keep.iter() {
+            if k {
+                kept += 1
+            }
+        }
+        for i in 0..keep.len() {
+            if kept <= limit {
+                break
+            }
+            if keep[i] {
+                keep[i] = false
+                kept -= 1
+            }
+        }
+    }
+    let mut out = List<usize>.new()
+    for (i, k) in keep.iter().enumerate() {
+        if !k {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Apply `retention` to the snapshots of `root`, deleting the ones it
+/// drops. Returns the removed files.
+fn prune(
+    base: &path.Path,
+    root: &path.Path,
+    retention: &Retention,
+    now: i64,
+): Result<List<path.Path>, ExportError> {
+    if retention.is_unlimited() {
+        return Result.Ok(List<path.Path>.new())
+    }
+    let snapshots = list(base, root)?
+    let mut removed = List<path.Path>.new()
+    for i in select_prune(snapshots.as_slice(), retention, now).into_iter() {
+        let p = snapshots[i].path.clone()
+        fs.remove_file(p.as_str()).map_err(|e| ExportError.io(e))?
+        removed.push(p)
+    }
+    Result.Ok(removed)
+}
+
+/// The size of the entry at `rel` (name components below the document's
+/// root; empty = the root) in the snapshot `file`, or `None` when it is not
+/// in that snapshot.
+fn folder_size(file: &path.Path, rel: [String]): Result<Option<FolderSize>, ExportError> {
+    let bytes = fs.read(file.as_str()).map_err(|e| ExportError.io(e))?
+    folder_size_in(bytes.as_slice(), rel)
+}
+
+/// `folder_size` on an in-memory JSON document (streaming scan without DOM).
+fn folder_size_in(json_bytes: [u8], rel: [String]): Result<Option<FolderSize>, ExportError> {
+    let mut wanted = List<String>.with_capacity(rel.len())
+    for c in rel {
+        wanted.push(fold_case(c))
+    }
+    let mut scanner = JsonStream { data: json_bytes, pos: 0 }
+    scanner.skip_ws()
+    if !scanner.eat(123) {
+        return Result.Err(ExportError.invalid("invalid snapshot: expected object"))
+    }
+    let mut found: Option<FolderSize> = Option.None
+    scanner.skip_ws()
+    if scanner.peek() == Option.Some(125 as u8) {
+        scanner.pos += 1
+        return Result.Ok(Option.None)
+    }
+    loop {
+        let key = scanner.read_string()?
+        scanner.skip_ws()
+        if !scanner.eat(58) {
+            return Result.Err(ExportError.invalid("invalid snapshot: expected ':'"))
+        }
+        scanner.skip_ws()
+        if key == "root" || key == "tree" {
+            if scanner.peek() == Option.Some(123 as u8) {
+                if let Option.Some(sz) = scanner.scan_node(Option.None, wanted.as_slice())? {
+                    found = Option.Some(sz)
+                }
+            } else {
+                scanner.skip_value()?
+            }
+        } else {
+            scanner.skip_value()?
+        }
+        scanner.skip_ws()
+        if scanner.eat(44) {
+            scanner.skip_ws()
+            continue
+        }
+        if scanner.eat(125) {
+            break
+        }
+        return Result.Err(ExportError.invalid("invalid snapshot: expected ',' or '}}'"))
+    }
+    Result.Ok(found)
+}
+
+/// The growth series of `target_path`: its size in every snapshot that covers
+/// it, oldest first. Unreadable snapshots appear with no size.
+fn growth(base: &path.Path, target_path: &path.Path): Result<List<GrowthPoint>, ExportError> {
+    let snapshots = list_covering(base, target_path)?
+    let mut out = List<GrowthPoint>.with_capacity(snapshots.len())
+    for snapshot in snapshots.into_iter() {
+        let size: Option<FolderSize> = match relative_components(&snapshot.root, target_path) {
+            Option.Some(rel) => match folder_size(&snapshot.path, rel.as_slice()) {
+                Result.Ok(s) => s,
+                Result.Err(_) => Option.None,
+            }
+            Option.None => Option.None,
+        }
+        out.push(GrowthPoint {
+            snapshot: snapshot,
+            size: size,
+        })
+    }
+    Result.Ok(out)
+}
+
+priv fn fold_case(name: str): String {
+    if target.os == target.Os.Windows {
+        name.to_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
+// --- Zero-DOM streaming JSON scanner -----------------------------------------
+
+priv struct JsonStream {
+    data: [u8],
+    pos: usize,
+}
+
+JsonStream {
+    fn peek(&self): Option<u8> {
+        if self.pos < self.data.len() {
+            Option.Some(self.data[self.pos])
+        } else {
+            Option.None
+        }
+    }
+
+    fn eat(&mut self, b: u8): bool {
+        if self.pos < self.data.len() && self.data[self.pos] == b {
+            self.pos += 1
+            true
+        } else {
+            false
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.data.len() {
+            let b = self.data[self.pos]
+            if b == 32 || b == 9 || b == 10 || b == 13 {
+                self.pos += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    fn read_string(&mut self): Result<String, ExportError> {
+        self.skip_ws()
+        if !self.eat(34) {
+            return Result.Err(ExportError.invalid("invalid snapshot: expected string"))
+        }
+        let start = self.pos
+        let mut has_escape = false
+        while self.pos < self.data.len() {
+            let b = self.data[self.pos]
+            if b == 34 {
+                let end = self.pos
+                self.pos += 1
+                if !has_escape {
+                    let mut bytes = List<u8>.with_capacity(end - start)
+                    bytes.extend_from_slice(self.data[start..end])
+                    return String.from_utf8(bytes).map_err(|_| ExportError.invalid("invalid UTF-8 in snapshot"))
+                }
+                return self.decode_escaped_string(start, end)
+            }
+            if b == 92 {
+                has_escape = true
+                self.pos += 2
+            } else {
+                self.pos += 1
+            }
+        }
+        Result.Err(ExportError.invalid("invalid snapshot: unterminated string"))
+    }
+
+    fn decode_escaped_string(&self, start: usize, end: usize): Result<String, ExportError> {
+        let mut out = List<u8>.with_capacity(end - start)
+        let mut i = start
+        while i < end {
+            let b = self.data[i]
+            if b == 92 && i + 1 < end {
+                let esc = self.data[i + 1]
+                if esc == 34 {
+                    out.push(34)
+                    i += 2
+                } else if esc == 92 {
+                    out.push(92)
+                    i += 2
+                } else if esc == 47 {
+                    out.push(47)
+                    i += 2
+                } else if esc == 98 {
+                    out.push(8)
+                    i += 2
+                } else if esc == 102 {
+                    out.push(12)
+                    i += 2
+                } else if esc == 110 {
+                    out.push(10)
+                    i += 2
+                } else if esc == 114 {
+                    out.push(13)
+                    i += 2
+                } else if esc == 116 {
+                    out.push(9)
+                    i += 2
+                } else if esc == 117 && i + 6 <= end {
+                    let mut cp: u32 = 0
+                    for j in (i + 2)..(i + 6) {
+                        let hb = self.data[j]
+                        let digit: u32 = if hb >= 48 && hb <= 57 {
+                            (hb - 48) as u32
+                        } else if hb >= 65 && hb <= 70 {
+                            (hb - 55) as u32
+                        } else if hb >= 97 && hb <= 102 {
+                            (hb - 87) as u32
+                        } else {
+                            return Result.Err(ExportError.invalid("bad unicode escape"))
+                        }
+                        cp = (cp << 4) | digit
+                    }
+                    let Option.Some(ch) = cp.to_char() else {
+                        return Result.Err(ExportError.invalid("bad unicode scalar"))
+                    }
+                    let mut s = String.new()
+                    s.push(ch)
+                    out.extend_from_slice(s.as_bytes())
+                    i += 6
+                } else {
+                    return Result.Err(ExportError.invalid("invalid escape in snapshot"))
+                }
+            } else {
+                out.push(b)
+                i += 1
+            }
+        }
+        String.from_utf8(out).map_err(|_| ExportError.invalid("invalid UTF-8 in snapshot"))
+    }
+
+    fn read_u64(&mut self): Result<u64, ExportError> {
+        self.skip_ws()
+        let start = self.pos
+        while self.pos < self.data.len() && self.data[self.pos] >= 48 && self.data[self.pos] <= 57 {
+            self.pos += 1
+        }
+        if self.pos == start {
+            return Result.Err(ExportError.invalid("invalid snapshot: expected integer"))
+        }
+        let mut bs = List<u8>.with_capacity(self.pos - start)
+        bs.extend_from_slice(self.data[start..self.pos])
+        let s = String.from_utf8(bs).map_err(|_| ExportError.invalid("invalid integer"))?
+        match u64.parse(s.as_str()) {
+            Result.Ok(v) => Result.Ok(v),
+            Result.Err(_) => Result.Err(ExportError.invalid("integer overflow")),
+        }
+    }
+
+    fn skip_string(&mut self): Result<(), ExportError> {
+        if !self.eat(34) {
+            return Result.Err(ExportError.invalid("invalid snapshot: expected string"))
+        }
+        while self.pos < self.data.len() {
+            let b = self.data[self.pos]
+            if b == 34 {
+                self.pos += 1
+                return Result.Ok(())
+            }
+            if b == 92 {
+                self.pos += 2
+            } else {
+                self.pos += 1
+            }
+        }
+        Result.Err(ExportError.invalid("invalid snapshot: unterminated string"))
+    }
+
+    fn skip_value(&mut self): Result<(), ExportError> {
+        self.skip_ws()
+        let Option.Some(b) = self.peek() else {
+            return Result.Err(ExportError.invalid("invalid snapshot: unexpected end"))
+        }
+        if b == 34 {
+            return self.skip_string()
+        }
+        if b == 123 || b == 91 {
+            let mut depth: usize = 0
+            while self.pos < self.data.len() {
+                let c = self.data[self.pos]
+                if c == 34 {
+                    self.skip_string()?
+                    continue
+                }
+                self.pos += 1
+                if c == 123 || c == 91 {
+                    depth += 1
+                } else if c == 125 || c == 93 {
+                    depth -= 1
+                    if depth == 0 {
+                        return Result.Ok(())
+                    }
+                }
+            }
+            return Result.Err(ExportError.invalid("invalid snapshot: unterminated container"))
+        }
+        // number, true, false, null
+        while self.pos < self.data.len() {
+            let c = self.data[self.pos]
+            if c == 44 || c == 125 || c == 93 || c == 32 || c == 9 || c == 10 || c == 13 {
+                break
+            }
+            self.pos += 1
+        }
+        Result.Ok(())
+    }
+
+    fn scan_node(&mut self, expected_name: Option<str>, rel: [String]): Result<Option<FolderSize>, ExportError> {
+        self.skip_ws()
+        if !self.eat(123) {
+            return Result.Err(ExportError.invalid("invalid snapshot: expected node object"))
+        }
+        let mut matched = expected_name.is_none()
+        let mut sizes = FolderSize.new()
+        let mut found: Option<FolderSize> = Option.None
+        self.skip_ws()
+        if self.eat(125) {
+            return Result.Ok(if matched && rel.is_empty() { Option.Some(sizes) } else { Option.None })
+        }
+        loop {
+            let key = self.read_string()?
+            self.skip_ws()
+            if !self.eat(58) {
+                return Result.Err(ExportError.invalid("invalid snapshot: expected ':'"))
+            }
+            self.skip_ws()
+            if key == "name" {
+                let nm = self.read_string()?
+                if let Option.Some(exp) = expected_name {
+                    matched = fold_case(nm.as_str()) == exp
+                }
+            } else if key == "size" {
+                sizes.size = self.read_u64()?
+            } else if key == "disk_size" {
+                sizes.disk_size = self.read_u64()?
+            } else if key == "files" {
+                sizes.files = self.read_u64()?
+            } else if key == "dirs" || key == "folders" {
+                sizes.dirs = self.read_u64()?
+            } else if key == "children" && matched && !rel.is_empty() {
+                let child_found = self.scan_children(rel)?
+                if found.is_none() {
+                    found = child_found
+                }
+            } else {
+                self.skip_value()?
+            }
+            self.skip_ws()
+            if self.eat(44) {
+                self.skip_ws()
+                continue
+            }
+            if self.eat(125) {
+                break
+            }
+            return Result.Err(ExportError.invalid("invalid snapshot: expected ',' or '}}'"))
+        }
+        if matched && rel.is_empty() {
+            Result.Ok(Option.Some(sizes))
+        } else {
+            Result.Ok(found)
+        }
+    }
+
+    fn scan_children(&mut self, rel: [String]): Result<Option<FolderSize>, ExportError> {
+        self.skip_ws()
+        if !self.eat(91) {
+            return Result.Err(ExportError.invalid("invalid snapshot: expected array"))
+        }
+        self.skip_ws()
+        if self.eat(93) {
+            return Result.Ok(Option.None)
+        }
+        let first = rel[0].as_str()
+        let rest = rel[1..rel.len()]
+        let mut found: Option<FolderSize> = Option.None
+        loop {
+            let res = self.scan_node(Option.Some(first), rest)?
+            if found.is_none() {
+                found = res
+            }
+            self.skip_ws()
+            if self.eat(44) {
+                self.skip_ws()
+                continue
+            }
+            if self.eat(93) {
+                break
+            }
+            return Result.Err(ExportError.invalid("invalid snapshot: expected ',' or ']'"))
+        }
+        Result.Ok(found)
+    }
+}
+
+// --- Tests -------------------------------------------------------------------
+
+priv fn hist_temp_dir(tag: str): path.Path {
+    let base = if target.os == target.Os.Windows {
+        env.get("TEMP") orelse String.from(".")
+    } else {
+        env.get("TMPDIR") orelse String.from("/tmp")
+    }
+    let nonce = time.SystemTime.now().unix_nanos()
+    let dir = path.Path.new(base).join("fastdir-history-{tag}-{nonce}")
+    let _ = fs.remove_dir_all(dir.as_str())
+    fs.create_dir_all(dir.as_str()).unwrap()
+    dir
+}
+
+priv fn hist_tree(root: &path.Path, a: u64): Tree {
+    let mut arena = model.Arena.new()
+    let mut sub = model.DirBuilder.new(1700000000)
+    sub.add_file("a.txt", a, a, 1700000100)
+    sub.add_file("b.bin", 15, 15, 1700000200)
+    let sub_n = sub.commit(&mut arena)
+    let mut top = model.DirBuilder.new(1700000300)
+    top.add_dir("Sub", sub_n)
+    top.add_file("c.txt", 30, 30, 1700000400)
+    let top_n = top.commit(&mut arena)
+    Tree.new(model.Subtree.new(arena, "root", top_n), (*root).clone())
+}
+
+priv fn snap_info(at: i64): SnapshotInfo {
+    SnapshotInfo {
+        path: path.Path.new(file_name(at)),
+        root: path.Path.new("/r"),
+        scanned_at: at,
+    }
+}
+
+test "history: file_names_round_trip_and_sort_chronologically" {
+    let at: i64 = 1762765200
+    assert_eq(file_name(at), String.from("20251110T090000Z.json"))?
+    assert_eq(parse_file_name(file_name(at).as_str()), Option.Some(at))?
+    assert_eq(parse_file_name("20251110T090000Z-2.json"), Option.Some(at))?
+    assert_eq(parse_file_name("20251110T090000Z.json.tmp"), Option.None)?
+    assert_eq(parse_file_name("root.txt"), Option.None)?
+    assert_eq(parse_file_name("20251110T090000Z-x.json"), Option.None)?
+    assert(file_name(at) < file_name(at + 1))?
+    return Result.Ok(())
+}
+
+test "history: root_keys_are_stable_and_distinct" {
+    let a = root_key(&path.Path.new("/data/projects"))
+    assert_eq(a, root_key(&path.Path.new("/data/projects/")))?
+    assert_ne(a, root_key(&path.Path.new("/data/project")))?
+    assert(a.starts_with("data_projects-"))?
+    assert(!root_key(&path.Path.new("/")).is_empty())?
+    let long = root_key(&path.Path.new("/home/someone/projects/clients/acme/archive/2026/q3/the-folder-name"))
+    assert(long.contains("the-folder-name-"))?
+    if target.os == target.Os.Windows {
+        assert_eq(root_key(&path.Path.new(r#"C:\Users"#)), root_key(&path.Path.new("c:/users")))?
+        assert_eq(root_key(&path.Path.new("D:")), root_key(&path.Path.new(r#"D:\"#)))?
+    }
+    return Result.Ok(())
+}
+
+test "history: relative_components_require_an_ancestor" {
+    let root = path.Path.new("/data")
+    assert_eq(relative_components(&root, &path.Path.new("/data")), Option.Some(List<String>.new()))?
+    let expected = List.from([String.from("a"), String.from("b")])
+    assert_eq(relative_components(&root, &path.Path.new("/data/a/b")), Option.Some(expected))?
+    assert_eq(relative_components(&root, &path.Path.new("/database")), Option.None)?
+    assert_eq(relative_components(&path.Path.new("/data/a"), &path.Path.new("/data")), Option.None)?
+    return Result.Ok(())
+}
+
+test "history: retention_keeps_the_newest_and_respects_both_limits" {
+    let day: i64 = 86400
+    let now = 100 * day
+    let snaps = List.from([
+        snap_info(10 * day),
+        snap_info(50 * day),
+        snap_info(90 * day),
+        snap_info(95 * day),
+        snap_info(99 * day),
+    ])
+    assert(select_prune(snaps.as_slice(), &Retention.new(), now).is_empty())?
+    let r1 = Retention.from_limits(3, 0)
+    assert_eq(select_prune(snaps.as_slice(), &r1, now), List.from([0 as usize, 1 as usize]))?
+    let r2 = Retention.from_limits(0, 30)
+    assert_eq(select_prune(snaps.as_slice(), &r2, now), List.from([0 as usize, 1 as usize]))?
+    let r3 = Retention.from_limits(2, 30)
+    assert_eq(select_prune(snaps.as_slice(), &r3, now), List.from([0 as usize, 1 as usize, 2 as usize]))?
+    let r4 = Retention.from_limits(0, 1)
+    assert_eq(
+        select_prune(snaps.as_slice(), &r4, 1000 * day),
+        List.from([0 as usize, 1 as usize, 2 as usize, 3 as usize]),
+    )?
+    let empty: [SnapshotInfo; 0] = []
+    assert(select_prune(empty[0..0], &r4, now).is_empty())?
+    return Result.Ok(())
+}
+
+test "history: save_list_prune_and_growth" {
+    let base = hist_temp_dir("save")
+    let root = base.join("scanned")
+    let opts = ExportOptions.default()
+    let day: i64 = 86400
+    let t0: i64 = 1762765200
+    let first = save(&hist_tree(&root, 5), t0, &base, &opts).unwrap()
+    let _ = save(&hist_tree(&root, 500), t0 + day, &base, &opts).unwrap()
+    let dup = save(&hist_tree(&root, 1000), t0 + day, &base, &opts).unwrap()
+    assert(dup.file_name().unwrap().ends_with("-2.json"))?
+
+    let listed = list(&base, &root).unwrap()
+    assert_eq(listed.len(), 3)?
+    assert_eq(listed[0].path, first)?
+    assert_eq(listed[0].scanned_at, t0)?
+    assert_eq(listed[0].root, root)?
+    assert(list(&base, &base.join("other")).unwrap().is_empty())?
+    assert_eq(roots(&base).unwrap().len(), 1)?
+
+    let mut f = fs.File.open(first.as_str()).unwrap()
+    let imported = export.import_json_with_meta(&mut f).unwrap()
+    let _ = f.close()
+    assert_eq(imported.scanned_at, t0)?
+    assert_eq(imported.tree.root().size, 50 as u64)?
+
+    let series = growth(&base, &root.join("Sub")).unwrap()
+    assert_eq(series.len(), 3)?
+    assert_eq(series[0].size.unwrap().size, 20 as u64)?
+    assert_eq(series[1].size.unwrap().size, 515 as u64)?
+    assert_eq(series[2].size.unwrap().size, 1015 as u64)?
+    assert_eq(series[0].size.unwrap().files, 2 as u64)?
+
+    let missing_series = growth(&base, &root.join("nope")).unwrap()
+    for pt in missing_series.iter() {
+        assert(pt.size.is_none())?
+    }
+    assert(growth(&base, &base.join("elsewhere")).unwrap().is_empty())?
+
+    let removed = prune(&base, &root, &Retention.from_limits(2, 0), t0 + 2 * day).unwrap()
+    assert_eq(removed.len(), 1)?
+    assert_eq(removed[0], first)?
+    assert_eq(list(&base, &root).unwrap().len(), 2)?
+    let _ = fs.remove_dir_all(base.as_str())
+    return Result.Ok(())
+}
+
+test "history: folder_size_reads_cli_documents_too" {
+    let doc = r#"{
+        "schema": "fastdir.scan", "version": 1, "root": "/x",
+        "tree": {"name": "/x", "type": "dir", "size": 10, "disk_size": 12,
+          "files": 1, "folders": 1, "children": [
+            {"name": "skip", "type": "dir", "size": 1, "disk_size": 1,
+             "children": [{"name": "deep", "type": "file", "size": 1, "disk_size": 1}]},
+            {"name": "keep", "type": "dir", "size": 9, "disk_size": 11, "files": 1,
+             "folders": 0, "children": [{"name": "f", "type": "file", "size": 9, "disk_size": 11}]}
+        ]}
+    }"#
+    let empty: [String; 0] = []
+    let root = folder_size_in(doc.as_bytes(), empty[0..0]).unwrap().unwrap()
+    assert_eq(root.size, 10 as u64)?
+    assert_eq(root.disk_size, 12 as u64)?
+    assert_eq(root.dirs, 1 as u64)?
+    let keep_rel = [String.from("keep")]
+    let keep = folder_size_in(doc.as_bytes(), keep_rel[0..1]).unwrap().unwrap()
+    assert_eq(keep.size, 9 as u64)?
+    assert_eq(keep.disk_size, 11 as u64)?
+    let file_rel = [String.from("keep"), String.from("f")]
+    let file = folder_size_in(doc.as_bytes(), file_rel[0..2]).unwrap().unwrap()
+    assert_eq(file.size, 9 as u64)?
+    let deep_rel = [String.from("deep")]
+    assert_eq(folder_size_in(doc.as_bytes(), deep_rel[0..1]).unwrap(), Option.None)?
+    assert(folder_size_in("not json".as_bytes(), empty[0..0]).is_err())?
+    return Result.Ok(())
+}

@@ -1,0 +1,364 @@
+/// The "Cleanup" tab: well-known places that hold reclaimable space (temp folders, browser caches,
+/// `node_modules` and `target` folders, Windows Update files, `Windows.old`, stale downloads), freed
+/// through the regular delete operations.
+///
+/// Every action asks for confirmation first, whatever the "confirm" settings say: a suggestion can
+/// stand for thousands of files.
+
+use ops.{total_items, total_size}
+
+use fastdir_core.cleanup
+use fastdir_core.cleanup.{CleanupKind, CleanupOptions, CleanupTarget, KnownLocations, Suggestion}
+use fastdir_core.model.Tree
+use radish.Element
+use radish.events.EventHandler
+
+use app.{FastDir, Msg, act}
+use duplicates_tab.{middle, pick_row}
+use icon.Icon
+use kit.{Btn, Look, Size}
+use lists.{COL_SIZE, Cell, Head, ListTab, NameCell, ROW_H, RowLook, cell, plain_row}
+use overlay.Alert
+use paint.SEMIBOLD
+use scroll.{Place, clock}
+use select.Target
+
+/// State of the Cleanup tab.
+struct Cleanup {
+    searching: bool,
+    /// None until the tree was searched.
+    found: Option<List<Suggestion>>,
+    selected: Option<usize>,
+}
+
+Cleanup {
+    fn new(): Cleanup {
+        Cleanup { searching: false, found: Option.None, selected: Option.None }
+    }
+
+    /// Whether this tree was not looked at yet.
+    fn is_idle(&self): bool {
+        !self.searching && self.found.is_none()
+    }
+
+    fn len(&self): usize {
+        match self.found {
+            Option.Some(list) => list.len(),
+            Option.None => 0,
+        }
+    }
+
+    priv fn current(&self): Option<Suggestion> {
+        let ix = self.selected orelse return Option.None
+        match self.found {
+            Option.Some(list) if ix < list.len() => Option.Some(list[ix].clone()),
+            _ => Option.None,
+        }
+    }
+}
+
+FastDir {
+    /// Forget the suggestions: the tree they describe is gone.
+    fn reset_cleanup(&mut self) {
+        self.cleanup = Cleanup.new()
+        if self.tab == ListTab.Cleanup {
+            self.tab = ListTab.Tree
+        }
+    }
+
+    /// Look for reclaimable places in the current scan, in the background.
+    fn start_cleanup_search(&mut self) {
+        if !self.is_ready() || self.cleanup.searching {
+            return
+        }
+        let tree = self.tree.clone() orelse return
+        self.cleanup.searching = true
+        self.cleanup.found = Option.None
+        self.cleanup.selected = Option.None
+        let source = tree.clone()
+        self.work(
+            || {
+                let known = KnownLocations.detect()
+                source.get().read(|t: &Tree| cleanup.suggest(t, &known, &CleanupOptions.default()))
+            },
+            |app: &mut FastDir, list: List<Suggestion>| app.finish_cleanup_search(list, &tree),
+        )
+    }
+
+    priv fn finish_cleanup_search(&mut self, list: List<Suggestion>, tree: &Shared<RwLock<Tree>>) {
+        // A reset or a different tree replaced the one this was computed for.
+        let same_tree = match self.tree {
+            Option.Some(t) => Shared.ptr_eq(&t, tree),
+            Option.None => false,
+        }
+        if !self.cleanup.searching || !same_tree {
+            return
+        }
+        self.cleanup.searching = false
+        self.cleanup.selected = if list.is_empty() { Option.None } else { Option.Some(0) }
+        self.cleanup.found = Option.Some(list)
+        // Files may have been deleted while looking.
+        self.prune_cleanup()
+        self.ui.scroll_home("cleanup-rows")
+    }
+
+    /// Drop targets that left the tree and refresh the sizes of the rest. Called whenever the tree
+    /// changes.
+    fn prune_cleanup(&mut self) {
+        let tree = self.tree.clone() orelse return
+        let chosen = self.cleanup.current()
+        let old = self.cleanup.found.take() orelse return
+        let mut list = tree.get().read(|t: &Tree| {
+                let mut kept = List<Suggestion>.with_capacity(old.len())
+                for s in old.into_iter() {
+                    let mut s = s
+                    s.retain_targets(|target: &mut CleanupTarget|: bool {
+                        let at = t.find(&target.path) orelse return false
+                        let node = t.get(at.as_slice()) orelse return false
+                        target.size = node.size
+                        target.items = if node.is_dir() { node.items() + 1 } else { 1 }
+                        true
+                    })
+                    if s.size > 0 {
+                        kept.push(s)
+                    }
+                }
+                kept
+            })
+        list.sort_by(|a: &Suggestion, b: &Suggestion|: Ordering {
+            match b.size.cmp(&a.size) {
+                Ordering.Equal => a.location.as_str().cmp(&b.location.as_str()),
+                other => other,
+            }
+        })
+        // Follow the selected suggestion to its new row.
+        if let Option.Some(was) = chosen {
+            let mut at: Option<usize> = Option.None
+            for ix in 0..list.len() {
+                if list[ix].kind == was.kind && list[ix].location == was.location {
+                    at = Option.Some(ix)
+                    break
+                }
+            }
+            if at.is_none() && !list.is_empty() {
+                at = Option.Some((self.cleanup.selected orelse 0).min(list.len() - 1))
+            }
+            self.cleanup.selected = at
+        } else {
+            self.cleanup.selected = Option.None
+        }
+        self.cleanup.found = Option.Some(list)
+    }
+
+    fn select_cleanup_row(&mut self, ix: usize) {
+        let count = self.cleanup.len()
+        if count == 0 {
+            return
+        }
+        let ix = ix.min(count - 1)
+        self.cleanup.selected = Option.Some(ix)
+        self.leave_treemap()
+        self.marked.clear()
+        self.anchor = Option.None
+        self.ui.reveal("cleanup-rows", ix, self.ui.s(ROW_H), count, Place.Top)
+    }
+
+    /// Enter on a suggestion: show its folder in the directory tree.
+    fn reveal_cleanup_row(&mut self) {
+        let chosen = self.cleanup.current() orelse return
+        let tree = self.tree.clone() orelse return
+        let location = chosen.location
+        if let Option.Some(at) = tree.get().read(|t: &Tree| t.find(&location)) {
+            self.reveal_from_list(at)
+        }
+    }
+
+    /// What a suggestion would delete, as file-operation targets.
+    priv fn cleanup_targets(&self, s: &Suggestion): List<Target> {
+        let tree = self.tree.clone() orelse return List<Target>.new()
+        tree.get().read(|t: &Tree| {
+                let mut out = List<Target>.new()
+                for target in s.targets.iter() {
+                    let at = t.find(&target.path) orelse continue
+                    let node = t.get(at.as_slice()) orelse continue
+                    // Never the scan root, whatever the suggestion says.
+                    if at.is_empty() || node.is_special() {
+                        continue
+                    }
+                    let (is_dir, size) = (node.is_dir(), node.size)
+                    let items = if is_dir { node.items() + 1 } else { 1 }
+                    out.push(Target { path: at, fs: target.path.as_str().to_string(), is_dir, size, items })
+                }
+                out
+            })
+    }
+
+    /// Ask, then recycle or permanently delete what the selected suggestion lists.
+    priv fn confirm_cleanup(&mut self, permanent: bool) {
+        if self.is_refreshing() {
+            return
+        }
+        let chosen = self.cleanup.current() orelse return
+        let targets = self.cleanup_targets(&chosen)
+        if targets.is_empty() {
+            return
+        }
+        if !self.targets_on_disk(&targets) {
+            self.notify_saved_missing()
+            return
+        }
+        let items = self.count(total_items(&targets))
+        let size = self.bytes(total_size(&targets))
+        let location = self.display_fs_path(chosen.location.as_str())
+        let trash = self.trash_name()
+        let mut about = if permanent {
+            self.tr_fmt("cleanup.confirm_delete", [("n", items), ("size", size), ("location", location)])
+        } else {
+            self.tr_fmt("cleanup.confirm_recycle", [
+                ("n", items),
+                ("size", size),
+                ("location", location),
+                ("trash", trash.clone()),
+            ])
+        }
+        if chosen.kind == CleanupKind.WindowsOld {
+            about.push_str("\n\n")
+            about.push_str(self.tr("cleanup.windows_old_note"))
+        }
+        let recycle = self.tr_fmt("dlg.title_recycle", [("trash", trash)])
+        let alert = Alert {
+            title: if permanent { self.tr("dlg.title_perm") } else { recycle.clone() },
+            about,
+            ok: if permanent { self.tr("dlg.ok_delete") } else { recycle },
+            danger: true,
+            cancel: self.tr("action.cancel"),
+        }
+        self.ask(alert, act(|app: &mut FastDir| app.run_delete(targets.clone(), permanent)))
+    }
+
+    fn cleanup_tab_label(&self): String {
+        if self.cleanup.found.is_none() {
+            return self.tr("list.cleanup_tab")
+        }
+        self.tr_fmt("list.cleanup_tab_n", [("n", self.count(self.cleanup.len() as u64))])
+    }
+
+    priv fn cleanup_kind_label(&self, kind: CleanupKind): String {
+        self.tr(
+            match kind {
+                CleanupKind.Temp => "cleanup.kind.temp",
+                CleanupKind.BrowserCache => "cleanup.kind.browser_cache",
+                CleanupKind.NodeModules => "cleanup.kind.node_modules",
+                CleanupKind.BuildTarget => "cleanup.kind.build_target",
+                CleanupKind.WindowsUpdate => "cleanup.kind.windows_update",
+                CleanupKind.WindowsOld => "cleanup.kind.windows_old",
+                CleanupKind.StaleDownloads => "cleanup.kind.stale_downloads",
+            },
+        )
+    }
+
+    fn cleanup_table(&self, width: f64, height: f64): Element<Msg> {
+        let ui = &self.ui
+        let small = ui.style(12.0, ui.c.muted_fg, ui.c.background)
+        let room = ui.s(420.0).min(width - 2.0 * ui.s(16.0)).max(0.0)
+        let mut parts = List<Element<Msg>>.new()
+        if self.cleanup.searching {
+            parts.push(ui.spinner(16.0, ui.c.primary, clock()))
+            parts.push(ui.centered_lines(self.tr("cleanup.searching"), small, room))
+            return middle(parts, ui.s(8.0), width, height)
+        }
+        let list = match self.cleanup.found {
+            Option.Some(l) => &l,
+            Option.None => {
+                parts.push(ui.centered_lines(self.tr("cleanup.intro"), small, room))
+                parts.push(
+                    self.tab_search("cleanup-find", "cleanup.find", |app: &mut FastDir| app.start_cleanup_search()),
+                )
+                return middle(parts, ui.s(12.0), width, height)
+            }
+        }
+        if list.is_empty() {
+            parts.push(ui.centered_lines(self.tr("cleanup.none"), small, width))
+            parts.push(
+                self.tab_search("cleanup-again", "cleanup.again", |app: &mut FastDir| app.start_cleanup_search()),
+            )
+            return middle(parts, ui.s(12.0), width, height)
+        }
+        let mut total: u64 = 0
+        for s in list.iter() {
+            total += s.size
+        }
+        let summary = self.tr_fmt("cleanup.summary", [
+            ("n", self.count(list.len() as u64)),
+            ("size", self.bytes(total)),
+        ])
+        let can_act = self.cleanup.selected.is_some() && !self.is_refreshing()
+        let hint = self.tr("cleanup.hint")
+        let mut buttons = List<Btn>.new()
+        buttons.push(
+            ui
+                .button("cleanup-recycle")
+                .size(Size.Small)
+                .look(Look.Outline)
+                .icon(Icon.Recycle)
+                .label(self.tr_fmt("cleanup.recycle", [("trash", self.trash_name())]))
+                .tooltip(hint)
+                .disabled(!can_act)
+                .on(act(|app: &mut FastDir| app.confirm_cleanup(false))),
+        )
+        buttons.push(
+            ui
+                .button("cleanup-delete")
+                .size(Size.Small)
+                .look(Look.Outline)
+                .icon(Icon.Trash)
+                .label(self.tr("cleanup.delete"))
+                .tooltip(hint)
+                .disabled(!can_act)
+                .on(act(|app: &mut FastDir| app.confirm_cleanup(true))),
+        )
+        buttons.push(
+            ui
+                .tool("cleanup-refresh", Icon.Redo, self.tr("cleanup.again"))
+                .disabled(!self.is_ready())
+                .on(act(|app: &mut FastDir| app.start_cleanup_search())),
+        )
+        let bar = self.tab_bar(width, summary, buttons)
+        let mut heads = List<Head>.new()
+        heads.push(self.wide_head("cleanup-name", "list.col_name"))
+        heads.push(self.dead_head("cleanup-size", "list.col_size", ui.s(COL_SIZE), true))
+        heads.push(self.dead_head("cleanup-items", "list.col_items", ui.s(COL_SIZE), true))
+        self.tab_results(width, height, bar, heads, "cleanup-rows", list.len(), |ix: usize|: Element<Msg> {
+            self.cleanup_row(&list[ix], ix, width)
+        })
+    }
+
+    priv fn cleanup_row(&self, s: &Suggestion, ix: usize, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let c = ui.c
+        let icon = match s.kind {
+            CleanupKind.Temp | CleanupKind.BrowserCache | CleanupKind.WindowsUpdate => Icon.Recycle,
+            _ => Icon.Folder,
+        }
+        let name = NameCell {
+            left: ui.s(8.0),
+            icon,
+            icon_color: c.primary,
+            text: self.cleanup_kind_label(s.kind),
+            color: c.foreground,
+            weight: SEMIBOLD,
+            notes: List<String>.new(),
+            badge: String.new(),
+            after: self.display_fs_path(s.location.as_str()),
+        }
+        let mut cells = List<Cell>.new()
+        cells.push(cell(self.bytes(s.size), ui.s(COL_SIZE), c.foreground))
+        cells.push(cell(self.count(s.items), ui.s(COL_SIZE), c.muted_fg))
+        let look = RowLook { odd: false, chosen: self.cleanup.selected == Option.Some(ix), head: false }
+        let mut el = self.list_row("cleanup-row-{ix}", width, look, name, cells, plain_row)
+        el.event_handler = Option.Some(
+            EventHandler.Bounds(pick_row(ix, false, |app: &mut FastDir, ix: usize| app.select_cleanup_row(ix))),
+        )
+        el
+    }
+}

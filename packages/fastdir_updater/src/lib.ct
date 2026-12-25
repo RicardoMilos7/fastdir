@@ -1,0 +1,27 @@
+// In-app updater for FastDir.
+//
+// All items are re-exported at the package root, so callers use
+// `fastdir_updater.fetch_latest()` and friends.
+
+use updater.{
+    Asset,
+    CURRENT_VERSION,
+    Channel,
+    DownloadProgress,
+    InstallKind,
+    Release,
+    UpdateError,
+    apply,
+    cleanup,
+    detect_kind,
+    discard_downloads,
+    download,
+    fetch_channel,
+    fetch_latest,
+    fetch_latest_including_prereleases,
+    hash_for,
+    is_newer,
+    parse_release,
+    parse_release_allowing_prerelease,
+    parse_version,
+}

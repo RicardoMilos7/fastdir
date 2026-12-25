@@ -1,0 +1,333 @@
+use ops.{PendingKind, failure_list, total_items, total_size}
+use std.fs
+use std.path
+
+use fastdir_core.compress
+use fastdir_core.compress.{ALGORITHMS, Algorithm, CompressOptions, CompressReport}
+/// Compress and uncompress: the dialog, the queue entry and the refresh of the sizes on disk.
+
+use fastdir_core.model.{NodePath, Tree}
+use fastdir_core.scanner
+use radish.Element
+
+use app.{FastDir, Msg, act}
+use kit.{Look, Size, hflex, vflex}
+use overlay.Dialog
+use paint.{At, MEDIUM, Ui}
+use select.Target
+
+/// The choices in the Compress dialog.
+struct CompressForm : Copy {
+    options: CompressOptions,
+}
+
+CompressForm {
+    fn new(): CompressForm {
+        CompressForm { options: CompressOptions.default() }
+    }
+}
+
+/// The locale key for an algorithm's label.
+priv fn algorithm_key(algorithm: Algorithm): str {
+    match algorithm {
+        Algorithm.Lznt1 => "compress.alg.lznt1",
+        Algorithm.Xpress4K => "compress.alg.xpress4k",
+        Algorithm.Xpress8K => "compress.alg.xpress8k",
+        Algorithm.Xpress16K => "compress.alg.xpress16k",
+        Algorithm.Lzx => "compress.alg.lzx",
+    }
+}
+
+priv fn all_supported(targets: &List<Target>): bool {
+    for t in targets.iter() {
+        if !compress.compression_supported(t.fs) {
+            return false
+        }
+    }
+    true
+}
+
+FastDir {
+    /// Whether the selection can be compressed: everything is on an NTFS volume and still on disk.
+    fn can_compress_selected(&self): bool {
+        let targets = self.targets()
+        !targets.is_empty() && all_supported(&targets) && self.targets_on_disk(&targets)
+    }
+
+    /// Open the algorithm dialog for the current selection.
+    fn compress_item(&mut self) {
+        if self.is_refreshing() {
+            return
+        }
+        let targets = self.targets()
+        if targets.is_empty() {
+            return
+        }
+        if !all_supported(&targets) {
+            let text = self.tr("compress.no_support")
+            self.notify_warning("", text)
+            return
+        }
+        if !self.targets_on_disk(&targets) {
+            self.notify_saved_missing()
+            return
+        }
+        self.compress_form = CompressForm.new()
+        let size = total_size(&targets)
+        let summary = self.tr_fmt("compress.items", [
+            ("items", self.count(total_items(&targets))),
+            ("size", self.bytes(size)),
+        ])
+        let title = self.tr("compress.title")
+        self.open_dialog(
+            Dialog
+                .new(title, 560.0)
+                .body(|app: &FastDir, w: f64|: Element<Msg> app.compress_body(w, summary, size))
+                .footer(|app: &FastDir, w: f64|: Element<Msg> {
+                    let ui = app.ui.carrying(0.0, below_choices(&app.ui))
+                    let list = targets.clone()
+                    app.buttons(w, List.from([
+                            ui
+                                .button("compress-cancel")
+                                .look(Look.Outline)
+                                .label(app.tr("action.cancel"))
+                                .on(act(|app: &mut FastDir| app.close_dialog())),
+                            ui
+                                .button("compress-ok")
+                                .look(Look.Primary)
+                                .label(app.tr("compress.start"))
+                                .on(act(|app: &mut FastDir| {
+                                        app.close_dialog()
+                                        app.run_compress(list.clone())
+                                    })),
+                        ]))
+                }),
+        )
+    }
+
+    priv fn compress_body(&self, width: f64, summary: str, size: u64): Element<Msg> {
+        let ui = &self.ui
+        let bg = ui.c.background
+        let plain = ui.style(12.0, ui.c.foreground, bg)
+        let muted = ui.style(12.0, ui.c.muted_fg, bg)
+        let form = self.compress_form.options
+        let mut options = List<Element<Msg>>.new()
+        for a in ALGORITHMS {
+            options.push(
+                ui.choice(
+                    "compress-alg-{a.id()}",
+                    true,
+                    a == form.algorithm,
+                    false,
+                    self.tr(algorithm_key(a)),
+                    false,
+                    bg,
+                    act(|app: &mut FastDir| { app.compress_form.options.algorithm = a }),
+                    width,
+                ),
+            )
+        }
+        let estimate = self.bytes((size as f64 * form.algorithm.estimated_ratio()) as u64)
+        let gap = ui.s(12.0)
+        let rest = below_choices(ui)
+        vflex(List.from([
+                ui.paragraph(summary, plain, width),
+                ui.paragraph(self.tr("compress.caption"), muted, width),
+                ui.paragraph(self.tr("compress.algorithm"), ui.style(12.0, ui.c.foreground, bg, MEDIUM), width),
+                vflex(options, gap),
+                ui.paragraph(self.tr_fmt("compress.estimate", [("size", estimate)]), muted, width),
+                ui.paragraph(self.tr("compress.estimate_note"), muted, width),
+                self.small_switch(
+                    "compress-folders",
+                    form.folders_too,
+                    self.tr("compress.folders"),
+                    ui.c.foreground,
+                    act(|app: &mut FastDir| {
+                        app.compress_form.options.folders_too = !app.compress_form.options.folders_too
+                    }),
+                    0,
+                    rest,
+                ),
+                self.small_switch(
+                    "compress-skip",
+                    form.skip_poorly_compressed,
+                    self.tr("compress.skip"),
+                    ui.c.foreground,
+                    act(|app: &mut FastDir| {
+                        let o = &mut app.compress_form.options
+                        o.skip_poorly_compressed = !o.skip_poorly_compressed
+                    }),
+                    0,
+                    rest,
+                ),
+            ]), gap)
+    }
+
+    /// A switch with extra-small text next to it.
+    fn small_switch(
+        &self,
+        id: str,
+        on: bool,
+        text: str,
+        color: u32,
+        msg: Msg,
+        below: u32 = 0,
+        rest: f64 = 0.0,
+    ): Element<Msg> {
+        let ui = &self.ui
+        let bg = if below == 0 { ui.c.background } else { below }
+        let switch = ui.switch(id, on, false, "", "", Size.Medium, bg, msg, about: text)
+        let style = ui.style(12.0, color, bg)
+        let label = ui
+            .carrying(0.0, rest)
+            .boxed_text(text, style, ui.text_w(text, &style), switch.preferred_height, At.Left)
+        let width = switch.preferred_width + ui.s(8.0) + label.preferred_width
+        hflex(List.from([switch, label]), ui.s(8.0)).width(width)
+    }
+
+    /// Uncompress the selection without a dialog: there is nothing to choose.
+    fn uncompress_item(&mut self) {
+        if self.is_refreshing() {
+            return
+        }
+        let targets = self.targets()
+        if targets.is_empty() {
+            return
+        }
+        if !self.targets_on_disk(&targets) {
+            self.notify_saved_missing()
+            return
+        }
+        let label = self.compress_label(&targets, false)
+        self.enqueue(targets, PendingKind.Compress { options: Option.None }, label)
+    }
+
+    priv fn run_compress(&mut self, targets: List<Target>) {
+        if !self.targets_on_disk(&targets) {
+            self.notify_saved_missing()
+            return
+        }
+        let label = self.compress_label(&targets, true)
+        let options = self.compress_form.options
+        self.enqueue(targets, PendingKind.Compress { options: Option.Some(options) }, label)
+    }
+
+    priv fn compress_label(&self, targets: &List<Target>, packing: bool): String {
+        if targets.len() == 1 {
+            self.tr_fmt(if packing { "compress.op_one" } else { "compress.op_one_un" }, [("name", "{targets[0].fs}")])
+        } else {
+            self.tr_fmt(if packing { "compress.op_many" } else { "compress.op_many_un" }, [("n", "{targets.len()}")])
+        }
+    }
+
+    /// Start a queued compression, or an uncompression without options.
+    fn start_compression(&mut self, targets: List<Target>, options: Option<CompressOptions>) {
+        let packing = options.is_some()
+        let label = self.compress_label(&targets, packing)
+        let progress = self.begin_op(label, total_items(&targets), total_size(&targets), true)
+        let mut paths = List<String>.new()
+        for t in targets.iter() {
+            paths.push(t.fs.clone())
+        }
+        let names = paths.clone()
+        self.work(
+            || match options {
+                Option.Some(o) => compress.compress_tracked(paths.as_slice(), o, progress.get()),
+                Option.None => compress.uncompress_tracked(paths.as_slice(), progress.get()),
+            },
+            |app: &mut FastDir, report: CompressReport| {
+                let _ = app.end_op()
+                app.finish_compression(&names, &report, packing)
+                app.start_next_op()
+            },
+        )
+    }
+
+    /// Refresh the sizes on disk in place and report the result.
+    priv fn finish_compression(&mut self, names: &List<String>, report: &CompressReport, packing: bool) {
+        let (mut before, mut after): (u64, u64) = (0, 0)
+        let mut select: Option<NodePath> = Option.None
+        if let Option.Some(tree) = self.tree.clone() {
+            for name in names.iter() {
+                let target = path.Path.new(name)
+                let got = tree.get().write(|t: &mut Tree|: Option<(u64, u64, NodePath)> {
+                        let at = t.find(&target) orelse return Option.None
+                        let old = match t.get(at.as_slice()) {
+                            Option.Some(n) => n.disk_size,
+                            Option.None => 0,
+                        }
+                        let new_at = t.refresh_disk_sizes(at.as_slice(), |file: &path.Path|: Option<u64> {
+                                // Items that vanished keep their old size instead of dropping to 0.
+                                if fs.metadata(file.as_str()).is_ok() {
+                                    Option.Some(scanner.allocated_size(file))
+                                } else {
+                                    Option.None
+                                }
+                            }) orelse return Option.Some((old, 0, NodePath.new()))
+                        let new = match t.get(new_at.as_slice()) {
+                            Option.Some(n) => n.disk_size,
+                            Option.None => 0,
+                        }
+                        Option.Some((old, new, new_at))
+                    })
+                if let Option.Some((old, new, at)) = got {
+                    before += old
+                    after += new
+                    if !at.is_empty() {
+                        select = Option.Some(at)
+                    }
+                }
+            }
+        }
+        if select.is_some() {
+            self.tree_changed(select)
+        }
+        let saved = self.bytes(before.saturating_sub(after))
+        if report.cancelled {
+            let title = self.tr("compress.cancel_title")
+            let text = self.tr_fmt("compress.cancel_some", [("done", self.count(report.files))])
+            self.notify_warning(title, text)
+        } else if report.files > 0 {
+            let n = self.count(report.files)
+            let text = if names.len() == 1 {
+                self.tr_fmt(
+                    if packing { "compress.done_one" } else { "compress.unc_done_one" },
+                    [("name", "{names[0]}"), ("saved", saved)],
+                )
+            } else {
+                self.tr_fmt(
+                    if packing { "compress.done_many" } else { "compress.unc_done_many" },
+                    [("n", n), ("saved", saved)],
+                )
+            }
+            self.notify_success("", text)
+        } else if report.failed.is_empty() {
+            let text = self.tr("compress.nothing")
+            self.notify_info("", text)
+        }
+        if report.skipped > 0 {
+            let text = self.tr_fmt("compress.skipped", [("n", self.count(report.skipped))])
+            self.notify_info("", text)
+        }
+        if !report.failed.is_empty() {
+            let bad = report.failed.len() as u64
+            let title = if bad == 1 {
+                self.tr("compress.failed_title")
+            } else {
+                self.tr_fmt(
+                    "compress.failed_body",
+                    [("done", self.count(bad)), ("total", self.count(report.files + bad))],
+                )
+            }
+            let text = failure_list(&report.failed, self.lang())
+            self.notify_error(title, text)
+        }
+    }
+}
+
+/// The part of a pixel that everything below the five choices is shifted by: their labels have
+/// half pixels in their heights.
+priv fn below_choices(ui: &Ui): f64 {
+    let part = 5.0 * (14.0 * ui.scale * 1.25)
+    part - ui.px(part)
+}

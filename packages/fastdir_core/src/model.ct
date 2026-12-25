@@ -1,0 +1,3173 @@
+/// The in-memory directory tree produced by a scan, plus the bookkeeping that
+/// keeps it consistent when the user deletes, renames or moves items.
+///
+/// # Layout
+///
+/// A scan of a whole drive holds millions of entries, so the tree is stored
+/// compactly in an `Arena`:
+///
+/// - A `Node` is 40 bytes of plain data with no heap allocation of its own.
+/// - A directory's children are one flat `List<Node>` (a *block*), kept sorted
+///   by size, so they can be handed out as a plain slice. A directory refers
+///   to its block by a `u32` id.
+/// - Every name lives in a shared, append-only list of 1 MiB string chunks; a
+///   node stores only a `u32` offset and a 10-bit length into it.
+/// - Owners (an opt-in scan setting) live per block in a side array of `u16`
+///   indices into a small owner table. A default scan allocates neither, so
+///   `Node` stays 40 bytes.
+///
+/// The scanner writes each directory's block straight into the arena when the
+/// directory is done, so there is no second copy of the tree at any point.
+
+use categories.{CategoryMap, FileCategory}
+
+/// No extension (directories, or files without a dot).
+const NO_EXT: u16 = 65535
+
+/// Sentinel owner index: no owner was collected, or it is unknown (for
+/// example because the account could not be resolved).
+const NO_OWNER: u16 = 65535
+
+/// The owning accounts seen by one scan, as display names: `DOMAIN\user` on
+/// Windows, the user name on Unix, or the raw SID / uid when the account
+/// could not be resolved.
+struct OwnerTable : Clone, Debug, Default {
+    names: List<String>,
+    index: Map<String, u16>,
+}
+
+OwnerTable {
+    fn new(): OwnerTable {
+        OwnerTable {
+            names: List<String>.new(),
+            index: Map<String, u16>.new(),
+        }
+    }
+
+    /// No owners collected yet.
+    fn is_empty(&self): bool {
+        self.names.is_empty()
+    }
+
+    /// Number of distinct owners.
+    fn len(&self): usize {
+        self.names.len()
+    }
+
+    /// One owner's display name, by index.
+    fn name(&self, idx: u16): Option<str> {
+        let i = idx as usize
+        if i < self.names.len() {
+            Option.Some(self.names[i].as_str())
+        } else {
+            Option.None
+        }
+    }
+
+    /// The index of `name`, adding it when new. Returns `NO_OWNER` when the
+    /// table is full (more than 65534 distinct owners in one scan).
+    fn intern(&mut self, name: str): u16 {
+        let key = name.to_string()
+        if let Option.Some(idx) = self.index.get(&key) {
+            return *idx
+        }
+        if self.names.len() >= (NO_OWNER as usize) {
+            return NO_OWNER
+        }
+        let idx = self.names.len() as u16
+        self.names.push(key.clone())
+        self.index.insert(key, idx)
+        idx
+    }
+}
+
+enum NodeKind : Copy, Clone, Eq, Debug {
+    Dir,
+    File,
+    /// Pseudo-item for a drive scan: bytes Windows reports as free.
+    FreeSpace,
+    /// Pseudo-item for a drive scan: used bytes the scan could not attribute
+    /// to a file. Both `<Unknown>` (the unexplained remainder) and the
+    /// measured buckets split out of it (`<NTFS metadata>`) have this kind;
+    /// their names tell them apart.
+    Unknown,
+    /// Pseudo-item inside a folder: the NTFS alternate data streams of the
+    /// folder's files (and of the folder itself), which a directory listing
+    /// does not report. Always named `STREAMS_NAME`.
+    Streams,
+}
+
+NodeKind {
+    priv fn to_u16(self): u16 {
+        match self {
+            NodeKind.Dir => 0,
+            NodeKind.File => 1,
+            NodeKind.FreeSpace => 2,
+            NodeKind.Unknown => 3,
+            NodeKind.Streams => 4,
+        }
+    }
+}
+
+/// Display names for the drive pseudo-items (WinDirStat style).
+const FREE_SPACE_NAME: str = "<Free space>"
+const UNKNOWN_NAME: str = "<Unknown>"
+/// Drive pseudo-item (of kind `NodeKind.Unknown`) for the NTFS metadata
+/// files (`$MFT` and friends) that a directory listing never returns.
+const NTFS_METADATA_NAME: str = "<NTFS metadata>"
+/// Drive pseudo-item (of kind `NodeKind.Unknown`) for the volume shadow
+/// copy storage (restore points) in `System Volume Information`.
+const SHADOW_COPIES_NAME: str = "<Shadow copies>"
+/// Folder pseudo-item (of kind `NodeKind.Streams`) holding the alternate
+/// data streams of the folder's files.
+const STREAMS_NAME: str = "<Alternate streams>"
+
+/// Used space measured outside the scan, split out of `<Unknown>` into its
+/// own pseudo-items by `Tree.attach_volume_breakdown`. `0` means "not
+/// measured" and adds no item.
+struct UnknownBreakdown : Copy, Clone, Default, Eq, Debug {
+    /// NTFS metadata files (`$MFT`, ...): `<NTFS metadata>`.
+    ntfs_metadata: u64,
+    /// Shadow copy storage on this volume: `<Shadow copies>`.
+    shadow_copies: u64,
+}
+
+UnknownBreakdown {
+    fn new(): UnknownBreakdown {
+        UnknownBreakdown {
+            ntfs_metadata: 0,
+            shadow_copies: 0,
+        }
+    }
+}
+
+/// Longest name a node can hold, in UTF-8 bytes.
+const MAX_NAME_LEN: usize = 1023
+priv const NAME_LEN_BITS: u16 = 10
+priv const NAME_LEN_MASK: u16 = 1023
+priv const KIND_SHIFT: u16 = 10
+priv const KIND_MASK: u16 = 7
+priv const EXPANDED: u16 = 8192
+priv const ERROR: u16 = 16384
+priv const HARD_LINK: u16 = 32768
+/// Files only: an online-only cloud placeholder. Shares the bit of `ERROR`,
+/// which only ever applies to directories.
+priv const CLOUD: u16 = 16384
+
+/// `block` of a node without children.
+const NO_BLOCK: u32 = 4294967295
+
+/// Names are packed into chunks of this many bytes; a name never straddles
+/// two chunks. A name offset is `chunk << CHUNK_BITS | offset_in_chunk`.
+priv const CHUNK_BITS: u32 = 20
+const CHUNK_SIZE: usize = 1048576
+
+/// The names of a folder are copied in one piece up to this many bytes.
+priv const NAMES_AT_ONCE: usize = 16384
+
+/// One file or directory (40 bytes of plain data). Its name and children live
+/// in the owning `Tree` (or `Subtree`). Children are always kept sorted by
+/// size, largest first.
+struct Node : Copy, Clone, Debug {
+    /// Logical size in bytes (sum of counted descendants for directories).
+    size: u64,
+    /// Allocated size in bytes on disk (sum of counted descendants for dirs).
+    disk_size: u64,
+    /// Id of the block holding the children, or `NO_BLOCK`.
+    block: u32,
+    /// Number of files below (1 for a file).
+    files: u32,
+    /// Number of directories below (not counting itself).
+    dirs: u32,
+    name_off: u32,
+    /// Last write time in seconds since the Unix epoch, clamped to `u32`.
+    modified: u32,
+    /// Rank of this file's extension in `Tree.exts` (by total bytes).
+    ext: u16,
+    /// Name length, kind and flags.
+    bits: u16,
+}
+
+/// Seconds since the Unix epoch, clamped into the `u32` range a node stores.
+priv fn pack_time(unix: i64): u32 {
+    let max_u32: i64 = 4294967295
+    if unix <= 0 {
+        0
+    } else if unix >= max_u32 {
+        4294967295
+    } else {
+        unix as u32
+    }
+}
+
+/// The longest prefix of `name` that fits in a node, cut at a character
+/// boundary.
+priv fn clip_name(name: str): str {
+    let mut end = if name.len() < MAX_NAME_LEN { name.len() } else { MAX_NAME_LEN }
+    while !name.is_char_boundary(end) {
+        end -= 1
+    }
+    name[0..end]
+}
+
+Node {
+    priv fn new(kind: NodeKind, size: u64, disk_size: u64, modified: i64): Node {
+        let fcount: u32 = if kind == NodeKind.File { 1 } else { 0 }
+        let kind_bits: u16 = (kind.to_u16() << KIND_SHIFT)
+        Node {
+            size: size,
+            disk_size: disk_size,
+            block: NO_BLOCK,
+            files: fcount,
+            dirs: 0,
+            name_off: 0,
+            modified: pack_time(modified),
+            ext: NO_EXT,
+            bits: kind_bits,
+        }
+    }
+
+    fn kind(&self): NodeKind {
+        let k = (self.bits >> KIND_SHIFT) & KIND_MASK
+        match k {
+            0 => NodeKind.Dir,
+            1 => NodeKind.File,
+            2 => NodeKind.FreeSpace,
+            3 => NodeKind.Unknown,
+            _ => NodeKind.Streams,
+        }
+    }
+
+    fn is_dir(&self): bool {
+        self.kind() == NodeKind.Dir
+    }
+
+    /// Any pseudo-item: a drive item or a folder's `<Alternate streams>`.
+    fn is_special(&self): bool {
+        let k = self.kind()
+        k != NodeKind.Dir && k != NodeKind.File
+    }
+
+    /// A drive pseudo-item (`<Free space>`, `<Unknown>` and split buckets).
+    fn is_volume_item(&self): bool {
+        let k = self.kind()
+        k == NodeKind.FreeSpace || k == NodeKind.Unknown
+    }
+
+    /// Whether this directory has any children.
+    fn has_children(&self): bool {
+        self.block != NO_BLOCK
+    }
+
+    /// Identity of this directory's child block, used to cache filtered views.
+    fn block_id(&self): u32 {
+        self.block
+    }
+
+    /// Items below this node (files + directories).
+    fn items(&self): u64 {
+        (self.files as u64) + (self.dirs as u64)
+    }
+
+    /// Last write time, seconds since the Unix epoch (max of descendants for
+    /// dirs). `0` when unknown.
+    fn modified(&self): i64 {
+        self.modified as i64
+    }
+
+    /// UI state: whether this row is expanded in the tree view.
+    fn expanded(&self): bool {
+        (self.bits & EXPANDED) != 0
+    }
+
+    fn set_expanded(&mut self, expanded: bool) {
+        self.set_flag(EXPANDED, expanded)
+    }
+
+    /// The directory could not be read (access denied, etc.).
+    fn error(&self): bool {
+        (self.bits & ERROR) != 0 && self.kind() != NodeKind.File
+    }
+
+    /// This file is an online-only cloud placeholder.
+    fn cloud(&self): bool {
+        (self.bits & CLOUD) != 0 && self.kind() == NodeKind.File
+    }
+
+    /// This file is another hard link to a file already counted elsewhere.
+    fn hard_link(&self): bool {
+        (self.bits & HARD_LINK) != 0
+    }
+
+    priv fn set_flag(&mut self, flag: u16, on: bool) {
+        let full: u16 = 65535
+        if on {
+            self.bits = self.bits | flag
+        } else {
+            self.bits = self.bits & (flag ^ full)
+        }
+    }
+
+    priv fn name_len(&self): usize {
+        (self.bits & NAME_LEN_MASK) as usize
+    }
+
+    priv fn set_name(&mut self, off: u32, len: usize) {
+        let full: u16 = 65535
+        debug_assert(len <= MAX_NAME_LEN)
+        self.name_off = off
+        self.bits = (self.bits & (NAME_LEN_MASK ^ full)) | (len as u16)
+    }
+
+    /// Identifies a node among its siblings: every node owns its name slot.
+    priv fn name_key(&self): (u32, usize) {
+        (self.name_off, self.name_len())
+    }
+
+    /// Stable identity of this node inside its tree: its name slot offset.
+    fn id(&self): u32 {
+        self.name_off
+    }
+}
+
+/// Recompute a directory's aggregates from its (already final) children.
+priv fn aggregate(dir: &mut Node, children: [Node]) {
+    let mut size: u64 = 0
+    let mut disk_size: u64 = 0
+    let mut files: u32 = 0
+    let mut dirs: u32 = 0
+    let mut modified: u32 = dir.modified
+    for c in children {
+        size += c.size
+        disk_size += c.disk_size
+        files = files.saturating_add(c.files)
+        let extra_dir: u32 = if c.is_dir() { 1 } else { 0 }
+        dirs = dirs.saturating_add(c.dirs.saturating_add(extra_dir))
+        if c.modified > modified {
+            modified = c.modified
+        }
+    }
+    dir.size = size
+    dir.disk_size = disk_size
+    dir.files = files
+    dir.dirs = dirs
+    dir.modified = modified
+}
+
+priv fn name_in(chunks: [String], node: &Node): str {
+    let chunk_ix = (node.name_off >> CHUNK_BITS) as usize
+    let mask = (CHUNK_SIZE - 1) as u32
+    let start = (node.name_off & mask) as usize
+    let len = node.name_len()
+    chunks[chunk_ix].as_str()[start..start + len]
+}
+
+priv fn cmp_nodes_by_size_and_name(a: &Node, b: &Node, chunks: [String]): Ordering {
+    let ord = b.size.cmp(&a.size)
+    if ord != Ordering.Equal {
+        return ord
+    }
+    let na = name_in(chunks, a)
+    let nb = name_in(chunks, b)
+    na.cmp(&nb)
+}
+
+priv fn cmp_builder_nodes(a: &Node, b: &Node, names: str): Ordering {
+    let ord = b.size.cmp(&a.size)
+    if ord != Ordering.Equal {
+        return ord
+    }
+    let sa = a.name_off as usize
+    let sb = b.name_off as usize
+    let na = names[sa..sa + a.name_len()]
+    let nb = names[sb..sb + b.name_len()]
+    na.cmp(&nb)
+}
+
+/// Storage for the blocks of children and the names of a tree.
+struct Arena : Debug, Default {
+    blocks: List<List<Node>>,
+    /// Optional owner index for every node in `blocks`, parallel to it.
+    /// Empty when owners were not collected (zero heap allocation).
+    block_owners: List<List<u16>>,
+    /// Ids of emptied blocks, reused before growing `blocks`.
+    free_blocks: List<u32>,
+    chunks: List<String>,
+    /// Distinct owners referenced by `block_owners`.
+    owners_table: OwnerTable,
+    /// Shared zero-length slice backing `children()` for leaf nodes.
+    empty_nodes: List<Node>,
+}
+
+Arena {
+    fn new(): Arena {
+        Arena {
+            blocks: List<List<Node>>.new(),
+            block_owners: List<List<u16>>.new(),
+            free_blocks: List<u32>.new(),
+            chunks: List<String>.new(),
+            owners_table: OwnerTable.new(),
+            empty_nodes: List<Node>.new(),
+        }
+    }
+
+    /// Store a name and point `node` at it.
+    priv fn set_name(&mut self, node: &mut Node, name: str) {
+        let clipped = clip_name(name)
+        let off = self.name_space(clipped.len())
+        let chunk_ix = self.chunks.len() - 1
+        self.chunks[chunk_ix].push_str(clipped)
+        node.set_name(off, clipped.len())
+    }
+
+    /// Make room for `len` more bytes of names in the last chunk and return
+    /// the offset they will have.
+    priv fn name_space(&mut self, len: usize): u32 {
+        let fits = if let Option.Some(last) = self.chunks.last() { last.len() + len <= CHUNK_SIZE } else { false }
+        if !fits {
+            let shift: usize = 32 - (CHUNK_BITS as usize)
+            let max_chunks: usize = 1 << shift
+            assert(self.chunks.len() < max_chunks)
+            self.chunks.push(String.with_capacity(CHUNK_SIZE))
+        }
+        let chunk_ix = self.chunks.len() - 1
+        ((chunk_ix as u32) << CHUNK_BITS) | (self.chunks[chunk_ix].len() as u32)
+    }
+
+    priv fn name(&self, node: &Node): str {
+        name_in(self.chunks.as_slice(), node)
+    }
+
+    priv fn children(&self, node: &Node): [Node] {
+        if node.block == NO_BLOCK {
+            return self.empty_nodes.as_slice()
+        }
+        self.blocks[node.block as usize].as_slice()
+    }
+
+    /// The owners referenced by this tree (empty unless they were collected).
+    fn owners(&self): &OwnerTable {
+        &self.owners_table
+    }
+
+    /// Replace the owner table, e.g. with the scan's shared snapshot.
+    fn set_owners(&mut self, owners: OwnerTable) {
+        self.owners_table = owners
+    }
+
+    /// The owner index of child `index` of the block `id`, if known.
+    priv fn owner_in(&self, id: u32, index: usize): u16 {
+        let ix = id as usize
+        if ix < self.block_owners.len() {
+            let owners = self.block_owners[ix].as_slice()
+            if index < owners.len() {
+                return owners[index]
+            }
+        }
+        NO_OWNER
+    }
+
+    /// The owner indices of a whole block, if they were collected.
+    priv fn owners_of(&self, id: u32): Option<[u16]> {
+        let ix = id as usize
+        if ix < self.block_owners.len() && !self.block_owners[ix].is_empty() {
+            Option.Some(self.block_owners[ix].as_slice())
+        } else {
+            Option.None
+        }
+    }
+
+    /// Store a block of children and return its id (`NO_BLOCK` if empty).
+    priv fn push_block(&mut self, nodes: List<Node>, owners: List<u16>): u32 {
+        if nodes.is_empty() {
+            return NO_BLOCK
+        }
+        let id = match self.free_blocks.pop() {
+            Option.Some(reused) => reused,
+            Option.None => {
+                let len = self.blocks.len()
+                let max_id = NO_BLOCK as usize
+                if len >= max_id {
+                    panic("too many directories")
+                }
+                self.blocks.push(List<Node>.new())
+                len as u32
+            }
+        }
+        self.set_block(id, nodes, owners)
+        id
+    }
+
+    /// `push_block` for children whose names are still in `names`.
+    priv fn push_named_block(&mut self, nodes_in: List<Node>, names: str, owners: List<u16>): u32 {
+        let mut nodes = nodes_in
+        if names.len() <= NAMES_AT_ONCE {
+            // One copy for the lot; a chunk's unused end is small next to it.
+            let base = self.name_space(names.len())
+            let chunk_ix = self.chunks.len() - 1
+            self.chunks[chunk_ix].push_str(names)
+            for c in nodes.iter_mut() {
+                c.name_off += base
+            }
+        } else {
+            for c in nodes.iter_mut() {
+                let start = c.name_off as usize
+                let end = start + c.name_len()
+                self.set_name(c, names[start..end])
+            }
+        }
+        self.push_block(nodes, owners)
+    }
+
+    /// Store one block's children and (optional) owner indices.
+    priv fn set_block(&mut self, id: u32, nodes: List<Node>, owners: List<u16>) {
+        let ix = id as usize
+        let node_len = nodes.len()
+        self.blocks[ix] = nodes
+        if !owners.is_empty() {
+            assert_eq(owners.len(), node_len)
+            while self.block_owners.len() <= ix {
+                self.block_owners.push(List<u16>.new())
+            }
+            self.block_owners[ix] = owners
+        } else if ix < self.block_owners.len() {
+            self.block_owners[ix].clear()
+        }
+    }
+
+    /// Replace the children of `dir` with `nodes`, reusing its block id.
+    priv fn set_children(&mut self, dir: &mut Node, nodes: List<Node>, owners: List<u16>) {
+        if dir.block == NO_BLOCK {
+            dir.block = self.push_block(nodes, owners)
+        } else if nodes.is_empty() {
+            let id = dir.block
+            let ix = id as usize
+            self.blocks[ix] = List<Node>.new()
+            if ix < self.block_owners.len() {
+                self.block_owners[ix].clear()
+            }
+            self.free_blocks.push(id)
+            dir.block = NO_BLOCK
+        } else {
+            self.set_block(dir.block, nodes, owners)
+        }
+    }
+
+    /// Take a block's owner indices out for editing.
+    priv fn take_owners(&mut self, id: u32): List<u16> {
+        let ix = id as usize
+        if ix < self.block_owners.len() {
+            mem.take(&mut self.block_owners[ix])
+        } else {
+            List<u16>.new()
+        }
+    }
+
+    /// Free every block below `node`, updating `exts` and `dead` for each node.
+    priv fn free_subtree(&mut self, node: &Node, exts: &mut List<ExtStat>, dead: &mut usize) {
+        Tree.account_ext(exts, node, false)
+        *dead += node.name_len()
+        let mut stack = List<u32>.new()
+        stack.push(node.block)
+        while let Option.Some(id) = stack.pop() {
+            if id == NO_BLOCK {
+                continue
+            }
+            let ix = id as usize
+            let block = mem.take(&mut self.blocks[ix])
+            if ix < self.block_owners.len() {
+                self.block_owners[ix].clear()
+            }
+            self.free_blocks.push(id)
+            for c in block.iter() {
+                Tree.account_ext(exts, &c, false)
+                *dead += c.name_len()
+                stack.push(c.block)
+            }
+        }
+    }
+
+    /// Map every owner index of `src` into this arena's table.
+    priv fn owner_map(&mut self, src: &OwnerTable): List<u16> {
+        let mut same_table = self.owners_table.len() == src.len()
+        if same_table {
+            for i in 0..src.len() {
+                if self.owners_table.name(i as u16) != src.name(i as u16) {
+                    same_table = false
+                    break
+                }
+            }
+        }
+        if same_table {
+            let mut out = List<u16>.with_capacity(src.len())
+            for i in 0..src.len() {
+                out.push(i as u16)
+            }
+            return out
+        }
+        let mut out = List<u16>.with_capacity(src.len())
+        for name in src.names.iter() {
+            out.push(self.owners_table.intern(name))
+        }
+        out
+    }
+
+    /// Copy `node` and its subtree from `src` into this arena, re-storing its
+    /// names here.
+    priv fn import(&mut self, src: &mut Arena, node: &Node, map: [u16]): Node {
+        let mut n = *node
+        let node_name = src.name(node).to_string()
+        self.set_name(&mut n, node_name)
+        if node.block != NO_BLOCK {
+            let bix = node.block as usize
+            let block = mem.take(&mut src.blocks[bix])
+            let mut owners = List<u16>.new()
+            if bix < src.block_owners.len() && !src.block_owners[bix].is_empty() {
+                let src_owners = src.block_owners[bix].as_slice()
+                owners.reserve(src_owners.len())
+                for owner in src_owners {
+                    let oi = owner as usize
+                    let m = if oi < map.len() { map[oi] } else { NO_OWNER }
+                    owners.push(m)
+                }
+            }
+            let mut children = List<Node>.with_capacity(block.len())
+            for c in block.iter() {
+                children.push(self.import(src, &c, map))
+            }
+            n.block = self.push_block(children, owners)
+        }
+        n
+    }
+
+    /// Move `src` into this arena, renumbering its block and name references
+    /// in place without copying nodes or names.
+    priv fn adopt_from(&mut self, src: &mut Arena, root_in: Node, root_owner: u16): (Node, u16) {
+        let mut root = root_in
+        let chunk_base = self.chunks.len() as u32
+        let block_base = self.blocks.len() as u32
+        let shift: usize = 32 - (CHUNK_BITS as usize)
+        let max_chunks: usize = 1 << shift
+        assert(self.chunks.len() + src.chunks.len() <= max_chunks)
+        assert(self.blocks.len() + src.blocks.len() < (NO_BLOCK as usize))
+        let map = self.owner_map(&src.owners_table)
+        for owners in src.block_owners.iter_mut() {
+            for o in owners.iter_mut() {
+                let oi = (*o) as usize
+                *o = if oi < map.len() { map[oi] } else { NO_OWNER }
+            }
+        }
+        let name_add = chunk_base << CHUNK_BITS
+        root.name_off = root.name_off + name_add
+        if root.block != NO_BLOCK {
+            root.block = root.block + block_base
+        }
+        for block in src.blocks.iter_mut() {
+            for n in block.iter_mut() {
+                n.name_off = n.name_off + name_add
+                if n.block != NO_BLOCK {
+                    n.block = n.block + block_base
+                }
+            }
+        }
+        let src_blocks = mem.take(&mut src.blocks)
+        self.blocks.append(src_blocks)
+        let src_bo = mem.take(&mut src.block_owners)
+        if !src_bo.is_empty() {
+            while self.block_owners.len() < (block_base as usize) {
+                self.block_owners.push(List<u16>.new())
+            }
+            self.block_owners.append(src_bo)
+        }
+        let src_chunks = mem.take(&mut src.chunks)
+        self.chunks.append(src_chunks)
+        let roi = root_owner as usize
+        let mapped_root = if roi < map.len() { map[roi] } else { NO_OWNER }
+        (root, mapped_root)
+    }
+}
+
+/// A tree of nodes with its storage: either a whole scan (inside `Tree`)
+/// or a detached piece ready to be spliced in with `Tree.insert` / `adopt`.
+struct Subtree : Debug {
+    root_node: Node,
+    arena: Arena,
+    /// The owner of the root itself, which lives in `arena`'s table.
+    root_owner_idx: u16,
+}
+
+Subtree {
+    /// A tree whose root is `root`, named `name`.
+    fn new(arena: Arena, name: str, root: Node): Subtree {
+        Subtree.new_owned(arena, name, root, NO_OWNER)
+    }
+
+    /// Like `new`, with the root's owner index in `arena`'s table.
+    fn new_owned(arena_in: Arena, name: str, root_in: Node, root_owner: u16): Subtree {
+        let mut arena = arena_in
+        let mut root = root_in
+        arena.set_name(&mut root, name)
+        Subtree {
+            root_node: root,
+            arena: arena,
+            root_owner_idx: root_owner,
+        }
+    }
+
+    /// A file whose on-disk size is unknown; assume it matches the logical size.
+    fn file(name: str, size: u64, modified: i64): Subtree {
+        Subtree.file_on_disk(name, size, size, modified)
+    }
+
+    /// A file with a known logical and allocated (on-disk) size.
+    fn file_on_disk(name: str, size: u64, disk_size: u64, modified: i64): Subtree {
+        Subtree.single(name, Node.new(NodeKind.File, size, disk_size, modified))
+    }
+
+    /// Another hard link to a file counted elsewhere.
+    fn hard_link(name: str, modified: i64): Subtree {
+        let mut node = Node.new(NodeKind.File, 0, 0, modified)
+        node.set_flag(HARD_LINK, true)
+        Subtree.single(name, node)
+    }
+
+    priv fn single(name: str, node: Node): Subtree {
+        let mut arena = Arena.new()
+        let clipped = clip_name(name)
+        let mut chunk = String.with_capacity(clipped.len())
+        chunk.push_str(clipped)
+        arena.chunks.push(chunk)
+        let mut root = node
+        root.set_name(0, clipped.len())
+        Subtree {
+            root_node: root,
+            arena: arena,
+            root_owner_idx: NO_OWNER,
+        }
+    }
+
+    fn root(&self): &Node {
+        &self.root_node
+    }
+
+    fn root_owner(&self): u16 {
+        self.root_owner_idx
+    }
+
+    fn owners(&self): &OwnerTable {
+        self.arena.owners()
+    }
+
+    fn root_mut(&mut self): &mut Node {
+        &mut self.root_node
+    }
+
+    fn name(&self, node: &Node): str {
+        self.arena.name(node)
+    }
+
+    fn children(&self, node: &Node): [Node] {
+        self.arena.children(node)
+    }
+}
+
+/// Collects one directory's entries, then stores them in an `Arena` as a block.
+struct DirBuilder : Debug {
+    node_val: Node,
+    names: String,
+    children: List<Node>,
+    owners: List<u16>,
+    finished: bool,
+}
+
+DirBuilder {
+    fn new(modified: i64): DirBuilder {
+        DirBuilder {
+            node_val: Node.new(NodeKind.Dir, 0, 0, modified),
+            names: String.new(),
+            children: List<Node>.new(),
+            owners: List<u16>.new(),
+            finished: false,
+        }
+    }
+
+    priv fn push(&mut self, name: str, node_in: Node, owner: u16) {
+        let mut node = node_in
+        let clipped = clip_name(name)
+        node.set_name(self.names.len() as u32, clipped.len())
+        self.names.push_str(clipped)
+        let track_owners = owner != NO_OWNER || !self.owners.is_empty()
+        if owner != NO_OWNER && self.owners.is_empty() {
+            self.owners.reserve(self.children.len() + 1)
+            for _ in 0..self.children.len() {
+                self.owners.push(NO_OWNER)
+            }
+        }
+        if track_owners {
+            self.owners.push(owner)
+        }
+        self.children.push(node)
+        self.finished = false
+    }
+
+    fn add_file(&mut self, name: str, size: u64, disk_size: u64, modified: i64) {
+        self.add_file_owned(name, size, disk_size, modified, NO_OWNER)
+    }
+
+    fn add_file_owned(&mut self, name: str, size: u64, disk_size: u64, modified: i64, owner: u16) {
+        self.push(name, Node.new(NodeKind.File, size, disk_size, modified), owner)
+    }
+
+    fn add_cloud_file_owned(&mut self, name: str, size: u64, disk_size: u64, modified: i64, owner: u16) {
+        let mut node = Node.new(NodeKind.File, size, disk_size, modified)
+        node.set_flag(CLOUD, true)
+        self.push(name, node, owner)
+    }
+
+    fn add_hard_link(&mut self, name: str, modified: i64) {
+        self.add_hard_link_owned(name, modified, NO_OWNER)
+    }
+
+    fn add_hard_link_owned(&mut self, name: str, modified: i64, owner: u16) {
+        let mut node = Node.new(NodeKind.File, 0, 0, modified)
+        node.set_flag(HARD_LINK, true)
+        self.push(name, node, owner)
+    }
+
+    fn add_empty_dir(&mut self, name: str, modified: i64) {
+        self.add_empty_dir_owned(name, modified, NO_OWNER)
+    }
+
+    fn add_empty_dir_owned(&mut self, name: str, modified: i64, owner: u16) {
+        self.push(name, Node.new(NodeKind.Dir, 0, 0, modified), owner)
+    }
+
+    fn add_streams(&mut self, size: u64, disk_size: u64) {
+        if size > 0 || disk_size > 0 {
+            self.push(STREAMS_NAME, Node.new(NodeKind.Streams, size, disk_size, 0), NO_OWNER)
+        }
+    }
+
+    fn add_special(&mut self, kind: NodeKind, name: str, size: u64, disk_size: u64, modified: i64) {
+        debug_assert(kind != NodeKind.Dir && kind != NodeKind.File)
+        self.push(name, Node.new(kind, size, disk_size, modified), NO_OWNER)
+    }
+
+    fn add_dir(&mut self, name: str, dir: Node) {
+        self.add_dir_owned(name, dir, NO_OWNER)
+    }
+
+    fn add_dir_owned(&mut self, name: str, dir: Node, owner: u16) {
+        self.push(name, dir, owner)
+    }
+
+    /// Snapshot of entries `(name, node, owner)` added so far.
+    fn entry_count(&self): usize {
+        self.children.len()
+    }
+
+    fn entry_at(&self, i: usize): (str, &Node, u16) {
+        let c = &self.children[i]
+        let start = c.name_off as usize
+        let owner = if i < self.owners.len() { self.owners[i] } else { NO_OWNER }
+        (self.names.as_str()[start..start + c.name_len()], c, owner)
+    }
+
+    fn node(&self): &Node {
+        &self.node_val
+    }
+
+    fn set_error(&mut self) {
+        self.node_val.set_flag(ERROR, true)
+    }
+
+    fn set_modified(&mut self, modified: i64) {
+        self.node_val.modified = pack_time(modified)
+    }
+
+    /// Sort the children and compute the directory's totals.
+    fn finish(&mut self) {
+        if self.finished {
+            return
+        }
+        let names = self.names.as_str()
+        if self.owners.is_empty() {
+            self.children.sort_unstable_by(|a: &Node, b: &Node|: Ordering { cmp_builder_nodes(a, b, names) })
+        } else {
+            let mut pairs = List<(Node, u16)>.with_capacity(self.children.len())
+            for i in 0..self.children.len() {
+                pairs.push((self.children[i], self.owners[i]))
+            }
+            pairs.sort_unstable_by(|a: &(Node, u16), b: &(Node, u16)|: Ordering {
+                cmp_builder_nodes(&a.0, &b.0, names)
+            })
+            for i in 0..pairs.len() {
+                self.children[i] = pairs[i].0
+                self.owners[i] = pairs[i].1
+            }
+        }
+        aggregate(&mut self.node_val, self.children.as_slice())
+        self.finished = true
+    }
+
+    /// Store the children in `arena` and return the directory's node.
+    fn commit(self, arena: &mut Arena): Node {
+        let mut builder = self
+        builder.finish()
+        builder.store(arena)
+        builder.node_val
+    }
+
+    /// `commit` into an arena that other workers use too. It is locked only
+    /// while the finished children move in.
+    fn commit_shared(self, arena: &Mutex<Arena>): Node {
+        let mut builder = self
+        builder.finish()
+        // The names are freed after the lock, with the builder.
+        let stored = arena.lock(|a: &mut Arena|: DirBuilder {
+            builder.store(a)
+            builder
+        })
+        stored.node_val
+    }
+
+    priv fn store(&mut self, arena: &mut Arena) {
+        let children = mem.take(&mut self.children)
+        let owners = mem.take(&mut self.owners)
+        self.node_val.block = arena.push_named_block(children, self.names, owners)
+    }
+}
+
+/// Index path from the root to a node: `[]` is the root itself.
+type NodePath = List<u32>
+
+/// Bytes and files of each extension.
+priv type ExtTotals = Map<String, (u64, u64)>
+
+struct ExtStat : Clone, Debug {
+    /// Lower-case extension including the dot, e.g. `.mp4`.
+    name: String,
+    bytes: u64,
+    files: u64,
+    /// Coarse group this extension belongs to.
+    category: FileCategory,
+}
+
+/// Bytes and file count in one file-type category.
+struct CategoryTotal : Copy, Clone, Default, Eq, Debug {
+    bytes: u64,
+    files: u64,
+}
+
+/// One file in a flat "largest files" list.
+struct FileEntry : Clone, Debug {
+    path: NodePath,
+    name: String,
+    size: u64,
+    disk_size: u64,
+    modified: i64,
+    ext: u16,
+    owner: u16,
+}
+
+/// Bytes and file count in one owning account.
+struct OwnerTotal : Copy, Clone, Default, Eq, Debug {
+    owner: u16,
+    size: u64,
+    disk_size: u64,
+    files: u64,
+}
+
+priv enum Slot : Copy, Clone {
+    Root,
+    In(u32, usize),
+}
+
+/// Minimal binary min-heap candidate used by `Tree.top_files_in_where` so
+/// drive scans with millions of files keep only `limit` entries in memory.
+priv struct TopCandidate : Clone {
+    size: u64,
+    name: String,
+    path: NodePath,
+}
+
+priv fn cmp_candidate(a: &TopCandidate, b: &TopCandidate): Ordering {
+    let ord = a.size.cmp(&b.size)
+    if ord != Ordering.Equal {
+        return ord
+    }
+    let nord = a.name.cmp(&b.name)
+    if nord != Ordering.Equal {
+        return nord
+    }
+    let mut i: usize = 0
+    while i < a.path.len() && i < b.path.len() {
+        let pord = a.path[i].cmp(&b.path[i])
+        if pord != Ordering.Equal {
+            return pord
+        }
+        i += 1
+    }
+    a.path.len().cmp(&b.path.len())
+}
+
+priv fn heap_sift_up(heap: &mut List<TopCandidate>, start: usize) {
+    let mut i = start
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if cmp_candidate(&heap[i], &heap[parent]) == Ordering.Less {
+            heap.swap(i, parent)
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_sift_down(heap: &mut List<TopCandidate>, start: usize) {
+    let mut i = start
+    let n = heap.len()
+    loop {
+        let left = 2 * i + 1
+        let right = left + 1
+        let mut smallest = i
+        if left < n && cmp_candidate(&heap[left], &heap[smallest]) == Ordering.Less {
+            smallest = left
+        }
+        if right < n && cmp_candidate(&heap[right], &heap[smallest]) == Ordering.Less {
+            smallest = right
+        }
+        if smallest != i {
+            heap.swap(i, smallest)
+            i = smallest
+        } else {
+            break
+        }
+    }
+}
+
+fn extension_of(name: str): Option<String> {
+    let Option.Some(dot) = name.rfind('.') else {
+        return Option.None
+    }
+    if dot == 0 || dot + 1 == name.len() {
+        return Option.None
+    }
+    let ext = name[dot..name.len()]
+    if ext.len() > 16 || ext.contains(" ") {
+        return Option.None
+    }
+    Option.Some(ext.to_lowercase())
+}
+
+/// A finished scan.
+struct Tree : Debug {
+    sub: Subtree,
+    root_path: path.Path,
+    /// Extensions sorted by total bytes, largest first. A file's `ext` indexes this.
+    exts: List<ExtStat>,
+    ext_index: Map<String, u16>,
+    /// Built-in extension categories plus the user's `[categories]` overrides.
+    categories_map: CategoryMap,
+    /// Bumped on every mutation so caches (treemap image) know to refresh.
+    generation: u64,
+    /// Name bytes no longer used by any node.
+    dead_name_bytes: usize,
+}
+
+Tree {
+    fn new(root: Subtree, root_path: path.Path): Tree {
+        let mut tree = Tree {
+            sub: root,
+            root_path: root_path,
+            exts: List<ExtStat>.new(),
+            ext_index: Map<String, u16>.new(),
+            categories_map: CategoryMap.new(),
+            generation: 1,
+            dead_name_bytes: 0,
+        }
+        tree.build_extensions()
+        tree
+    }
+
+    /// An empty tree rooted at `root_path`, ready to receive finished
+    /// top-level subtrees with `adopt` while a scan is running.
+    fn empty(root_path: path.Path): Tree {
+        let name = root_path.as_str().to_string()
+        let mut sub = Subtree.new(Arena.new(), name, Node.new(NodeKind.Dir, 0, 0, 0))
+        sub.root_mut().set_expanded(true)
+        let mut tree = Tree.new(sub, root_path)
+        tree.generation = 0
+        tree
+    }
+
+    /// Collect extension statistics in parallel, rank them by bytes and stamp
+    /// every file with its rank.
+    priv fn build_extensions(&mut self) {
+        let mut stats = ExtTotals.new()
+        let chunks = self.sub.arena.chunks.as_slice()
+        let blocks = self.sub.arena.blocks.as_slice()
+        if blocks.len() >= 64 {
+            // Starting from `None` and not from an empty map: clones of one leak (carrot#2099).
+            let partials = blocks
+                .par_iter()
+                .fold(
+                    Option<ExtTotals>.None,
+                    |before: Option<ExtTotals>, block: &List<Node>|: Option<ExtTotals> {
+                        let mut m = before orelse ExtTotals.new()
+                        for n in block.iter() {
+                            if n.kind() == NodeKind.File {
+                                if let Option.Some(e) = extension_of(name_in(chunks, &n)) {
+                                    let entry = m.get_or_insert(e, (0 as u64, 0 as u64))
+                                    entry.0 += n.size
+                                    entry.1 += 1
+                                }
+                            }
+                        }
+                        Option.Some(m)
+                    },
+                    |a: Option<ExtTotals>, b: Option<ExtTotals>|: Option<ExtTotals> {
+                        let Option.Some(left) = a else {
+                            return b
+                        }
+                        let Option.Some(right) = b else {
+                            return Option.Some(left)
+                        }
+                        let (mut big, small) = if left.len() >= right.len() { (left, right) } else { (right, left) }
+                        for (k, v) in small.into_iter() {
+                            let entry = big.get_or_insert(k, (0 as u64, 0 as u64))
+                            entry.0 += v.0
+                            entry.1 += v.1
+                        }
+                        Option.Some(big)
+                    },
+                )
+            stats = partials orelse ExtTotals.new()
+        } else {
+            for block in blocks {
+                for n in block.iter() {
+                    if n.kind() == NodeKind.File {
+                        if let Option.Some(e) = extension_of(name_in(chunks, &n)) {
+                            let entry = stats.get_or_insert(e, (0 as u64, 0 as u64))
+                            entry.0 += n.size
+                            entry.1 += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut exts = List<ExtStat>.with_capacity(stats.len())
+        for (name, val) in stats.into_iter() {
+            let cat = self.categories_map.category(name)
+            exts.push(ExtStat {
+                name: name,
+                bytes: val.0,
+                files: val.1,
+                category: cat,
+            })
+        }
+        exts.sort_unstable_by(|a: &ExtStat, b: &ExtStat|: Ordering {
+            let ord = b.bytes.cmp(&a.bytes)
+            if ord != Ordering.Equal {
+                ord
+            } else {
+                a.name.cmp(&b.name)
+            }
+        })
+        let max_exts = (NO_EXT - 1) as usize
+        if exts.len() > max_exts {
+            exts.truncate(max_exts)
+        }
+        let mut index = Map<String, u16>.with_capacity(exts.len())
+        for (i, e) in exts.iter().enumerate() {
+            index.insert(e.name.clone(), i as u16)
+        }
+
+        if self.sub.arena.blocks.len() >= 64 {
+            let chunks_ref = self.sub.arena.chunks.as_slice()
+            let index_ref = &index
+            self.sub.arena.blocks.par_iter_mut().for_each(|block: &mut List<Node>| {
+                    for n in block.iter_mut() {
+                        if n.kind() == NodeKind.File {
+                            let ext_id = if let Option.Some(e) = extension_of(name_in(chunks_ref, &*n)) {
+                                if let Option.Some(id) = index_ref.get(&e) {
+                                    *id
+                                } else {
+                                    NO_EXT
+                                }
+                            } else {
+                                NO_EXT
+                            }
+                            n.ext = ext_id
+                        }
+                    }
+                })
+        } else {
+            let chunks_ref = self.sub.arena.chunks.as_slice()
+            for block in self.sub.arena.blocks.iter_mut() {
+                for n in block.iter_mut() {
+                    if n.kind() == NodeKind.File {
+                        let ext_id = if let Option.Some(e) = extension_of(name_in(chunks_ref, &*n)) {
+                            if let Option.Some(id) = index.get(&e) {
+                                *id
+                            } else {
+                                NO_EXT
+                            }
+                        } else {
+                            NO_EXT
+                        }
+                        n.ext = ext_id
+                    }
+                }
+            }
+        }
+
+        self.exts = exts
+        self.ext_index = index
+    }
+
+    fn rebuild_extensions(&mut self) {
+        self.build_extensions()
+    }
+
+    fn owners(&self): &OwnerTable {
+        self.sub.arena.owners()
+    }
+
+    fn has_owners(&self): bool {
+        !self.owners().is_empty()
+    }
+
+    fn owner_name(&self, owner: u16): Option<str> {
+        self.owners().name(owner)
+    }
+
+    fn owner_at(&self, p: [u32]): u16 {
+        match self.slot(p) {
+            Option.Some(Slot.Root) => self.sub.root_owner_idx,
+            Option.Some(Slot.In(block, idx)) => self.sub.arena.owner_in(block, idx),
+            Option.None => NO_OWNER,
+        }
+    }
+
+    fn root_owner(&self): u16 {
+        self.sub.root_owner_idx
+    }
+
+    fn child_owner(&self, parent: &Node, index: usize): u16 {
+        if parent.block == NO_BLOCK {
+            return NO_OWNER
+        }
+        self.sub.arena.owner_in(parent.block, index)
+    }
+
+    /// Bytes, disk bytes and file count per owner, largest first.
+    fn owner_totals(&self): List<OwnerTotal> {
+        if self.sub.arena.block_owners.is_empty() {
+            return List<OwnerTotal>.new()
+        }
+        let mut totals = Map<u16, OwnerTotal>.new()
+        for (id, block) in self.sub.arena.blocks.iter().enumerate() {
+            let owners = self.sub.arena.owners_of(id as u32)
+            for (i, node) in block.iter().enumerate() {
+                if node.kind() != NodeKind.File {
+                    continue
+                }
+                let owner = if let Option.Some(o) = owners {
+                    if i < o.len() {
+                        o[i]
+                    } else {
+                        NO_OWNER
+                    }
+                } else {
+                    NO_OWNER
+                }
+                let t = totals.get_or_insert(
+                    owner,
+                    OwnerTotal {
+                        owner: owner,
+                        size: 0,
+                        disk_size: 0,
+                        files: 0,
+                    },
+                )
+                t.size += node.size
+                t.disk_size += node.disk_size
+                t.files += 1
+            }
+        }
+        let mut out = List<OwnerTotal>.with_capacity(totals.len())
+        for (_, t) in totals.into_iter() {
+            out.push(t)
+        }
+        out.sort_unstable_by(|a: &OwnerTotal, b: &OwnerTotal|: Ordering {
+            let ord = b.size.cmp(&a.size)
+            if ord != Ordering.Equal {
+                return ord
+            }
+            let ford = b.files.cmp(&a.files)
+            if ford != Ordering.Equal {
+                return ford
+            }
+            a.owner.cmp(&b.owner)
+        })
+        out
+    }
+
+    fn root(&self): &Node {
+        self.sub.root()
+    }
+
+    fn name(&self, node: &Node): str {
+        self.sub.name(node)
+    }
+
+    fn children(&self, node: &Node): [Node] {
+        self.sub.children(node)
+    }
+
+    fn ext_name(&self, node: &Node): Option<str> {
+        let ix = node.ext as usize
+        if ix < self.exts.len() {
+            Option.Some(self.exts[ix].name.as_str())
+        } else {
+            Option.None
+        }
+    }
+
+    fn categories(&self): &CategoryMap {
+        &self.categories_map
+    }
+
+    fn set_category_map(&mut self, cats: CategoryMap) {
+        self.categories_map = cats
+        for ext in self.exts.iter_mut() {
+            ext.category = self.categories_map.category(ext.name)
+        }
+        self.generation += 1
+    }
+
+    fn ext_category(&self, ext: u16): FileCategory {
+        let ix = ext as usize
+        if ix < self.exts.len() {
+            self.exts[ix].category
+        } else {
+            FileCategory.Other
+        }
+    }
+
+    fn category_totals(&self): [CategoryTotal; 10] {
+        let mut totals: [CategoryTotal; 10] = [CategoryTotal { bytes: 0, files: 0 }; 10]
+        for ext in self.exts.iter() {
+            let ix = ext.category.index()
+            totals[ix].bytes += ext.bytes
+            totals[ix].files += ext.files
+        }
+        totals
+    }
+
+    fn top_files(&self, limit: usize): List<FileEntry> {
+        let empty: [u32; 0] = []
+        self.top_files_in(empty[0..0], limit)
+    }
+
+    fn top_files_in(&self, root_p: [u32], limit: usize): List<FileEntry> {
+        self.top_files_in_where(root_p, limit, |_: &Node, _: str, _: Option<str>|: bool { true })
+    }
+
+    fn top_files_in_where<F: FnMut(&Node, str, Option<str>): bool>(
+        &self,
+        root_p: [u32],
+        limit: usize,
+        f: F,
+    ): List<FileEntry> {
+        let mut keep = f
+        let Option.Some(start_node) = self.get(root_p) else {
+            return List<FileEntry>.new()
+        }
+        if limit == 0 || !start_node.is_dir() {
+            return List<FileEntry>.new()
+        }
+        let cap = if limit < 4096 { limit } else { 4096 }
+        let mut heap = List<TopCandidate>.with_capacity(cap)
+        let mut stack = List<(NodePath, Node)>.new()
+        let mut start_path = List<u32>.with_capacity(root_p.len())
+        start_path.extend_from_slice(root_p)
+        stack.push((start_path, *start_node))
+
+        while let Option.Some((cur_path, dir)) = stack.pop() {
+            let kids = self.children(&dir)
+            for (i, child) in kids.iter().enumerate() {
+                match child.kind() {
+                    NodeKind.Dir => {
+                        let mut cp = cur_path.clone()
+                        cp.push(i as u32)
+                        stack.push((cp, child))
+                    }
+                    NodeKind.File => {
+                        if child.hard_link() {
+                            continue
+                        }
+                        if !keep(&child, self.name(&child), self.ext_name(&child)) {
+                            continue
+                        }
+                        let worth = heap.len() < limit || child.size >= heap[0].size
+                        if worth {
+                            let mut cp = cur_path.clone()
+                            cp.push(i as u32)
+                            let cand = TopCandidate {
+                                size: child.size,
+                                name: self.name(&child).to_string(),
+                                path: cp,
+                            }
+                            if heap.len() < limit {
+                                let idx = heap.len()
+                                heap.push(cand)
+                                heap_sift_up(&mut heap, idx)
+                            } else if cmp_candidate(&cand, &heap[0]) == Ordering.Greater {
+                                heap[0] = cand
+                                heap_sift_down(&mut heap, 0)
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut out = List<FileEntry>.with_capacity(heap.len())
+        for cand in heap.into_iter() {
+            let node = *self.get(cand.path.as_slice()).unwrap()
+            let owner = self.owner_at(cand.path.as_slice())
+            out.push(FileEntry {
+                path: cand.path,
+                name: cand.name,
+                size: node.size,
+                disk_size: node.disk_size,
+                modified: node.modified(),
+                ext: node.ext,
+                owner: owner,
+            })
+        }
+        out.sort_unstable_by(|a: &FileEntry, b: &FileEntry|: Ordering {
+            let ord = b.size.cmp(&a.size)
+            if ord != Ordering.Equal {
+                ord
+            } else {
+                a.name.cmp(&b.name)
+            }
+        })
+        out
+    }
+
+    fn dominant_ext(&self, node: &Node): u16 {
+        let mut n = *node
+        loop {
+            if !n.is_dir() {
+                return n.ext
+            }
+            let kids = self.children(&n)
+            if kids.is_empty() {
+                return NO_EXT
+            }
+            n = kids[0]
+        }
+    }
+
+    priv fn slot(&self, p: [u32]): Option<Slot> {
+        let mut slot = Slot.Root
+        let mut node = *self.root()
+        for i in p {
+            let block = node.block
+            let kids = self.children(&node)
+            let ix = i as usize
+            if ix >= kids.len() {
+                return Option.None
+            }
+            node = kids[ix]
+            slot = Slot.In(block, ix)
+        }
+        Option.Some(slot)
+    }
+
+    priv fn at(&self, slot: Slot): &Node {
+        match slot {
+            Slot.Root => &self.sub.root_node,
+            Slot.In(b, i) => &self.sub.arena.blocks[b as usize][i],
+        }
+    }
+
+    priv fn at_mut(&mut self, slot: Slot): &mut Node {
+        if let Slot.Root = slot {
+            return &mut self.sub.root_node
+        }
+        match slot {
+            Slot.In(b, i) => &mut self.sub.arena.blocks[b as usize][i],
+            Slot.Root => panic("unreachable"),
+        }
+    }
+
+    fn get(&self, p: [u32]): Option<&Node> {
+        if let Option.Some(s) = self.slot(p) {
+            Option.Some(self.at(s))
+        } else {
+            Option.None
+        }
+    }
+
+    fn get_mut(&mut self, p: [u32]): Option<&mut Node> {
+        if let Option.Some(s) = self.slot(p) {
+            Option.Some(self.at_mut(s))
+        } else {
+            Option.None
+        }
+    }
+
+    fn fs_path(&self, p: [u32]): Option<path.Path> {
+        let mut out = self.root_path.clone()
+        let mut n = *self.root()
+        for i in p {
+            let kids = self.children(&n)
+            let ix = i as usize
+            if ix >= kids.len() {
+                return Option.None
+            }
+            n = kids[ix]
+            out = out.join(self.name(&n))
+        }
+        Option.Some(out)
+    }
+
+    /// Find the node for a file-system path inside the scanned root.
+    fn find(&self, target_path: &path.Path): Option<NodePath> {
+        let root_comps = self.root_path.components()
+        let tgt_comps = target_path.components()
+        if tgt_comps.len() < root_comps.len() {
+            return Option.None
+        }
+        let win = target.os == target.Os.Windows
+        for i in 0..root_comps.len() {
+            if win {
+                if !root_comps[i].as_str().bytes().eq_ignore_ascii_case(tgt_comps[i].as_str().bytes()) {
+                    return Option.None
+                }
+            } else if root_comps[i] != tgt_comps[i] {
+                return Option.None
+            }
+        }
+        let mut out = List<u32>.new()
+        let mut n = *self.root()
+        for i in root_comps.len()..tgt_comps.len() {
+            let want = tgt_comps[i].as_str()
+            let kids = self.children(&n)
+            let mut found = false
+            for (k, c) in kids.iter().enumerate() {
+                if self.name(&c).bytes().eq_ignore_ascii_case(want.bytes()) {
+                    out.push(k as u32)
+                    n = c
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                return Option.None
+            }
+        }
+        Option.Some(out)
+    }
+
+    priv fn ext_id(&mut self, name: str): u16 {
+        let Option.Some(e) = extension_of(name) else {
+            return NO_EXT
+        }
+        if let Option.Some(id) = self.ext_index.get(&e) {
+            return *id
+        }
+        let max_exts = (NO_EXT - 1) as usize
+        if self.exts.len() >= max_exts {
+            return NO_EXT
+        }
+        let id = self.exts.len() as u16
+        let cat = self.categories_map.category(e)
+        self.exts.push(ExtStat {
+            name: e.clone(),
+            bytes: 0,
+            files: 0,
+            category: cat,
+        })
+        self.ext_index.insert(e, id)
+        id
+    }
+
+    priv fn account_ext(exts: &mut List<ExtStat>, node: &Node, add: bool) {
+        if node.kind() != NodeKind.File {
+            return
+        }
+        let ix = node.ext as usize
+        if ix < exts.len() {
+            if add {
+                exts[ix].bytes += node.size
+                exts[ix].files += 1
+            } else {
+                exts[ix].bytes = exts[ix].bytes.saturating_sub(node.size)
+                exts[ix].files = exts[ix].files.saturating_sub(1)
+            }
+        }
+    }
+
+    priv fn detach(&mut self, dir: Slot, k: usize): Node {
+        let mut d = *self.at(dir)
+        let mut children = List<Node>.new()
+        children.extend_from_slice(self.children(&d))
+        let node = children.remove(k)
+        let mut owners = self.sub.arena.take_owners(d.block)
+        if !owners.is_empty() {
+            let _ = owners.remove(k)
+        }
+        let mut dead: usize = 0
+        self.sub.arena.free_subtree(&node, &mut self.exts, &mut dead)
+        self.dead_name_bytes += dead
+        self.sub.arena.set_children(&mut d, children, owners)
+        *self.at_mut(dir) = d
+        node
+    }
+
+    priv fn append(&mut self, dir: Slot, node: Node, owner: u16): u32 {
+        let mut d = *self.at(dir)
+        let mut children = List<Node>.new()
+        children.extend_from_slice(self.children(&d))
+        children.push(node)
+        let k = (children.len() - 1) as u32
+        let mut owners = self.sub.arena.take_owners(d.block)
+        if !owners.is_empty() {
+            owners.push(owner)
+        } else if owner != NO_OWNER {
+            owners.reserve(children.len())
+            for _ in 0..(children.len() - 1) {
+                owners.push(NO_OWNER)
+            }
+            owners.push(owner)
+        }
+        self.sub.arena.set_children(&mut d, children, owners)
+        *self.at_mut(dir) = d
+        k
+    }
+
+    priv fn finalize(&mut self, slot: Slot) {
+        let mut dir = *self.at(slot)
+        if !dir.is_dir() {
+            return
+        }
+        if dir.block == NO_BLOCK {
+            let empty = self.sub.arena.empty_nodes.as_slice()
+            aggregate(&mut dir, empty)
+        } else {
+            let id = dir.block as usize
+            let blocks = &mut self.sub.arena.blocks
+            let chunks = self.sub.arena.chunks.as_slice()
+            let bo = &mut self.sub.arena.block_owners
+            let has_owners = id < bo.len() && !bo[id].is_empty()
+            if has_owners {
+                let mut pairs = List<(Node, u16)>.with_capacity(blocks[id].len())
+                for i in 0..blocks[id].len() {
+                    pairs.push((blocks[id][i], bo[id][i]))
+                }
+                pairs.sort_unstable_by(|a: &(Node, u16), b: &(Node, u16)|: Ordering {
+                    cmp_nodes_by_size_and_name(&a.0, &b.0, chunks)
+                })
+                for i in 0..pairs.len() {
+                    blocks[id][i] = pairs[i].0
+                    bo[id][i] = pairs[i].1
+                }
+            } else {
+                blocks[id].sort_unstable_by(|a: &Node, b: &Node|: Ordering { cmp_nodes_by_size_and_name(a, b, chunks) })
+            }
+            aggregate(&mut dir, blocks[id].as_slice())
+        }
+        *self.at_mut(slot) = dir
+    }
+
+    /// Re-measure the allocated size of every file below `p` with `measure`.
+    fn refresh_disk_sizes<F: FnMut(&path.Path): Option<u64>>(
+        &mut self,
+        p: [u32],
+        f: F,
+    ): Option<NodePath> {
+        let mut measure = f
+        let Option.Some(fs) = self.fs_path(p) else {
+            return Option.None
+        }
+        self.refresh_disk_rec(p, &fs, &mut measure)
+        Option.Some(self.refresh_ancestors(p))
+    }
+
+    priv fn refresh_disk_rec<F: FnMut(&path.Path): Option<u64>>(
+        &mut self,
+        p: [u32],
+        fs: &path.Path,
+        measure: &mut F,
+    ) {
+        let Option.Some(node_ref) = self.get(p) else {
+            return
+        }
+        let node = *node_ref
+        if node.is_dir() {
+            let kids = self.children(&node)
+            let mut names = List<String>.with_capacity(kids.len())
+            for c in kids {
+                names.push(self.name(&c).to_string())
+            }
+            for (ix, nm) in names.iter().enumerate() {
+                let mut child = List<u32>.with_capacity(p.len() + 1)
+                child.extend_from_slice(p)
+                child.push(ix as u32)
+                let child_fs = fs.join(nm.as_str())
+                self.refresh_disk_rec(child.as_slice(), &child_fs, measure)
+            }
+            if let Option.Some(slot) = self.slot(p) {
+                self.finalize(slot)
+            }
+        } else if node.kind() == NodeKind.File && !node.hard_link() {
+            if let Option.Some(disk) = measure(fs) {
+                if let Option.Some(n) = self.get_mut(p) {
+                    n.disk_size = disk
+                }
+            }
+        }
+    }
+
+    priv fn refresh_ancestors(&mut self, p: [u32]): NodePath {
+        let mut new_path = List<u32>.with_capacity(p.len())
+        new_path.extend_from_slice(p)
+        let mut depth = p.len() + 1
+        while depth > 0 {
+            depth -= 1
+            let slot = self.slot(new_path.as_slice()[0..depth]).unwrap()
+            let tracked = if depth < p.len() {
+                let idx = new_path[depth] as usize
+                let key = self.children(self.at(slot))[idx].name_key()
+                Option.Some(key)
+            } else {
+                Option.None
+            }
+            self.finalize(slot)
+            if let Option.Some(key) = tracked {
+                let kids = self.children(self.at(slot))
+                for (pos, c) in kids.iter().enumerate() {
+                    if c.name_key() == key {
+                        new_path[depth] = pos as u32
+                        break
+                    }
+                }
+            }
+        }
+        self.generation += 1
+        self.maybe_compact_names()
+        new_path
+    }
+
+    priv fn maybe_compact_names(&mut self) {
+        let mut stored: usize = 0
+        for c in self.sub.arena.chunks.iter() {
+            stored += c.len()
+        }
+        if self.dead_name_bytes > CHUNK_SIZE && self.dead_name_bytes * 2 > stored {
+            self.compact_names()
+        }
+    }
+
+    priv fn compact_names(&mut self) {
+        let old = mem.take(&mut self.sub.arena.chunks)
+        let old_slice = old.as_slice()
+        let root_name = name_in(old_slice, &self.sub.root_node).to_string()
+        self.sub.arena.set_name(&mut self.sub.root_node, root_name)
+        for b in 0..self.sub.arena.blocks.len() {
+            let blen = self.sub.arena.blocks[b].len()
+            for i in 0..blen {
+                let mut n = self.sub.arena.blocks[b][i]
+                let nm = name_in(old_slice, &n).to_string()
+                self.sub.arena.set_name(&mut n, nm)
+                self.sub.arena.blocks[b][i] = n
+            }
+        }
+        self.dead_name_bytes = 0
+    }
+
+    /// Detach a node from the tree, fixing up all aggregates.
+    fn remove(&mut self, p: [u32]): Option<Node> {
+        let Option.Some((last, parent_path)) = p.split_last() else {
+            return Option.None
+        }
+        let Option.Some(parent) = self.slot(parent_path) else {
+            return Option.None
+        }
+        let ix = (*last) as usize
+        let kids = self.children(self.at(parent))
+        if ix >= kids.len() {
+            return Option.None
+        }
+        if kids[ix].is_special() {
+            return Option.None
+        }
+        let node = self.detach(parent, ix)
+        self.grow_free(node.size)
+        let _ = self.refresh_ancestors(parent_path)
+        Option.Some(node)
+    }
+
+    /// Attach a subtree under the directory at `dir_path`, replacing any
+    /// child with the same name.
+    fn insert(&mut self, dir_path: [u32], sub: Subtree): Option<NodePath> {
+        self.attach(dir_path, sub, false)
+    }
+
+    /// Like `insert`, moving the subtree's arena into this tree.
+    fn adopt(&mut self, dir_path: [u32], sub: Subtree): Option<NodePath> {
+        self.attach(dir_path, sub, true)
+    }
+
+    priv fn attach(&mut self, dir_path: [u32], sub: Subtree, move_arena: bool): Option<NodePath> {
+        let Option.Some(dir) = self.slot(dir_path) else {
+            return Option.None
+        }
+        if !self.at(dir).is_dir() {
+            return Option.None
+        }
+        let root = sub.root_node
+        let mut src = sub.arena
+        let root_owner = sub.root_owner_idx
+        let new_name = src.name(&root)
+        let mut existing: Option<usize> = Option.None
+        for (k, c) in self.children(self.at(dir)).iter().enumerate() {
+            if self.name(&c).bytes().eq_ignore_ascii_case(new_name.bytes()) {
+                existing = Option.Some(k)
+                break
+            }
+        }
+        if let Option.Some(k) = existing {
+            let old = self.detach(dir, k)
+            if !old.is_volume_item() {
+                self.grow_free(old.size)
+            }
+        }
+        let (node, owner) = if move_arena {
+            self.sub.arena.adopt_from(&mut src, root, root_owner)
+        } else {
+            let map = self.sub.arena.owner_map(src.owners())
+            let roi = root_owner as usize
+            let mapped = if roi < map.len() { map[roi] } else { NO_OWNER }
+            let imported = self.sub.arena.import(&mut src, &root, map.as_slice())
+            (imported, mapped)
+        }
+        let stamped = self.stamp_new(node)
+        let k = self.append(dir, stamped, owner)
+        self.shrink_free(stamped.size)
+        let mut p = List<u32>.with_capacity(dir_path.len() + 1)
+        p.extend_from_slice(dir_path)
+        p.push(k)
+        Option.Some(self.refresh_ancestors(p.as_slice()))
+    }
+
+    priv fn stamp_new(&mut self, node_in: Node): Node {
+        let mut node = node_in
+        if node.kind() == NodeKind.File {
+            let nm = self.sub.arena.name(&node).to_string()
+            node.ext = self.ext_id(nm)
+            Tree.account_ext(&mut self.exts, &node, true)
+            return node
+        }
+        let mut stack = List<u32>.new()
+        stack.push(node.block)
+        while let Option.Some(id) = stack.pop() {
+            if id == NO_BLOCK {
+                continue
+            }
+            let bix = id as usize
+            let blen = self.sub.arena.blocks[bix].len()
+            for i in 0..blen {
+                let mut n = self.sub.arena.blocks[bix][i]
+                if n.kind() == NodeKind.File {
+                    let nm = self.sub.arena.name(&n).to_string()
+                    n.ext = self.ext_id(nm)
+                    Tree.account_ext(&mut self.exts, &n, true)
+                    self.sub.arena.blocks[bix][i] = n
+                } else {
+                    stack.push(n.block)
+                }
+            }
+        }
+        node
+    }
+
+    /// Rename a node in place. Returns its new path.
+    fn rename(&mut self, p: [u32], new_name: str): Option<NodePath> {
+        if p.is_empty() {
+            return Option.None
+        }
+        let Option.Some(slot) = self.slot(p) else {
+            return Option.None
+        }
+        let mut node = *self.at(slot)
+        if node.is_special() {
+            return Option.None
+        }
+        self.dead_name_bytes += node.name_len()
+        self.sub.arena.set_name(&mut node, new_name)
+        if node.kind() == NodeKind.File {
+            Tree.account_ext(&mut self.exts, &node, false)
+            node.ext = self.ext_id(new_name)
+            Tree.account_ext(&mut self.exts, &node, true)
+        }
+        *self.at_mut(slot) = node
+        Option.Some(self.refresh_ancestors(p))
+    }
+
+    /// Attach `<Free space>` and `<Unknown>` under the root for a drive scan.
+    fn attach_volume_info(&mut self, total: u64, free: u64) {
+        self.attach_volume_breakdown(total, free, UnknownBreakdown.new())
+    }
+
+    /// Attach volume pseudo-items, splitting measured buckets out of `<Unknown>`.
+    fn attach_volume_breakdown(&mut self, total: u64, free: u64, breakdown: UnknownBreakdown) {
+        if total == 0 {
+            return
+        }
+        let mut changed = false
+        loop {
+            let mut found: Option<usize> = Option.None
+            for (k, c) in self.children(self.root()).iter().enumerate() {
+                if c.is_volume_item() {
+                    found = Option.Some(k)
+                    break
+                }
+            }
+            if let Option.Some(k) = found {
+                let _ = self.detach(Slot.Root, k)
+                changed = true
+            } else {
+                break
+            }
+        }
+        self.finalize(Slot.Root)
+        let scanned = self.root().size
+        let used = total.saturating_sub(free)
+        let mut left = used.saturating_sub(scanned)
+        let metadata = if breakdown.ntfs_metadata < left { breakdown.ntfs_metadata } else { left }
+        left -= metadata
+        let shadow = if breakdown.shadow_copies < left { breakdown.shadow_copies } else { left }
+        left -= shadow
+        let entries = [
+            (NodeKind.FreeSpace, FREE_SPACE_NAME, free),
+            (NodeKind.Unknown, NTFS_METADATA_NAME, metadata),
+            (NodeKind.Unknown, SHADOW_COPIES_NAME, shadow),
+            (NodeKind.Unknown, UNKNOWN_NAME, left),
+        ]
+        for entry in entries.iter() {
+            if entry.2 > 0 {
+                let mut node = Node.new(entry.0, entry.2, entry.2, 0)
+                self.sub.arena.set_name(&mut node, entry.1)
+                let _ = self.append(Slot.Root, node, NO_OWNER)
+                changed = true
+            }
+        }
+        if changed {
+            self.finalize(Slot.Root)
+            self.generation += 1
+        }
+    }
+
+    priv fn special_named(&self, kind: NodeKind, name: str): Option<&Node> {
+        let kids = self.children(self.root())
+        for i in 0..kids.len() {
+            let c = &kids[i]
+            if c.kind() == kind && self.name(c) == name {
+                return Option.Some(c)
+            }
+        }
+        Option.None
+    }
+
+    /// Index paths of every folder that could not be read, in tree order.
+    fn unreadable_dirs(&self): List<NodePath> {
+        let empty: [u32; 0] = []
+        self.unreadable_dirs_in(empty[0..0])
+    }
+
+    fn unreadable_dirs_in(&self, p: [u32]): List<NodePath> {
+        let mut out = List<NodePath>.new()
+        let Option.Some(start_ref) = self.get(p) else {
+            return out
+        }
+        let mut start_path = List<u32>.with_capacity(p.len())
+        start_path.extend_from_slice(p)
+        let mut stack = List<(Node, NodePath)>.new()
+        stack.push((*start_ref, start_path))
+        while let Option.Some((node, cur)) = stack.pop() {
+            if !node.is_dir() {
+                continue
+            }
+            if node.error() {
+                out.push(cur.clone())
+            }
+            let kids = self.children(&node)
+            let mut i = kids.len()
+            while i > 0 {
+                i -= 1
+                let child = kids[i]
+                if child.is_dir() {
+                    let mut cp = cur.clone()
+                    cp.push(i as u32)
+                    stack.push((child, cp))
+                }
+            }
+        }
+        out
+    }
+
+    priv fn special(&self, kind: NodeKind): Option<&Node> {
+        let kids = self.children(self.root())
+        for i in 0..kids.len() {
+            let c = &kids[i]
+            if c.kind() == kind {
+                return Option.Some(c)
+            }
+        }
+        Option.None
+    }
+
+    priv fn grow_free(&mut self, delta: u64) {
+        let block = self.sub.root_node.block
+        if block == NO_BLOCK {
+            return
+        }
+        for c in self.sub.arena.blocks[block as usize].iter_mut() {
+            if c.kind() == NodeKind.FreeSpace {
+                c.size = c.size.saturating_add(delta)
+                return
+            }
+        }
+    }
+
+    priv fn shrink_free(&mut self, delta: u64) {
+        let block = self.sub.root_node.block
+        if block == NO_BLOCK {
+            return
+        }
+        for c in self.sub.arena.blocks[block as usize].iter_mut() {
+            if c.kind() == NodeKind.FreeSpace {
+                c.size = c.size.saturating_sub(delta)
+                return
+            }
+        }
+    }
+
+    fn is_drive_scan(&self): bool {
+        for c in self.children(self.root()) {
+            if c.is_volume_item() {
+                return true
+            }
+        }
+        false
+    }
+
+    fn free_bytes(&self): Option<u64> {
+        if let Option.Some(c) = self.special(NodeKind.FreeSpace) {
+            Option.Some(c.size)
+        } else {
+            Option.None
+        }
+    }
+
+    fn unknown_bytes(&self): Option<u64> {
+        if let Option.Some(c) = self.special_named(NodeKind.Unknown, UNKNOWN_NAME) {
+            Option.Some(c.size)
+        } else {
+            Option.None
+        }
+    }
+
+    fn ntfs_metadata_bytes(&self): Option<u64> {
+        if let Option.Some(c) = self.special_named(NodeKind.Unknown, NTFS_METADATA_NAME) {
+            Option.Some(c.size)
+        } else {
+            Option.None
+        }
+    }
+
+    fn shadow_copy_bytes(&self): Option<u64> {
+        if let Option.Some(c) = self.special_named(NodeKind.Unknown, SHADOW_COPIES_NAME) {
+            Option.Some(c.size)
+        } else {
+            Option.None
+        }
+    }
+
+    fn unattributed_bytes(&self): u64 {
+        let mut sum: u64 = 0
+        for c in self.children(self.root()) {
+            if c.kind() == NodeKind.Unknown {
+                sum += c.size
+            }
+        }
+        sum
+    }
+
+    fn scanned_bytes(&self): u64 {
+        let mut pseudo: u64 = 0
+        for c in self.children(self.root()) {
+            if c.is_volume_item() {
+                pseudo += c.size
+            }
+        }
+        self.root().size.saturating_sub(pseudo)
+    }
+
+    fn scanned_disk_bytes(&self): u64 {
+        let mut pseudo: u64 = 0
+        for c in self.children(self.root()) {
+            if c.is_volume_item() {
+                pseudo += c.disk_size
+            }
+        }
+        self.root().disk_size.saturating_sub(pseudo)
+    }
+
+    fn used_bytes(&self): u64 {
+        if self.is_drive_scan() {
+            self.scanned_bytes() + self.unattributed_bytes()
+        } else {
+            self.root().size
+        }
+    }
+}
+
+priv fn sample_tree(): Tree {
+    let mut arena = Arena.new()
+    let mut sub = DirBuilder.new(50)
+    sub.add_file("a.txt", 5, 5, 5)
+    sub.add_file("b.bin", 15, 15, 6)
+    let sub_node = sub.commit(&mut arena)
+    let mut root = DirBuilder.new(100)
+    root.add_dir("sub", sub_node)
+    root.add_file("c.txt", 30, 30, 7)
+    let root_node = root.commit(&mut arena)
+    Tree.new(Subtree.new(arena, "root", root_node), path.Path.new("/root"))
+}
+
+priv fn flat_tree<F: FnOnce(&mut DirBuilder)>(build: F): Tree {
+    let mut arena = Arena.new()
+    let mut root = DirBuilder.new(0)
+    build(&mut root)
+    let root_node = root.commit(&mut arena)
+    Tree.new(Subtree.new(arena, "root", root_node), path.Path.new("/root"))
+}
+
+priv fn owned_tree(): Tree {
+    let mut table = OwnerTable.new()
+    let alice = table.intern(r"DOMAIN\alice")
+    let bob = table.intern(r"DOMAIN\bob")
+    let mut arena = Arena.new()
+    let mut sub = DirBuilder.new(50)
+    sub.add_file_owned("a.txt", 5, 5, 5, alice)
+    sub.add_file_owned("b.bin", 15, 15, 6, bob)
+    let sub_node = sub.commit(&mut arena)
+    let mut root = DirBuilder.new(100)
+    root.add_dir_owned("sub", sub_node, bob)
+    root.add_file_owned("c.txt", 30, 30, 7, alice)
+    let root_node = root.commit(&mut arena)
+    arena.set_owners(table)
+    Tree.new(Subtree.new_owned(arena, "root", root_node, alice), path.Path.new("/root"))
+}
+
+priv fn child_names(tree: &Tree, node: &Node): List<String> {
+    let mut out = List<String>.new()
+    for c in tree.children(node) {
+        out.push(tree.name(&c).to_string())
+    }
+    out
+}
+
+priv fn rich_tree(): Tree {
+    let mut arena = Arena.new()
+    let mut docs = DirBuilder.new(10)
+    docs.add_file("a.txt", 100, 100, 10)
+    docs.add_file("b.log", 50, 50, 11)
+    let docs_node = docs.commit(&mut arena)
+    let mut media = DirBuilder.new(12)
+    media.add_file("c.mp4", 1000, 1000, 12)
+    media.add_file("d.mp4", 500, 500, 13)
+    let media_node = media.commit(&mut arena)
+    let mut root = DirBuilder.new(20)
+    root.add_dir("docs", docs_node)
+    root.add_dir("media", media_node)
+    root.add_file("e.txt", 200, 200, 14)
+    let root_node = root.commit(&mut arena)
+    Tree.new(Subtree.new(arena, "root", root_node), path.Path.new("/root"))
+}
+
+priv fn ext_totals(tree: &Tree): Map<String, (u64, u64)> {
+    let mut map = ExtTotals.new()
+    let mut stack = List<Node>.new()
+    stack.push(*tree.root())
+    while let Option.Some(node) = stack.pop() {
+        for child in tree.children(&node) {
+            if child.kind() == NodeKind.File {
+                if let Option.Some(ext) = extension_of(tree.name(&child)) {
+                    let e = map.get_or_insert(ext, (0 as u64, 0 as u64))
+                    e.0 += child.size
+                    e.1 += 1
+                }
+            } else if child.is_dir() {
+                stack.push(child)
+            }
+        }
+    }
+    map
+}
+
+priv fn assert_invariants(tree: &Tree): Result<()> {
+    let mut stack = List<Node>.new()
+    stack.push(*tree.root())
+    while let Option.Some(node) = stack.pop() {
+        let kids = tree.children(&node)
+        if node.is_dir() {
+            let mut size: u64 = 0
+            let mut disk: u64 = 0
+            let mut files: u32 = 0
+            let mut dirs: u32 = 0
+            let mut max_modified: i64 = 0
+            for (i, c) in kids.iter().enumerate() {
+                size += c.size
+                disk += c.disk_size
+                files = files.saturating_add(c.files)
+                let ed: u32 = if c.is_dir() { 1 } else { 0 }
+                dirs = dirs.saturating_add(c.dirs + ed)
+                if c.modified() > max_modified {
+                    max_modified = c.modified()
+                }
+                if i > 0 {
+                    let a = &kids[i - 1]
+                    let b = &c
+                    assert(a.size > b.size || (a.size == b.size && tree.name(a) <= tree.name(b)))?
+                }
+                if c.is_dir() {
+                    stack.push(c)
+                }
+            }
+            assert_eq(node.size, size)?
+            assert_eq(node.disk_size, disk)?
+            assert_eq(node.files, files)?
+            assert_eq(node.dirs, dirs)?
+            assert(node.modified() >= max_modified)?
+        }
+    }
+    let expected = ext_totals(tree)
+    for stat in tree.exts.iter() {
+        let (bytes, files) = if let Option.Some(v) = expected.get(&stat.name) { *v } else { (0 as u64, 0 as u64) }
+        assert_eq(stat.bytes, bytes)?
+        assert_eq(stat.files, files)?
+    }
+    for (ext, val) in expected.iter() {
+        let mut found = false
+        for stat in tree.exts.iter() {
+            if stat.name == *ext {
+                assert_eq(stat.bytes, val.0)?
+                assert_eq(stat.files, val.1)?
+                found = true
+                break
+            }
+        }
+        assert(found)?
+    }
+    let mut stack2 = List<Node>.new()
+    stack2.push(*tree.root())
+    while let Option.Some(node) = stack2.pop() {
+        for child in tree.children(&node) {
+            if child.kind() == NodeKind.File {
+                match extension_of(tree.name(&child)) {
+                    Option.Some(ext) => {
+                        let id = child.ext as usize
+                        assert(id < tree.exts.len())?
+                        assert_eq(tree.exts[id].name, ext)?
+                    }
+                    Option.None => assert_eq(child.ext, NO_EXT)?,
+                }
+            } else if child.is_dir() {
+                stack2.push(child)
+            }
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn ext_bytes(tree: &Tree, ext: str): (u64, u64) {
+    for e in tree.exts.iter() {
+        if e.name == ext {
+            return (e.bytes, e.files)
+        }
+    }
+    (0 as u64, 0 as u64)
+}
+
+test "refresh_disk_sizes_updates_files_and_aggregates" {
+    let mut tree = sample_tree()
+    let empty: [u32; 0] = []
+    let _ = tree
+        .refresh_disk_sizes(empty[0..0], |p: &path.Path|: Option<u64> {
+            let Option.Some(nm) = p.file_name() else {
+                return Option.None
+            }
+            match nm.as_str() {
+                "a.txt" => Option.Some(1 as u64),
+                "b.bin" => Option.Some(2 as u64),
+                "c.txt" => Option.Some(3 as u64),
+                _ => Option.None,
+            }
+        })
+        .unwrap()
+    assert_eq(tree.root().disk_size, 6 as u64)?
+    let sub = tree.find(&path.Path.new("/root/sub")).unwrap()
+    assert_eq(tree.get(sub.as_slice()).unwrap().disk_size, 3 as u64)?
+    let a = tree.find(&path.Path.new("/root/sub/a.txt")).unwrap()
+    assert_eq(tree.get(a.as_slice()).unwrap().disk_size, 1 as u64)?
+}
+
+test "flags_and_kind_share_bits_with_the_name_length" {
+    let mut n = Node.new(NodeKind.Unknown, 0, 0, 0)
+    n.set_name(7, MAX_NAME_LEN)
+    n.set_expanded(true)
+    n.set_flag(HARD_LINK, true)
+    assert_eq(n.kind(), NodeKind.Unknown)?
+    assert_eq(n.name_len(), MAX_NAME_LEN)?
+    assert(n.expanded() && n.hard_link() && !n.error())?
+    n.set_expanded(false)
+    n.set_name(9, 3)
+    assert_eq(n.kind(), NodeKind.Unknown)?
+    assert_eq(n.name_len(), 3)?
+    assert(!n.expanded() && n.hard_link())?
+
+    let mut s = Node.new(NodeKind.Streams, 0, 0, 0)
+    s.set_name(1, MAX_NAME_LEN)
+    s.set_expanded(true)
+    s.set_flag(ERROR, true)
+    s.set_flag(HARD_LINK, true)
+    assert_eq(s.kind(), NodeKind.Streams)?
+    assert_eq(s.name_len(), MAX_NAME_LEN)?
+    assert(s.expanded() && s.error() && s.hard_link())?
+}
+
+test "alternate_streams_are_pseudo_items_inside_folders" {
+    let mut arena = Arena.new()
+    let mut sub = DirBuilder.new(50)
+    sub.add_file("a.txt", 5, 5, 5)
+    sub.add_streams(7, 8)
+    sub.add_streams(0, 0)
+    let sub_node = sub.commit(&mut arena)
+    let mut root = DirBuilder.new(100)
+    root.add_dir("sub", sub_node)
+    root.add_file("c.txt", 30, 30, 7)
+    root.add_streams(3, 8)
+    let root_node = root.commit(&mut arena)
+    let mut tree = Tree.new(Subtree.new(arena, "root", root_node), path.Path.new("/root"))
+
+    let r = *tree.root()
+    assert_eq(r.size, 45 as u64)?
+    assert_eq(r.disk_size, 51 as u64)?
+    assert_eq(r.files, 2 as u32)?
+    assert_eq(r.dirs, 1 as u32)?
+    let streams = tree.find(&path.Path.new("/root/<Alternate streams>")).unwrap()
+    let node = *tree.get(streams.as_slice()).unwrap()
+    assert_eq(node.kind(), NodeKind.Streams)?
+    assert(node.is_special() && !node.is_volume_item())?
+    let one: [u32; 1] = [1]
+    assert_eq(tree.children(tree.get(one[0..1]).unwrap()).len(), 2)?
+    assert(!tree.is_drive_scan())?
+    assert_eq(tree.scanned_bytes(), 45 as u64)?
+    assert_eq(tree.unattributed_bytes(), 0 as u64)?
+    assert(tree.rename(streams.as_slice(), "x").is_none())?
+    assert(tree.remove(streams.as_slice()).is_none())?
+    for f in tree.top_files(10).iter() {
+        assert(!f.name.starts_with("<"))?
+    }
+    tree.attach_volume_info(200, 100)
+    assert(tree.is_drive_scan())?
+    assert_eq(tree.scanned_bytes(), 45 as u64)?
+    assert_eq(tree.unknown_bytes(), Option.Some(55 as u64))?
+    assert(tree.find(&path.Path.new("/root/<Alternate streams>")).is_some())?
+    tree.attach_volume_info(200, 100)
+    assert_eq(tree.children(tree.root()).len(), 5)?
+}
+
+test "long_names_are_clipped_at_a_char_boundary" {
+    let long = "é".repeat(MAX_NAME_LEN)
+    let tree = flat_tree(|r: &mut DirBuilder| { r.add_file(long, 1, 1, 0) })
+    let name = tree.name(&tree.children(tree.root())[0])
+    assert(name.len() <= MAX_NAME_LEN && name.len() >= MAX_NAME_LEN - 1)?
+    for c in name.chars() {
+        assert_eq(c, 'é')?
+    }
+}
+
+test "names_span_several_chunks" {
+    let tree = flat_tree(|r: &mut DirBuilder| {
+        for i in 0..30000 {
+            let nm = "{i:0>60}.dat"
+            r.add_file(nm, i as u64, i as u64, 0)
+        }
+    })
+    assert(tree.sub.arena.chunks.len() > 1)?
+    let target_num = 12345
+    let target_name = "/root/{target_num:0>60}.dat"
+    let p = tree.find(&path.Path.new(target_name)).unwrap()
+    assert_eq(tree.get(p.as_slice()).unwrap().size, 12345 as u64)?
+}
+
+test "extension_parsing" {
+    assert_eq(extension_of("movie.MP4"), Option.Some(String.from(".mp4")))?
+    assert_eq(extension_of("archive.tar.gz"), Option.Some(String.from(".gz")))?
+    assert_eq(extension_of("no-extension"), Option.None)?
+    assert_eq(extension_of(".gitignore"), Option.None)?
+    assert_eq(extension_of("trailing."), Option.None)?
+    assert_eq(extension_of("with space.txt"), Option.Some(String.from(".txt")))?
+    assert_eq(extension_of("name.a b"), Option.None)?
+    assert_eq(extension_of("name.verylongextension"), Option.None)?
+}
+
+test "finalize_aggregates_children_largest_first" {
+    let tree = sample_tree()
+    let root = tree.root()
+    assert_eq(root.size, 50 as u64)?
+    assert_eq(root.files, 3 as u32)?
+    assert_eq(root.dirs, 1 as u32)?
+    assert_eq(root.modified(), 100 as i64)?
+    let nms = child_names(&tree, root)
+    assert_eq(nms.len(), 2)?
+    assert_eq(nms[0], String.from("c.txt"))?
+    assert_eq(nms[1], String.from("sub"))?
+    assert_eq(tree.children(root)[1].size, 20 as u64)?
+    assert_eq(tree.name(root), "root")?
+}
+
+test "modified_times_are_clamped" {
+    let max_i64: i64 = 9223372036854775807
+    let max_u32: i64 = 4294967295
+    let tree = flat_tree(|r: &mut DirBuilder| {
+        r.add_file("old", 1, 1, -5)
+        r.add_file("far", 1, 1, max_i64)
+    })
+    let mut times = List<i64>.new()
+    for c in tree.children(tree.root()) {
+        times.push(c.modified())
+    }
+    assert(times.contains(&(0 as i64)))?
+    assert(times.contains(&max_u32))?
+}
+
+test "extension_stats_are_ranked_and_stamped" {
+    let tree = sample_tree()
+    assert_eq(tree.exts.len(), 2)?
+    assert_eq(tree.exts[0].name, String.from(".txt"))?
+    assert_eq(tree.exts[0].bytes, 35 as u64)?
+    assert_eq(tree.exts[0].files, 2 as u64)?
+    assert_eq(tree.exts[1].name, String.from(".bin"))?
+    assert_eq(tree.exts[1].bytes, 15 as u64)?
+
+    let txt = tree.find(&path.Path.new("/root/c.txt")).unwrap()
+    assert_eq(tree.get(txt.as_slice()).unwrap().ext, 0 as u16)?
+    let bin = tree.find(&path.Path.new("/root/sub/b.bin")).unwrap()
+    assert_eq(tree.get(bin.as_slice()).unwrap().ext, 1 as u16)?
+}
+
+test "get_and_fs_path_round_trip" {
+    let tree = sample_tree()
+    let p = tree.find(&path.Path.new("/root/sub/a.txt")).unwrap()
+    assert_eq(tree.name(tree.get(p.as_slice()).unwrap()), "a.txt")?
+    assert_eq(tree.fs_path(p.as_slice()).unwrap().components(), path.Path.new("/root/sub/a.txt").components())?
+    let p99: [u32; 1] = [99]
+    let p00: [u32; 2] = [0, 0]
+    assert(tree.get(p99[0..1]).is_none())?
+    assert(tree.get(p00[0..2]).is_none())?
+}
+
+test "find_is_case_insensitive_on_windows_paths" {
+    let tree = sample_tree()
+    assert(tree.find(&path.Path.new("/root/SUB/A.TXT")).is_some())?
+}
+
+test "expanded_can_be_toggled_through_get_mut" {
+    let mut tree = sample_tree()
+    let sub = tree.find(&path.Path.new("/root/sub")).unwrap()
+    tree.get_mut(sub.as_slice()).unwrap().set_expanded(true)
+    assert(tree.get(sub.as_slice()).unwrap().expanded())?
+    assert(!tree.root().expanded())?
+}
+
+test "remove_updates_aggregates_and_generation" {
+    let mut tree = sample_tree()
+    let before = tree.generation
+    let p = tree.find(&path.Path.new("/root/sub")).unwrap()
+    let removed = tree.remove(p.as_slice()).unwrap()
+    assert_eq(removed.size, 20 as u64)?
+    assert_eq(tree.root().size, 30 as u64)?
+    assert_eq(tree.root().files, 1 as u32)?
+    assert_eq(tree.root().dirs, 0 as u32)?
+    assert(tree.generation > before)?
+    assert(tree.find(&path.Path.new("/root/sub")).is_none())?
+    assert_eq(ext_bytes(&tree, ".bin").0, 0 as u64)?
+    let empty: [u32; 0] = []
+    let p5: [u32; 1] = [5]
+    assert(tree.remove(empty[0..0]).is_none())?
+    assert(tree.remove(p5[0..1]).is_none())?
+    assert_eq(tree.sub.arena.free_blocks.len(), 1)?
+}
+
+test "removing_the_last_child_empties_the_directory" {
+    let mut tree = sample_tree()
+    let a = tree.find(&path.Path.new("/root/sub/a.txt")).unwrap()
+    let _ = tree.remove(a.as_slice()).unwrap()
+    let b = tree.find(&path.Path.new("/root/sub/b.bin")).unwrap()
+    let _ = tree.remove(b.as_slice()).unwrap()
+    let sub_p = tree.find(&path.Path.new("/root/sub")).unwrap()
+    let sub = tree.get(sub_p.as_slice()).unwrap()
+    assert(!sub.has_children())?
+    assert_eq(sub.size, 0 as u64)?
+    assert_eq(sub.files, 0 as u32)?
+    assert_eq(tree.root().size, 30 as u64)?
+}
+
+test "insert_adds_new_extension" {
+    let mut tree = sample_tree()
+    let empty: [u32; 0] = []
+    let p = tree.insert(empty[0..0], Subtree.file("d.log", 100, 8)).unwrap()
+    assert_eq(tree.name(tree.get(p.as_slice()).unwrap()), "d.log")?
+    assert_eq(tree.root().size, 150 as u64)?
+    assert_eq(p.len(), 1)?
+    assert_eq(p[0], 0 as u32)?
+    let log = ext_bytes(&tree, ".log")
+    assert_eq(log.0, 100 as u64)?
+    assert_eq(log.1, 1 as u64)?
+}
+
+test "insert_into_a_nested_directory" {
+    let mut tree = sample_tree()
+    let sub_p = tree.find(&path.Path.new("/root/sub")).unwrap()
+    let p = tree.insert(sub_p.as_slice(), Subtree.file("z.txt", 1, 1)).unwrap()
+    assert_eq(tree.name(tree.get(p.as_slice()).unwrap()), "z.txt")?
+    let sub = tree.get(sub_p.as_slice()).unwrap()
+    let nms = child_names(&tree, sub)
+    assert_eq(nms.len(), 3)?
+    assert_eq(nms[0], String.from("b.bin"))?
+    assert_eq(nms[1], String.from("a.txt"))?
+    assert_eq(nms[2], String.from("z.txt"))?
+    assert_eq(tree.root().size, 51 as u64)?
+    assert_eq(tree.root().files, 4 as u32)?
+    assert(tree.find(&path.Path.new("/root/c.txt")).is_some())?
+}
+
+test "adopt_moves_the_subtree_into_the_arena" {
+    let mut tree = sample_tree()
+    let mut arena = Arena.new()
+    arena.chunks.push("x".repeat(CHUNK_SIZE))
+    let mut inner = DirBuilder.new(0)
+    inner.add_file("y.bin", 7, 7, 0)
+    let inner_node = inner.commit(&mut arena)
+    let mut moved = DirBuilder.new(0)
+    moved.add_dir("deep", inner_node)
+    let node = moved.commit(&mut arena)
+    let sub = Subtree.new(arena, "moved", node)
+    let empty: [u32; 0] = []
+    let p = tree.adopt(empty[0..0], sub).unwrap()
+    assert_eq(tree.name(tree.get(p.as_slice()).unwrap()), "moved")?
+    let yp = tree.find(&path.Path.new("/root/moved/deep/y.bin")).unwrap()
+    assert_eq(yp.len(), 3)?
+    assert_eq(yp[0], p[0])?
+    assert_eq(yp[1], 0 as u32)?
+    assert_eq(yp[2], 0 as u32)?
+    assert_eq(tree.root().size, 57 as u64)?
+    assert_eq(tree.root().dirs, 3 as u32)?
+    let bin = ext_bytes(&tree, ".bin")
+    assert_eq(bin.0, 22 as u64)?
+    assert_eq(bin.1, 2 as u64)?
+}
+
+test "adopt_replaces_an_item_with_the_same_name" {
+    let mut tree = sample_tree()
+    let mut arena = Arena.new()
+    let mut fresh = DirBuilder.new(0)
+    fresh.add_file("new.bin", 9, 9, 0)
+    let fresh_node = fresh.commit(&mut arena)
+    let empty: [u32; 0] = []
+    let _ = tree.adopt(empty[0..0], Subtree.new(arena, "sub", fresh_node)).unwrap()
+    assert_eq(tree.root().size, 39 as u64)?
+    assert(tree.find(&path.Path.new("/root/sub/a.txt")).is_none())?
+    assert(tree.find(&path.Path.new("/root/sub/new.bin")).is_some())?
+}
+
+test "empty_tree_starts_at_generation_zero" {
+    let tree = Tree.empty(path.Path.new("/root"))
+    assert_eq(tree.generation, 0 as u64)?
+    assert(tree.root().is_dir())?
+    assert(tree.children(tree.root()).is_empty())?
+}
+
+test "insert_replaces_an_item_with_the_same_name" {
+    let mut tree = sample_tree()
+    let mut arena = Arena.new()
+    let mut fresh = DirBuilder.new(0)
+    fresh.add_file("new.bin", 7, 7, 0)
+    let fresh_node = fresh.commit(&mut arena)
+    let empty: [u32; 0] = []
+    let p = tree.insert(empty[0..0], Subtree.new(arena, "SUB", fresh_node)).unwrap()
+    assert_eq(tree.name(tree.get(p.as_slice()).unwrap()), "SUB")?
+    assert_eq(tree.root().size, 37 as u64)?
+    assert_eq(tree.root().files, 2 as u32)?
+    assert(tree.find(&path.Path.new("/root/sub/a.txt")).is_none())?
+    assert(tree.find(&path.Path.new("/root/sub/new.bin")).is_some())?
+    let bin = ext_bytes(&tree, ".bin")
+    assert_eq(bin.0, 7 as u64)?
+    assert_eq(bin.1, 1 as u64)?
+}
+
+test "inserted_subtrees_keep_their_structure" {
+    let mut tree = sample_tree()
+    let mut arena = Arena.new()
+    let mut deep = DirBuilder.new(0)
+    deep.add_file("x.txt", 3, 3, 0)
+    deep.add_file("y.txt", 4, 4, 0)
+    let deep_node = deep.commit(&mut arena)
+    let mut moved = DirBuilder.new(0)
+    moved.add_dir("deep", deep_node)
+    moved.add_file("z.txt", 2, 2, 0)
+    let moved_node = moved.commit(&mut arena)
+    let empty: [u32; 0] = []
+    let _ = tree.insert(empty[0..0], Subtree.new(arena, "moved", moved_node)).unwrap()
+    let dp = tree.find(&path.Path.new("/root/moved/deep")).unwrap()
+    let d = tree.get(dp.as_slice()).unwrap()
+    assert_eq(d.size, 7 as u64)?
+    let nms = child_names(&tree, d)
+    assert_eq(nms[0], String.from("y.txt"))?
+    assert_eq(nms[1], String.from("x.txt"))?
+    assert_eq(tree.root().size, 59 as u64)?
+    assert_eq(tree.root().dirs, 3 as u32)?
+    assert_eq(tree.exts[0].files, 5 as u64)?
+}
+
+test "rename_moves_the_node_and_keeps_its_contents" {
+    let mut tree = sample_tree()
+    let p = tree.find(&path.Path.new("/root/sub")).unwrap()
+    let np = tree.rename(p.as_slice(), "renamed").unwrap()
+    assert_eq(tree.name(tree.get(np.as_slice()).unwrap()), "renamed")?
+    assert(tree.find(&path.Path.new("/root/renamed/a.txt")).is_some())?
+    assert(tree.find(&path.Path.new("/root/sub")).is_none())?
+    assert_eq(tree.root().size, 50 as u64)?
+}
+
+test "rename_updates_the_extension" {
+    let mut tree = sample_tree()
+    let p = tree.find(&path.Path.new("/root/c.txt")).unwrap()
+    let np = tree.rename(p.as_slice(), "c.log").unwrap()
+    let mut log_ix: usize = 0
+    for (i, e) in tree.exts.iter().enumerate() {
+        if e.name == ".log" {
+            log_ix = i
+            break
+        }
+    }
+    assert_eq(tree.exts[log_ix].bytes, 30 as u64)?
+    assert_eq(tree.exts[log_ix].files, 1 as u64)?
+    assert_eq(tree.exts[0].bytes, 5 as u64)?
+    assert_eq(tree.get(np.as_slice()).unwrap().ext as usize, log_ix)?
+}
+
+test "renames_reclaim_name_storage" {
+    let mut tree = sample_tree()
+    let p = tree.find(&path.Path.new("/root/c.txt")).unwrap()
+    let long = "x".repeat(MAX_NAME_LEN)
+    for i in 0..3000 {
+        let nm = if i % 2 == 0 { long.as_str() } else { "c.txt" }
+        let _ = tree.rename(p.as_slice(), nm).unwrap()
+    }
+    let mut stored: usize = 0
+    for c in tree.sub.arena.chunks.iter() {
+        stored += c.len()
+    }
+    assert(stored < 2 * CHUNK_SIZE)?
+    assert(tree.find(&path.Path.new("/root/sub/b.bin")).is_some())?
+    assert_eq(tree.name(tree.get(p.as_slice()).unwrap()), "c.txt")?
+}
+
+test "dominant_ext_descends_to_the_largest_file" {
+    let tree = sample_tree()
+    let sub = tree.find(&path.Path.new("/root/sub")).unwrap()
+    assert_eq(tree.dominant_ext(tree.get(sub.as_slice()).unwrap()), 1 as u16)?
+}
+
+test "disk_size_aggregates_separately_from_logical_size" {
+    let tree = flat_tree(|r: &mut DirBuilder| {
+        r.add_file("small.txt", 10, 4096, 1)
+        r.add_file("sparse.bin", 100000, 8192, 2)
+    })
+    assert_eq(tree.root().size, 100010 as u64)?
+    assert_eq(tree.root().disk_size, 12288 as u64)?
+    assert_eq(tree.scanned_disk_bytes(), 12288 as u64)?
+}
+
+test "top_files_keeps_the_largest_in_order" {
+    let tree = sample_tree()
+    let top = tree.top_files(2)
+    assert_eq(top.len(), 2)?
+    assert_eq(top[0].name, String.from("c.txt"))?
+    assert_eq(top[1].name, String.from("b.bin"))?
+    assert_eq(top[0].size, 30 as u64)?
+    assert_eq(top[1].path.len(), 2)?
+    assert_eq(top[1].path[0], 1 as u32)?
+    assert_eq(top[1].path[1], 0 as u32)?
+
+    let all = tree.top_files(10)
+    assert_eq(all.len(), 3)?
+    assert_eq(all[0].name, String.from("c.txt"))?
+    assert_eq(all[1].name, String.from("b.bin"))?
+    assert_eq(all[2].name, String.from("a.txt"))?
+    assert(tree.top_files(0).is_empty())?
+}
+
+test "top_files_in_limits_to_a_subtree" {
+    let tree = sample_tree()
+    let sub = tree.find(&path.Path.new("/root/sub")).unwrap()
+    let top = tree.top_files_in(sub.as_slice(), 10)
+    assert_eq(top.len(), 2)?
+    assert_eq(top[0].name, String.from("b.bin"))?
+    assert_eq(top[1].name, String.from("a.txt"))?
+    assert_eq(top[0].path[0], 1 as u32)?
+    assert_eq(top[0].path[1], 0 as u32)?
+    let file = tree.find(&path.Path.new("/root/c.txt")).unwrap()
+    assert(tree.top_files_in(file.as_slice(), 10).is_empty())?
+    let bad: [u32; 2] = [9, 9]
+    assert(tree.top_files_in(bad[0..2], 10).is_empty())?
+}
+
+test "top_files_skip_hard_links_and_pseudo_items" {
+    let mut tree = flat_tree(|r: &mut DirBuilder| {
+        r.add_file("real.bin", 100, 4096, 1)
+        r.add_hard_link("duplicate.bin", 1)
+    })
+    tree.attach_volume_info(500, 100)
+    let top = tree.top_files(10)
+    assert_eq(top.len(), 1)?
+    assert_eq(top[0].name, String.from("real.bin"))?
+    assert_eq(top[0].disk_size, 4096 as u64)?
+    assert_eq(top[0].modified, 1 as i64)?
+}
+
+test "hard_link_duplicates_count_as_files_but_not_bytes" {
+    let tree = flat_tree(|r: &mut DirBuilder| {
+        r.add_file("first.bin", 100, 4096, 1)
+        r.add_hard_link("second.bin", 1)
+    })
+    let root = tree.root()
+    assert_eq(root.size, 100 as u64)?
+    assert_eq(root.disk_size, 4096 as u64)?
+    assert_eq(root.files, 2 as u32)?
+    let link = tree.children(root)[1]
+    assert_eq(link.size, 0 as u64)?
+    assert(link.hard_link())?
+}
+
+test "attach_volume_info_adds_free_and_unknown" {
+    let mut tree = sample_tree()
+    assert(!tree.is_drive_scan())?
+    tree.attach_volume_info(200, 100)
+    assert(tree.is_drive_scan())?
+    assert_eq(tree.free_bytes(), Option.Some(100 as u64))?
+    assert_eq(tree.unknown_bytes(), Option.Some(50 as u64))?
+    assert_eq(tree.scanned_bytes(), 50 as u64)?
+    assert_eq(tree.used_bytes(), 100 as u64)?
+    assert_eq(tree.root().size, 200 as u64)?
+    assert_eq(tree.root().files, 3 as u32)?
+    assert_eq(tree.root().dirs, 1 as u32)?
+    assert_eq(tree.exts.len(), 2)?
+    assert_eq(tree.name(&tree.children(tree.root())[0]), FREE_SPACE_NAME)?
+    tree.attach_volume_info(300, 100)
+    assert_eq(tree.free_bytes(), Option.Some(100 as u64))?
+    assert_eq(tree.unknown_bytes(), Option.Some(150 as u64))?
+    assert_eq(tree.children(tree.root()).len(), 4)?
+}
+
+test "ntfs_metadata_is_split_out_of_unknown" {
+    let mut tree = sample_tree()
+    tree.attach_volume_breakdown(200, 100, UnknownBreakdown { ntfs_metadata: 30, shadow_copies: 0 })
+    assert_eq(tree.ntfs_metadata_bytes(), Option.Some(30 as u64))?
+    assert_eq(tree.unknown_bytes(), Option.Some(20 as u64))?
+    assert_eq(tree.unattributed_bytes(), 50 as u64)?
+    assert_eq(tree.used_bytes(), 100 as u64)?
+    assert_eq(tree.root().size, 200 as u64)?
+    let mut found_meta = false
+    for c in tree.children(tree.root()) {
+        if tree.name(&c) == NTFS_METADATA_NAME {
+            assert(c.is_special())?
+            assert_eq(c.kind(), NodeKind.Unknown)?
+            found_meta = true
+        }
+    }
+    assert(found_meta)?
+    tree.attach_volume_breakdown(200, 100, UnknownBreakdown { ntfs_metadata: 500, shadow_copies: 0 })
+    assert_eq(tree.ntfs_metadata_bytes(), Option.Some(50 as u64))?
+    assert(tree.unknown_bytes().is_none())?
+    assert_eq(tree.root().size, 200 as u64)?
+    assert_eq(tree.children(tree.root()).len(), 4)?
+    tree.attach_volume_info(200, 100)
+    assert(tree.ntfs_metadata_bytes().is_none())?
+    assert_eq(tree.unknown_bytes(), Option.Some(50 as u64))?
+}
+
+test "shadow_copies_take_what_metadata_leaves" {
+    let mut tree = sample_tree()
+    tree.attach_volume_breakdown(200, 100, UnknownBreakdown { ntfs_metadata: 10, shadow_copies: 25 })
+    assert_eq(tree.ntfs_metadata_bytes(), Option.Some(10 as u64))?
+    assert_eq(tree.shadow_copy_bytes(), Option.Some(25 as u64))?
+    assert_eq(tree.unknown_bytes(), Option.Some(15 as u64))?
+    assert_eq(tree.used_bytes(), 100 as u64)?
+    tree.attach_volume_breakdown(200, 100, UnknownBreakdown { ntfs_metadata: 40, shadow_copies: 25 })
+    assert_eq(tree.ntfs_metadata_bytes(), Option.Some(40 as u64))?
+    assert_eq(tree.shadow_copy_bytes(), Option.Some(10 as u64))?
+    assert(tree.unknown_bytes().is_none())?
+    assert_eq(tree.root().size, 200 as u64)?
+}
+
+test "unreadable_dirs_lists_error_folders_in_order" {
+    let mut arena = Arena.new()
+    let mut denied = DirBuilder.new(0)
+    denied.set_error()
+    let denied_node = denied.commit(&mut arena)
+    let mut inner_denied = DirBuilder.new(0)
+    inner_denied.set_error()
+    let inner_node = inner_denied.commit(&mut arena)
+    let mut ok = DirBuilder.new(0)
+    ok.add_file("f.txt", 5, 5, 0)
+    ok.add_dir("locked", inner_node)
+    let ok_node = ok.commit(&mut arena)
+    let mut root = DirBuilder.new(0)
+    root.add_dir("ok", ok_node)
+    root.add_dir("denied", denied_node)
+    let root_node = root.commit(&mut arena)
+    let mut tree = Tree.new(Subtree.new(arena, "r", root_node), path.Path.new("/r"))
+    tree.attach_volume_info(100, 10)
+
+    let unread = tree.unreadable_dirs()
+    assert_eq(unread.len(), 2)?
+    assert_eq(tree.fs_path(unread[0].as_slice()).unwrap().components(), path.Path.new("/r/ok/locked").components())?
+    assert_eq(tree.fs_path(unread[1].as_slice()).unwrap().components(), path.Path.new("/r/denied").components())?
+    let ok_p = tree.find(&path.Path.new("/r/ok")).unwrap()
+    assert_eq(tree.unreadable_dirs_in(ok_p.as_slice()).len(), 1)?
+    let p99: [u32; 1] = [99]
+    assert(tree.unreadable_dirs_in(p99[0..1]).is_empty())?
+}
+
+test "attach_volume_info_skips_zero_entries" {
+    let mut tree = sample_tree()
+    tree.attach_volume_info(50, 0)
+    assert(!tree.is_drive_scan())?
+    assert_eq(tree.root().size, 50 as u64)?
+    let mut tree2 = sample_tree()
+    tree2.attach_volume_info(0, 0)
+    assert(!tree2.is_drive_scan())?
+}
+
+test "pseudo_items_cannot_be_removed_or_renamed" {
+    let mut tree = sample_tree()
+    tree.attach_volume_info(200, 100)
+    let free_p: [u32; 1] = [0]
+    assert(tree.get(free_p[0..1]).unwrap().is_special())?
+    assert(tree.remove(free_p[0..1]).is_none())?
+    assert(tree.rename(free_p[0..1], "x").is_none())?
+    assert(tree.is_drive_scan())?
+}
+
+test "remove_grows_free_to_keep_total_constant" {
+    let mut tree = sample_tree()
+    tree.attach_volume_info(200, 100)
+    let p = tree.find(&path.Path.new("/root/c.txt")).unwrap()
+    let _ = tree.remove(p.as_slice()).unwrap()
+    assert_eq(tree.scanned_bytes(), 20 as u64)?
+    assert_eq(tree.free_bytes(), Option.Some(130 as u64))?
+    assert_eq(tree.root().size, 200 as u64)?
+}
+
+test "insert_shrinks_free_to_keep_total_constant" {
+    let mut tree = sample_tree()
+    tree.attach_volume_info(200, 100)
+    let empty: [u32; 0] = []
+    let _ = tree.insert(empty[0..0], Subtree.file("d.log", 40, 8)).unwrap()
+    assert_eq(tree.scanned_bytes(), 90 as u64)?
+    assert_eq(tree.free_bytes(), Option.Some(60 as u64))?
+    assert_eq(tree.root().size, 200 as u64)?
+}
+
+test "category_totals_match_the_extension_view" {
+    let tree = rich_tree()
+    let totals = tree.category_totals()
+    let video = totals[FileCategory.Video.index()]
+    let docs = totals[FileCategory.Documents.index()]
+    assert_eq(video.bytes, 1500 as u64)?
+    assert_eq(video.files, 2 as u64)?
+    assert_eq(docs.bytes, 350 as u64)?
+    assert_eq(docs.files, 3 as u64)?
+    let mut sum_b: u64 = 0
+    let mut sum_f: u64 = 0
+    for t in totals.iter() {
+        sum_b += t.bytes
+        sum_f += t.files
+    }
+    let mut ext_b: u64 = 0
+    let mut ext_f: u64 = 0
+    for e in tree.exts.iter() {
+        ext_b += e.bytes
+        ext_f += e.files
+    }
+    assert_eq(sum_b, ext_b)?
+    assert_eq(sum_f, ext_f)?
+    assert_eq(tree.ext_category(0), tree.exts[0].category)?
+    assert_eq(tree.ext_category(NO_EXT), FileCategory.Other)?
+}
+
+test "category_overrides_restamp_extensions" {
+    let mut tree = rich_tree()
+    let pairs = [
+        (String.from("video"), List.from([String.from("txt")])),
+        (String.from("archives"), List.from([String.from("mp4")])),
+    ]
+    tree.set_category_map(CategoryMap.with_overrides(pairs[0..2]))
+    let totals = tree.category_totals()
+    assert_eq(totals[FileCategory.Video.index()].bytes, 300 as u64)?
+    assert_eq(totals[FileCategory.Archives.index()].bytes, 1500 as u64)?
+    assert_eq(totals[FileCategory.Documents.index()].bytes, 50 as u64)?
+    let mut txt_id: u16 = 0
+    for (i, e) in tree.exts.iter().enumerate() {
+        if e.name == ".txt" {
+            txt_id = i as u16
+            break
+        }
+    }
+    assert_eq(tree.ext_category(txt_id), FileCategory.Video)?
+    let empty: [u32; 0] = []
+    let _ = tree.insert(empty[0..0], Subtree.file("new.MP4", 10, 0)).unwrap()
+    for e in tree.exts.iter() {
+        if e.name == ".mp4" {
+            assert_eq(e.category, FileCategory.Archives)?
+            assert_eq(e.bytes, 1510 as u64)?
+        }
+    }
+}
+
+test "remove_keeps_totals_sorted_and_ext_stats" {
+    let mut tree = rich_tree()
+    assert_invariants(&tree)?
+    let a = tree.find(&path.Path.new("/root/docs/a.txt")).unwrap()
+    let _ = tree.remove(a.as_slice()).unwrap()
+    assert_eq(tree.root().size, 1750 as u64)?
+    assert_eq(tree.root().files, 4 as u32)?
+    assert_eq(ext_bytes(&tree, ".txt").0, 200 as u64)?
+    assert_eq(ext_bytes(&tree, ".txt").1, 1 as u64)?
+    assert_eq(ext_bytes(&tree, ".log").0, 50 as u64)?
+    assert_invariants(&tree)?
+
+    let media = tree.find(&path.Path.new("/root/media")).unwrap()
+    let _ = tree.remove(media.as_slice()).unwrap()
+    assert_eq(tree.root().size, 250 as u64)?
+    assert_eq(tree.root().files, 2 as u32)?
+    assert_eq(tree.root().dirs, 1 as u32)?
+    assert_eq(ext_bytes(&tree, ".mp4").0, 0 as u64)?
+    assert(tree.find(&path.Path.new("/root/media")).is_none())?
+    let nms = child_names(&tree, tree.root())
+    assert_eq(nms[0], String.from("e.txt"))?
+    assert_eq(nms[1], String.from("docs"))?
+    assert_invariants(&tree)?
+}
+
+test "insert_keeps_totals_sorted_and_ext_stats" {
+    let mut tree = rich_tree()
+    let empty: [u32; 0] = []
+    let p = tree.insert(empty[0..0], Subtree.file("huge.log", 2000, 0)).unwrap()
+    assert_eq(p[0], 0 as u32)?
+    assert_eq(tree.root().size, 3850 as u64)?
+    assert_eq(tree.root().files, 6 as u32)?
+    assert_eq(ext_bytes(&tree, ".log").0, 2050 as u64)?
+    assert_eq(ext_bytes(&tree, ".log").1, 2 as u64)?
+    assert_invariants(&tree)?
+
+    let mut arena = Arena.new()
+    let mut deep = DirBuilder.new(0)
+    deep.add_file("x.txt", 300, 300, 0)
+    deep.add_file("y.txt", 400, 400, 0)
+    let deep_node = deep.commit(&mut arena)
+    let mut moved = DirBuilder.new(0)
+    moved.add_dir("deep", deep_node)
+    let moved_node = moved.commit(&mut arena)
+    let p2 = tree.insert(empty[0..0], Subtree.new(arena, "extra", moved_node)).unwrap()
+    assert_eq(tree.name(tree.get(p2.as_slice()).unwrap()), "extra")?
+    assert_eq(tree.root().size, 4550 as u64)?
+    assert_eq(tree.root().files, 8 as u32)?
+    assert_eq(tree.root().dirs, 4 as u32)?
+    assert_eq(ext_bytes(&tree, ".txt").0, 1000 as u64)?
+    assert_eq(ext_bytes(&tree, ".txt").1, 4 as u64)?
+    assert_invariants(&tree)?
+
+    let before_files = tree.root().files
+    let _ = tree.insert(empty[0..0], Subtree.file("E.TXT", 10, 0)).unwrap()
+    assert_eq(tree.root().files, before_files)?
+    assert_eq(tree.root().size, 4360 as u64)?
+    assert_eq(ext_bytes(&tree, ".txt").0, 810 as u64)?
+    assert_invariants(&tree)?
+}
+
+test "rename_keeps_totals_sorted_and_ext_stats" {
+    let mut tree = rich_tree()
+    let e = tree.find(&path.Path.new("/root/e.txt")).unwrap()
+    let np = tree.rename(e.as_slice(), "e.md").unwrap()
+    assert_eq(tree.name(tree.get(np.as_slice()).unwrap()), "e.md")?
+    assert_eq(tree.root().size, 1850 as u64)?
+    assert_eq(ext_bytes(&tree, ".txt").0, 100 as u64)?
+    assert_eq(ext_bytes(&tree, ".md").0, 200 as u64)?
+    assert_invariants(&tree)?
+
+    let docs = tree.find(&path.Path.new("/root/docs")).unwrap()
+    let _ = tree.rename(docs.as_slice(), "documents").unwrap()
+    assert(tree.find(&path.Path.new("/root/documents/b.log")).is_some())?
+    assert_eq(tree.root().size, 1850 as u64)?
+    assert_invariants(&tree)?
+
+    let b = tree.find(&path.Path.new("/root/documents/b.log")).unwrap()
+    let _ = tree.rename(b.as_slice(), "B.LOG").unwrap()
+    assert_eq(ext_bytes(&tree, ".log").0, 50 as u64)?
+    assert_eq(ext_bytes(&tree, ".log").1, 1 as u64)?
+    assert_invariants(&tree)?
+}
+
+test "deterministic_mutation_sequence_keeps_invariants" {
+    let mut tree = rich_tree()
+    assert_invariants(&tree)?
+    let empty: [u32; 0] = []
+    let inserted = tree.insert(empty[0..0], Subtree.file("tmp1.dat", 77, 0)).unwrap()
+    assert_invariants(&tree)?
+    let _ = tree.rename(inserted.as_slice(), "tmp1.log").unwrap()
+    assert_eq(ext_bytes(&tree, ".log").0, 127 as u64)?
+    assert_eq(ext_bytes(&tree, ".log").1, 2 as u64)?
+    assert_invariants(&tree)?
+    let docs = tree.find(&path.Path.new("/root/docs")).unwrap()
+    let _ = tree.rename(docs.as_slice(), "docs2").unwrap()
+    assert_invariants(&tree)?
+    let b = tree.find(&path.Path.new("/root/docs2/b.log")).unwrap()
+    let _ = tree.remove(b.as_slice()).unwrap()
+    assert_eq(ext_bytes(&tree, ".log").0, 77 as u64)?
+    assert_eq(ext_bytes(&tree, ".log").1, 1 as u64)?
+    assert_invariants(&tree)?
+    let _ = tree.insert(docs.as_slice(), Subtree.file("fresh.txt", 1000, 0)).unwrap()
+    assert_invariants(&tree)?
+    let nms = child_names(&tree, tree.root())
+    assert_eq(nms[0], String.from("media"))?
+    assert_eq(nms[1], String.from("docs2"))?
+    let media = tree.find(&path.Path.new("/root/media")).unwrap()
+    let _ = tree.remove(media.as_slice()).unwrap()
+    assert_invariants(&tree)?
+    assert_eq(tree.root().size, 1377 as u64)?
+    assert_eq(tree.root().files, 4 as u32)?
+    assert_eq(tree.root().dirs, 1 as u32)?
+    assert_eq(ext_bytes(&tree, ".mp4").0, 0 as u64)?
+}
+
+test "owners_are_stored_per_node_and_totalled_per_account" {
+    let tree = owned_tree()
+    assert(tree.has_owners())?
+    assert_eq(tree.owners().len(), 2)?
+    assert_eq(tree.owner_name(0), Option.Some(r"DOMAIN\alice"))?
+    assert_eq(tree.root_owner(), 0 as u16)?
+    let empty: [u32; 0] = []
+    assert_eq(tree.owner_at(empty[0..0]), 0 as u16)?
+
+    let sub = tree.find(&path.Path.new("/root/sub")).unwrap()
+    assert_eq(tree.owner_at(sub.as_slice()), 1 as u16)?
+    let a = tree.find(&path.Path.new("/root/sub/a.txt")).unwrap()
+    let b = tree.find(&path.Path.new("/root/sub/b.bin")).unwrap()
+    let c = tree.find(&path.Path.new("/root/c.txt")).unwrap()
+    assert_eq(tree.owner_at(a.as_slice()), 0 as u16)?
+    assert_eq(tree.owner_at(b.as_slice()), 1 as u16)?
+    assert_eq(tree.owner_at(c.as_slice()), 0 as u16)?
+
+    let totals = tree.owner_totals()
+    let mut sum_s: u64 = 0
+    let mut sum_f: u64 = 0
+    for t in totals.iter() {
+        sum_s += t.size
+        sum_f += t.files
+        if t.owner == 0 {
+            assert_eq(t.size, 35 as u64)?
+            assert_eq(t.files, 2 as u64)?
+        }
+        if t.owner == 1 {
+            assert_eq(t.size, 15 as u64)?
+            assert_eq(t.files, 1 as u64)?
+        }
+    }
+    assert_eq(sum_s, 50 as u64)?
+    assert_eq(sum_f, 3 as u64)?
+    assert_eq(totals[0].owner, 0 as u16)?
+}
+
+test "owner_arrays_follow_sorts_and_mutations" {
+    let mut tree = owned_tree()
+    let nms = child_names(&tree, tree.root())
+    assert_eq(nms[0], String.from("c.txt"))?
+    assert_eq(nms[1], String.from("sub"))?
+    let p0: [u32; 1] = [0]
+    let p1: [u32; 1] = [1]
+    assert_eq(tree.owner_at(p0[0..1]), 0 as u16)?
+    assert_eq(tree.owner_at(p1[0..1]), 1 as u16)?
+    assert_eq(tree.child_owner(tree.root(), 0), 0 as u16)?
+
+    let c = tree.find(&path.Path.new("/root/c.txt")).unwrap()
+    let _ = tree.remove(c.as_slice()).unwrap()
+    let nms2 = child_names(&tree, tree.root())
+    assert_eq(nms2[0], String.from("sub"))?
+    assert_eq(tree.owner_at(p0[0..1]), 1 as u16)?
+    let totals = tree.owner_totals()
+    let mut sum: u64 = 0
+    for t in totals.iter() {
+        sum += t.size
+    }
+    assert_eq(sum, 20 as u64)?
+
+    let mut table = OwnerTable.new()
+    let carol = table.intern(r"DOMAIN\carol")
+    assert_eq(carol, 0 as u16)?
+    let mut arena = Arena.new()
+    let mut dir = DirBuilder.new(1)
+    dir.add_file_owned("d.txt", 7, 7, 1, carol)
+    let node = dir.commit(&mut arena)
+    arena.set_owners(table)
+    let empty: [u32; 0] = []
+    let p = tree.insert(empty[0..0], Subtree.new_owned(arena, "new", node, carol)).unwrap()
+    assert_eq(tree.owner_name(tree.owner_at(p.as_slice())), Option.Some(r"DOMAIN\carol"))?
+    let carol_id = tree.owner_at(p.as_slice())
+    let totals2 = tree.owner_totals()
+    let mut found = false
+    let mut sum2: u64 = 0
+    for t in totals2.iter() {
+        sum2 += t.size
+        if t.owner == carol_id && t.size == 7 {
+            found = true
+        }
+    }
+    assert(found)?
+    assert_eq(sum2, 27 as u64)?
+}
+
+test "owner_totals_are_empty_without_collection" {
+    let tree = sample_tree()
+    assert(!tree.has_owners())?
+    assert(tree.owner_totals().is_empty())?
+    let empty: [u32; 0] = []
+    assert_eq(tree.owner_at(empty[0..0]), NO_OWNER)?
+    assert(tree.owner_name(NO_OWNER).is_none())?
+    assert(tree.sub.arena.block_owners.is_empty())?
+}

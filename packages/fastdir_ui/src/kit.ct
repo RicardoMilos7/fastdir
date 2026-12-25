@@ -1,0 +1,1392 @@
+/// The interface's controls, with the metrics and states of gpui-component 0.8.
+///
+/// Every control paints itself through `Ui`. Radish owns layout, hit testing, focus and hover.
+
+use radish.{Align, CursorIcon, DisplayList, Element, Input, Key, Kind, Limits, Rect, Role, column_of, row_of}
+use radish.events.EventHandler
+
+use app.{FastDir, Msg, act}
+use colors.{Colors, fade, over}
+use icon.Icon
+use overlay.{Part, Rows, Tip}
+use paint.{At, Slip, TextStyle, Ui}
+use scroll.clock
+use voice.{plain, spoken}
+
+/// Room a popup menu keeps around its surface for the shadow and ring.
+const MENU_ROOM: f64 = 16.0
+
+/// Painter arguments: frame, box, hovered, pressed, focused.
+type Painter = Fn(&mut DisplayList, Rect, bool, bool, bool)
+
+/// A fixed-size element that paints itself.
+fn leaf(width: f64, height: f64, paint: Painter): Element<Msg> {
+    let mut el = Element<Msg>
+        .new(Kind.Custom)
+        .width(width)
+        .height(height)
+        .constrain(Limits.new(width, height, width, height))
+        .shrink(0.0)
+    el.paint_handler = Option.Some(paint)
+    el
+}
+
+/// A painted element whose width is flexible: `width` is what it asks for.
+fn stretchy(width: f64, height: f64, paint: Painter): Element<Msg> {
+    let mut el = Element<Msg>
+        .new(Kind.Custom)
+        .width(width)
+        .height(height)
+        .constrain(Limits.new(0.0, height, 1.0e9, height))
+        .shrink(1.0)
+    el.paint_handler = Option.Some(paint)
+    el
+}
+
+/// A box that paints itself behind its children, which it lays out as a stack.
+fn behind(child: Element<Msg>, paint: Painter): Element<Msg> {
+    let mut el = Element<Msg>.new(Kind.Canvas)
+    el.paint_handler = Option.Some(paint)
+    el.children.push(child)
+    el.align_children(Align.Stretch)
+}
+
+/// Empty space of a fixed size.
+fn gap(width: f64, height: f64): Element<Msg> {
+    leaf(width, height, |_f: &mut DisplayList, _r: Rect, _h: bool, _p: bool, _o: bool| {})
+}
+
+/// Space that takes what is left.
+fn fill_space(): Element<Msg> {
+    let mut el = Element<Msg>.new(Kind.Spacer)
+    el.grow().shrink(1.0)
+}
+
+/// Button variants of gpui-component used by the app.
+enum Look : Copy, Clone, Eq, Debug {
+    Default,
+    Outline,
+    Primary,
+    Ghost,
+    Danger,
+    Link,
+    /// Only the icon or text, a little faded until the pointer is over it.
+    Text,
+}
+
+enum Size : Copy, Clone, Eq, Debug {
+    XSmall,
+    Small,
+    Medium,
+}
+
+Size {
+    /// Height of a button or an input.
+    fn height(self): f64 {
+        match self {
+            Size.XSmall => 20.0,
+            Size.Small => 24.0,
+            Size.Medium => 32.0,
+        }
+    }
+
+    fn icon(self): f64 {
+        match self {
+            Size.XSmall => 12.0,
+            Size.Small => 14.0,
+            Size.Medium => 16.0,
+        }
+    }
+
+    fn text(self): f64 {
+        match self {
+            Size.XSmall => 12.0,
+            _ => 14.0,
+        }
+    }
+
+    priv fn pad(self): f64 {
+        match self {
+            Size.XSmall => 4.0,
+            Size.Small => 8.0,
+            Size.Medium => 10.0,
+        }
+    }
+
+    priv fn gap(self): f64 {
+        match self {
+            Size.Medium => 8.0,
+            _ => 4.0,
+        }
+    }
+}
+
+/// Resolved colours of a control in one state.
+priv struct Tone : Copy {
+    bg: u32,
+    border: u32,
+    fg: u32,
+}
+
+priv fn button_tone(c: &Colors, look: Look, hovered: bool, pressed: bool, selected: bool, disabled: bool): Tone {
+    if disabled {
+        let fg = fade(c.muted_fg, 0.5)
+        return match look {
+            Look.Default | Look.Outline => Tone {
+                bg: fade(field_bg(c), 0.5),
+                border: fade(c.input, 0.5),
+                fg,
+            },
+            Look.Primary => Tone { bg: fade(c.button_primary, 0.15), border: 0, fg },
+            Look.Danger => Tone { bg: fade(c.danger, 0.03), border: 0, fg },
+            Look.Ghost | Look.Link | Look.Text => Tone { bg: 0, border: 0, fg },
+        }
+    }
+    match look {
+        Look.Default | Look.Outline => Tone {
+            bg: if selected || pressed {
+                fade(c.input, 0.7)
+            } else if hovered {
+                fade(c.input, 0.5)
+            } else {
+                field_bg(c)
+            },
+            border: c.input,
+            fg: c.foreground,
+        },
+        Look.Primary => Tone {
+            bg: if selected || pressed {
+                c.button_primary_active
+            } else if hovered {
+                c.button_primary_hover
+            } else {
+                c.button_primary
+            },
+            border: 0,
+            fg: c.button_primary_fg,
+        },
+        Look.Ghost => Tone {
+            bg: if selected {
+                c.secondary_active
+            } else if pressed {
+                fade(c.input, 0.7)
+            } else if hovered {
+                if c.dark {
+                    fade(c.accent, 0.5)
+                } else {
+                    c.accent
+                }
+            } else {
+                0
+            },
+            border: 0,
+            fg: if c.dark { c.foreground } else { 0x171717ff },
+        },
+        Look.Danger => Tone {
+            bg: fade(c.danger, if pressed || selected { 0.4 } else if hovered { 0.3 } else { 0.2 }),
+            border: 0,
+            fg: c.danger,
+        },
+        Look.Link => Tone { bg: 0, border: 0, fg: c.link },
+        Look.Text => Tone {
+            bg: 0,
+            border: 0,
+            fg: fade(c.foreground, if pressed || selected { 0.7 } else if hovered { 1.0 } else { 0.9 }),
+        },
+    }
+}
+
+/// Background of an input or an outlined button.
+fn field_bg(c: &Colors): u32 {
+    if c.dark {
+        fade(c.input, 0.3)
+    } else {
+        c.background
+    }
+}
+
+/// A button under construction.
+struct Btn {
+    ui: Ui,
+    id: String,
+    face: Option<Icon>,
+    face_color: Option<u32>,
+    text: String,
+    look: Look,
+    size: Size,
+    off: bool,
+    on: bool,
+    caret: bool,
+    tip: String,
+    name: String,
+    below: u32,
+    msg: Option<Msg>,
+    wide: f64,
+    weight: i32,
+    rows: Option<Shared<Rows>>,
+    panel: Option<(Shared<Part>, f64)>,
+}
+
+Btn {
+    fn icon(self, icon: Icon): Btn {
+        let mut b = self
+        b.face = Option.Some(icon)
+        b
+    }
+
+    fn icon_color(self, color: u32): Btn {
+        let mut b = self
+        b.face_color = Option.Some(color)
+        b
+    }
+
+    fn label(self, text: str): Btn {
+        let mut b = self
+        b.text = text.to_string()
+        b
+    }
+
+    fn look(self, look: Look): Btn {
+        let mut b = self
+        b.look = look
+        b
+    }
+
+    fn size(self, size: Size): Btn {
+        let mut b = self
+        b.size = size
+        b
+    }
+
+    fn disabled(self, off: bool): Btn {
+        let mut b = self
+        b.off = off
+        b
+    }
+
+    fn selected(self, on: bool): Btn {
+        let mut b = self
+        b.on = on
+        b
+    }
+
+    fn dropdown(self): Btn {
+        let mut b = self
+        b.caret = true
+        b
+    }
+
+    /// What screen readers say when there is no tooltip and no text.
+    fn called(self, name: str): Btn {
+        let mut b = self
+        b.name = name.to_string()
+        b
+    }
+
+    fn tooltip(self, tip: str): Btn {
+        let mut b = self
+        b.tip = tip.to_string()
+        b
+    }
+
+    /// The weight of the label.
+    fn weight(self, weight: i32): Btn {
+        let mut b = self
+        b.weight = weight
+        b
+    }
+
+    /// The opaque colour behind the button.
+    fn over(self, color: u32): Btn {
+        let mut b = self
+        b.below = color
+        b
+    }
+
+    fn width(self, width: f64): Btn {
+        let mut b = self
+        b.wide = width
+        b
+    }
+
+    fn on(self, msg: Msg): Btn {
+        let mut b = self
+        b.msg = Option.Some(msg)
+        b
+    }
+
+    /// Open a menu below the button.
+    fn menu(self, app: &FastDir, list: Fn(&FastDir): List<Entry> + Send + Sync): Btn {
+        let mut b = self
+        b.on = app.popup_open(b.id)
+        b.rows = Option.Some(Shared.new(Rows { list }))
+        b
+    }
+
+    /// Open a popover of an authored width below the button.
+    fn panel(self, app: &FastDir, width: f64, draw: Fn(&FastDir, f64): Element<Msg> + Send + Sync): Btn {
+        let mut b = self
+        b.on = app.popup_open(b.id)
+        b.panel = Option.Some((Shared.new(Part { draw }), width))
+        b
+    }
+
+    fn build(self): Element<Msg> {
+        let ui = self.ui.clone()
+        let (look, size, off, on, below, caret) = (self.look, self.size, self.off, self.on, self.below, self.caret)
+        let height = ui.s(size.height())
+        let side = ui.s(size.icon())
+        let bordered = look == Look.Default || look == Look.Outline
+        let edge = if bordered { ui.hair() } else { 0.0 }
+        let pad = if look == Look.Link { 0.0 } else { ui.s(size.pad()) + edge }
+        let gap = ui.s(size.gap())
+        let weight = self.weight
+        let probe = ui.style(size.text(), 0xffffffff, 0x000000ff, weight)
+        let label_w = ui.text_w(self.text, &probe)
+        let face = self.face
+        let mut width = height
+        if !self.text.is_empty() || caret {
+            width = 2.0 * pad
+            let mut parts = 0
+            if face.is_some() {
+                width += side
+                parts += 1
+            }
+            if !self.text.is_empty() {
+                width += label_w
+                parts += 1
+            }
+            if caret {
+                width += side
+                parts += 1
+            }
+            width += gap * ((parts - 1).max(0) as f64)
+        }
+        let inner = width - 2.0 * pad
+        if self.wide > 0.0 {
+            width = ui.s(self.wide)
+        }
+        let name = if !self.tip.is_empty() {
+            self.tip.clone()
+        } else if !self.text.is_empty() {
+            self.text.clone()
+        } else {
+            self.name.clone()
+        }
+        let text = self.text.clone()
+        let face_color = self.face_color
+        let icon_only = text.is_empty() && !caret
+        let paint: Painter = |f: &mut DisplayList, r: Rect, hovered: bool, pressed: bool, focused: bool| {
+            let c = &ui.c
+            let tone = button_tone(c, look, hovered, pressed, on, off)
+            let base = over(tone.bg, below)
+            if bordered {
+                ui.boxed(f, r, 6.0, tone.bg, if focused && ui.ring_on() { c.ring } else { tone.border }, below)
+            } else {
+                if (tone.bg & 255) != 0 {
+                    ui.fill(f, r, 6.0, base)
+                }
+            }
+            let ink = tone.fg
+            if let Option.Some(icon) = face {
+                let color = face_color orelse ink
+                if icon_only {
+                    ui.icon_in(f, icon, r, side, color)
+                    return
+                }
+                let left = r.x + ((r.width - inner) / 2.0).max(pad)
+                ui.icon(f, icon, left, r.y + (r.height - side) / 2.0, side, color)
+            }
+            let mut x = r.x + ((r.width - inner) / 2.0).max(pad)
+            if face.is_some() {
+                x += side + gap
+            }
+            let mut right = r.x + r.width - pad
+            if caret {
+                right -= side + gap
+                ui.icon(f, Icon.ChevronDown, right + gap, r.y + (r.height - side) / 2.0, side, fade(ink, 0.75))
+            }
+            let style = ui.style(size.text(), ink, base, weight)
+            let _ = ui.text(f, Rect.new(x, r.y, (right - x).max(0.0) + 0.5, r.height), text, &style)
+        }
+        let ui = self.ui.clone()
+        let mut el = ui.ring_leaf(self.id, width, height, 6.0, paint)
+        if name.len() > 0 {
+            el = el.named(name)
+        }
+        el.enabled = !off
+        el.focusable = !off
+        // Only a press or a key opens a popup, as in GPUI.
+        el = spoken(el, Role.Button, acts: self.rows.is_none() && self.panel.is_none())
+        let press = press_events(&self.ui, self.id.clone(), self.tip.clone(), self.msg)
+        if self.rows.is_none() && self.panel.is_none() {
+            el.event_handler = Option.Some(press)
+            return ui.ring_slot(self.id, el, width, height)
+        }
+        let room = ui.ring_room(self.id)
+        let (rows, panel, id, ring) = (self.rows, self.panel, self.id.clone(), self.ui.clone())
+        let handler: Fn(Input, Rect): Option<Msg> = |input: Input, r: Rect|: Option<Msg> {
+            let open = match input {
+                Input.Down(_, _) => true,
+                Input.KeyDown(Key.Enter, _) | Input.KeyDown(Key.Space, _) => ring.ring_on(),
+                _ => false,
+            }
+            if !open {
+                return press.invoke(input, r)
+            }
+            let key = id.clone()
+            // The popup is laid out from where the button belongs, not from the whole pixel it is drawn on.
+            let slip = Slip { dx: ring.dx, dy: ring.dy }
+            let r = Rect.new(r.x + room, r.y + room, r.width - 2.0 * room, r.height - 2.0 * room)
+            if let Option.Some(list) = rows.clone() {
+                return Option.Some(act(|app: &mut FastDir| app.toggle_menu(key, r, slip, list.clone())))
+            }
+            if let Option.Some((body, width)) = panel.clone() {
+                return Option.Some(act(|app: &mut FastDir| app.toggle_panel(key, r, slip, width, body.clone())))
+            }
+            Option.None
+        }
+        el.event_handler = Option.Some(EventHandler.Bounds(handler))
+        ui.ring_slot(self.id, el, width, height)
+    }
+}
+
+/// Tooltip and click handling shared by the controls.
+fn press_events(ui: &Ui, id: String, tip: String, msg: Option<Msg>): EventHandler<Msg> {
+    let ring = (*ui).clone()
+    let handler: Fn(Input, Rect): Option<Msg> = |input: Input, r: Rect|: Option<Msg> {
+        match input {
+            Input.Activate => msg.clone(),
+            // Keys reach a control only after Tab put the focus on it.
+            Input.KeyDown(Key.Enter, _) | Input.KeyDown(Key.Space, _) if ring.ring_on() => msg.clone(),
+            Input.Down(_, _) if !tip.is_empty() => Option.Some(Msg.TipDrop),
+            Input.Enter if !tip.is_empty() => Option.Some(Msg.TipEnter(Tip {
+                    id: id.clone(),
+                    text: tip.clone(),
+                    x: r.x + ring.dx,
+                    y: r.y,
+                    width: r.width,
+                    height: r.height,
+                    since: 0,
+                    slide: Option.None,
+                })),
+            Input.Leave if !tip.is_empty() => Option.Some(Msg.TipLeave),
+            _ => Option.None,
+        }
+    }
+    EventHandler.Bounds(handler)
+}
+
+/// One row of a popup menu.
+enum Entry {
+    Rule,
+    Item(MenuItem),
+}
+
+struct MenuItem {
+    icon: Option<Icon>,
+    label: String,
+    keys: String,
+    checked: bool,
+    off: bool,
+    weight: i32,
+    msg: Msg,
+    /// Rows of a submenu.
+    sub: List<Entry>,
+}
+
+fn item(label: str, msg: Msg): MenuItem {
+    MenuItem {
+        icon: Option.None,
+        label: label.to_string(),
+        keys: String.new(),
+        checked: false,
+        off: false,
+        weight: 400,
+        msg,
+        sub: List<Entry>.new(),
+    }
+}
+
+MenuItem {
+    fn icon(self, icon: Icon): MenuItem {
+        let mut m = self
+        m.icon = Option.Some(icon)
+        m
+    }
+
+    fn checked(self, on: bool): MenuItem {
+        let mut m = self
+        m.checked = on
+        m
+    }
+
+    fn disabled(self, off: bool): MenuItem {
+        let mut m = self
+        m.off = off
+        m
+    }
+
+    /// The weight of the label.
+    fn weight(self, weight: i32): MenuItem {
+        let mut m = self
+        m.weight = weight
+        m
+    }
+
+    fn keys(self, keys: str): MenuItem {
+        let mut m = self
+        m.keys = keys.to_string()
+        m
+    }
+
+    fn submenu(self, rows: List<Entry>): MenuItem {
+        let mut m = self
+        m.sub = rows
+        m
+    }
+
+    fn row(self): Entry {
+        Entry.Item(self)
+    }
+}
+
+Ui {
+    fn button(&self, id: str): Btn {
+        Btn {
+            ui: (*self).clone(),
+            id: id.to_string(),
+            face: Option.None,
+            face_color: Option.None,
+            text: String.new(),
+            look: Look.Default,
+            size: Size.Medium,
+            off: false,
+            on: false,
+            caret: false,
+            tip: String.new(),
+            name: String.new(),
+            below: self.c.background,
+            msg: Option.None,
+            wide: 0.0,
+            weight: 400,
+            rows: Option.None,
+            panel: Option.None,
+        }
+    }
+
+    /// A toolbar icon button: small, ghost, with a tooltip.
+    fn tool(&self, id: str, icon: Icon, tip: str): Btn {
+        self.button(id).look(Look.Ghost).size(Size.Small).icon(icon).tooltip(tip)
+    }
+
+    /// The room a control needs for its focus ring: none until it has the keyboard focus.
+    fn ring_room(&self, id: str): f64 {
+        let rung = self.pulse.get().lock(|p| match p.rung {
+                Option.Some(name) => name.as_str() == id,
+                Option.None => false,
+            })
+        if rung {
+            self.px(3.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// A painted control with GPUI's soft ring outside its box while it has the keyboard focus.
+    /// It goes into [`Ui.ring_slot`], a box of the control's own size. The ring goes around `ring_w` by `ring_h`, or the whole control when that is 0. `always` rings it after a
+    /// mouse press too, and `flush` cuts the ring below the control.
+    fn ring_leaf(
+        &self,
+        id: str,
+        width: f64,
+        height: f64,
+        radius: f64,
+        paint: Painter,
+        ring_w: f64 = 0.0,
+        ring_h: f64 = 0.0,
+        always: bool = false,
+        flush: bool = false,
+    ): Element<Msg> {
+        let ui = (*self).clone()
+        let name = id.to_string()
+        let room = self.ring_room(id)
+        leaf(
+            width + 2.0 * room,
+            height + 2.0 * room,
+            |f: &mut DisplayList, _r: Rect, hovered: bool, pressed: bool, focused: bool| {
+                let lit = focused && (always || ui.ring_on())
+                if lit != (room > 0.0) {
+                    let me = name.clone()
+                    ui.pulse.get().lock(|p| {
+                            let mine = match p.rung {
+                                Option.Some(n) => n == me,
+                                Option.None => false,
+                            }
+                            if lit {
+                                p.rung = Option.Some(me)
+                            } else if mine {
+                                p.rung = Option.None
+                            }
+                        })
+                    ui.animate(1)
+                }
+                let r = Rect.new(room, room, width, height)
+                paint(f, r, hovered, pressed, focused)
+                if lit && room > 0.0 {
+                    let wide = if ring_w > 0.0 { ring_w } else { width }
+                    let high = if ring_h > 0.0 { ring_h } else { height }
+                    let half = room / 2.0
+                    let line = graphics.Path.round_rect(r.x - half, r.y - half, wide + room, high + room, radius + half)
+                    let c = ui.c.ring
+                    let ink = graphics.Rgba.new((c >> 24) as u8, ((c >> 16) & 255) as u8, ((c >> 8) & 255) as u8, 128)
+                    f.save()
+                    if flush {
+                        f.clip(0.0, 0.0, width + 2.0 * room, room + height)
+                    }
+                    f.stroke(&line, &graphics.Paint.solid(ink), room)
+                    f.restore()
+                }
+            },
+        ).key(id)
+    }
+
+    /// The box around a [`Ui.ring_leaf`], which does not grow with the ring.
+    fn ring_slot(&self, id: str, el: Element<Msg>, width: f64, height: f64): Element<Msg> {
+        let room = self.ring_room(id)
+        let mut slot = Element<Msg>.new(Kind.Stack)
+        slot.children.push(el.at(0.0 - room, 0.0 - room))
+        slot.width(width).height(height).constrain(Limits.new(width, height, width, height)).shrink(0.0)
+    }
+
+    /// A one-pixel ring drawn just inside a box.
+    fn outline(&self, frame: &mut DisplayList, area: Rect, radius: f64, color: u32, inside: u32) {
+        self.boxed(frame, area, radius, inside, color, inside)
+    }
+
+    /// One line in a box of a given height.
+    fn line_box(&self, text: str, style: TextStyle, height: f64, spill: f64 = 0.0): Element<Msg> {
+        let ui = (*self).clone()
+        let owned = text.to_string()
+        plain(
+            leaf(
+                self.text_w(text, &style),
+                height + 2.0 * spill,
+                |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                    let _ = ui.text(f, Rect.new(r.x, r.y + spill, r.width + 1.0, r.height - 2.0 * spill), owned, &style)
+                },
+            ).named(text),
+        )
+    }
+
+    /// A line of text as tall as its GPUI line box. It never shrinks.
+    fn label(&self, text: str, style: TextStyle): Element<Msg> {
+        let width = self.text_w(text, &style)
+        let height = self.line_height(style.size)
+        let ui = (*self).clone()
+        let owned = text.to_string()
+        plain(leaf(width, height, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                let _ = ui.text(f, Rect.new(r.x, r.y, r.width + 1.0, r.height), owned, &style)
+            }).named(text))
+    }
+
+    /// A line that shrinks with its container and then ends in an ellipsis.
+    fn flexible(&self, text: str, style: TextStyle, at: At = At.Left): Element<Msg> {
+        let width = self.text_w(text, &style)
+        let height = self.line_height(style.size)
+        let ui = (*self).clone()
+        let owned = text.to_string()
+        plain(stretchy(width, height, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                let _ = ui.text(f, r, owned, &style, at)
+            }).named(text))
+    }
+
+    /// Break text into lines no wider than `width`, where GPUI breaks them: at spaces, before
+    /// punctuation that can start a line, and between any two characters if nothing else fits.
+    fn wrap_lines(&self, text: str, style: &TextStyle, width: f64): List<String> {
+        let mut out = List<String>.new()
+        for hard in text.lines() {
+            if self.measure(hard, style) <= width {
+                out.push(hard.to_string())
+                continue
+            }
+            self.wrap_line(hard, style, width, &mut out)
+        }
+        out
+    }
+
+    priv fn wrap_line(&self, text: str, style: &TextStyle, width: f64, out: &mut List<String>) {
+        // Letters add up to the width of the line, except in scripts that join them.
+        let mut total = 0.0
+        for (at, ch) in text.char_indices() {
+            total += self.measure(text[at..at + ch.len_utf8()], style)
+        }
+        let joined = (total - self.measure(text, style)).abs() > 1.0
+        let mut start: usize = 0
+        let mut start_x = 0.0
+        let mut spot: Option<(usize, f64)> = Option.None
+        let mut words = false
+        let mut before = '\0'
+        let mut x = 0.0
+        for (at, ch) in text.char_indices() {
+            let end = at + ch.len_utf8()
+            let breaks = if is_word_char(ch) { before == ' ' } else { ch != ' ' && may_break(before, ch) }
+            if breaks && words {
+                spot = Option.Some((at, x))
+            }
+            if ch != ' ' {
+                words = true
+            }
+            let next = if joined { self.measure(text[0..end], style) } else { x + self.measure(text[at..end], style) }
+            if next - start_x > width && at > start {
+                let (cut, cut_x) = spot orelse (at, x)
+                spot = Option.None
+                out.push(text[start..cut].to_string())
+                start = cut
+                start_x = cut_x
+            }
+            before = ch
+            x = next
+        }
+        out.push(text[start..text.len()].to_string())
+    }
+
+    /// Wrapped text of a known width.
+    fn paragraph(&self, text: str, style: TextStyle, width: f64): Element<Msg> {
+        let lines = self.wrap_lines(text, &style, width)
+        let each = self.line_height(style.size)
+        let ui = (*self).clone()
+        plain(
+            leaf(
+                width,
+                each * (lines.len().max(1) as f64),
+                |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                    let mut y = r.y
+                    for line in lines.iter() {
+                        let _ = ui.text(f, Rect.new(r.x, y, r.width + 1.0, each), line, &style)
+                        y += each
+                    }
+                },
+            ).named(text),
+        )
+    }
+
+    fn glyph(&self, icon: Icon, side: f64, color: u32): Element<Msg> {
+        let ui = (*self).clone()
+        let px = self.s(side)
+        leaf(px, px, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+            ui.icon(f, icon, r.x, r.y, px, color)
+        })
+    }
+
+    /// A vertical separator between toolbar groups.
+    fn divider(&self): Element<Msg> {
+        let ui = (*self).clone()
+        // The separator itself takes no room; its line is centred between the margins.
+        leaf(self.s(8.0), self.s(20.0), |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+            ui.rule_down(f, r.x + ui.s(4.0) - 1.0, r.y, r.height, ui.c.border)
+        })
+    }
+
+    /// A horizontal separator that spans its container.
+    fn rule_line(&self): Element<Msg> {
+        let ui = (*self).clone()
+        stretchy(0.0, 1.0, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+            ui.rule(f, r.x, r.y, r.width, ui.c.border)
+        }).grow()
+    }
+
+    /// A progress bar. `value` is a percentage; None animates back and forth.
+    fn progress(&self, value: Option<f64>, height: f64, color: u32, below: u32, time_ms: u64): Element<Msg> {
+        let ui = (*self).clone()
+        stretchy(0.0, self.s(height), |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+            ui.bar(f, r, value, color, below, time_ms)
+        }).grow()
+    }
+
+    /// Paint a progress bar into a box.
+    fn bar(&self, f: &mut DisplayList, r: Rect, value: Option<f64>, color: u32, below: u32, time_ms: u64) {
+        let radius = r.height / 2.0
+        self.fill(f, r, radius, over(fade(color, 0.2), below))
+        match value {
+            Option.Some(v) => {
+                let w = r.width * (v / 100.0).clamp(0.0, 1.0)
+                if w > 0.0 {
+                    self.fill(f, Rect.new(r.x, r.y, w, r.height), radius, color)
+                }
+            }
+            Option.None => {
+                let t = (time_ms % 1000) as f64 / 1000.0
+                let start = ease_in_out(((t - 0.5) / 0.5).clamp(0.0, 1.0))
+                let end = 1.0 - ease_in_out(1.0 - t)
+                let left = if t > 0.5 { start } else { 0.0 }
+                if end > left {
+                    self.fill(f, Rect.new(r.x + r.width * left, r.y, r.width * (end - left), r.height), radius, color)
+                }
+            }
+        }
+    }
+
+    /// The spinning loader.
+    fn spinner(&self, side: f64, color: u32, time_ms: u64): Element<Msg> {
+        let ui = (*self).clone()
+        let px = self.s(side)
+        leaf(px, px, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| { ui.spin(f, r, color, time_ms) })
+    }
+
+    /// Draw the loader's eight spokes, the brightest one moving around once per 0.8 seconds.
+    fn spin(&self, f: &mut DisplayList, r: Rect, color: u32, time_ms: u64) {
+        let unit = r.width / 24.0
+        let turn = ease_in_out((time_ms % 800) as f64 / 800.0) * 6.283185307179586
+        let (cx, cy) = (r.x + r.width / 2.0, r.y + r.height / 2.0)
+        let mut spokes = graphics.Path.new()
+        for i in 0..8 {
+            let a = turn + (i as f64) * 0.7853981633974483
+            let (sx, sy) = (a.cos(), a.sin())
+            // A spoke with round ends: half a circle around either end of its line.
+            for step in 0..14 {
+                let far = step < 7
+                let b = a - 1.5707963267948966 + (step - if far { 0 } else { 1 }) as f64 * 0.5235987755982988
+                let along = if far { 10.0 } else { 6.0 }
+                let (x, y) = (cx + (sx * along + b.cos()) * unit, cy + (sy * along + b.sin()) * unit)
+                if step == 0 {
+                    spokes.move_to(x, y)
+                } else {
+                    spokes.line_to(x, y)
+                }
+            }
+            spokes.close()
+        }
+        let ink = graphics.Rgba.new((color >> 24) as u8, ((color >> 16) & 255) as u8, ((color >> 8) & 255) as u8, 255)
+        f.path(&spokes, &graphics.Paint.solid(ink))
+    }
+
+    /// A switch with an optional label. `size` is Small (28x16) or Medium (36x20).
+    fn switch(
+        &self,
+        id: str,
+        on: bool,
+        off: bool,
+        label: str,
+        tip: str,
+        size: Size,
+        below: u32,
+        msg: Msg,
+        about: str = "",
+    ): Element<Msg> {
+        let ui = (*self).clone()
+        let (w, h, knob) = if size == Size.Medium { (36.0, 20.0, 16.0) } else { (28.0, 16.0, 12.0) }
+        let style = ui.style(14.0, if off { ui.c.muted_fg } else { ui.c.foreground }, below)
+        let tw = if label.is_empty() { 0.0 } else { ui.s(8.0) + ui.measure(label, &style) + 1.0 }
+        let text = label.to_string()
+        let mut el = ui.ring_leaf(
+            id,
+            w + tw,
+            h,
+            h / 2.0,
+            |f: &mut DisplayList, r: Rect, _hover: bool, _p: bool, _o: bool| {
+                let track = fade(if on { ui.c.primary } else { ui.c.switch }, if off { 0.5 } else { 1.0 })
+                let box = Rect.new(r.x, r.y, w, h)
+                ui.fill(f, box, h / 2.0, over(track, below))
+                let x = if on { r.x + w - knob - ui.px(2.0) } else { r.x + ui.px(2.0) }
+                ui.fill(f, Rect.new(x, r.y + 2.0, knob, knob), knob / 2.0, ui.c.background)
+                if !text.is_empty() {
+                    let _ = ui.text(f, Rect.new(r.x + w + ui.s(8.0), r.y, tw, h), text, &style)
+                }
+            },
+            ring_w: w,
+        )
+        el.enabled = !off
+        el.focusable = !off
+        el.checked = on
+        el.event_handler = Option.Some(press_events(self, id.to_string(), tip.to_string(), Option.Some(msg)))
+        el = spoken(el, Role.Switch, checked: Option.Some(on), acts: true)
+        let name = if about.is_empty() { label } else { about }
+        if !name.is_empty() {
+            el = el.named(name)
+        }
+        if off {
+            el = el.cursor(CursorIcon.NotAllowed)
+        }
+        self.ring_slot(id, el, w + tw, h)
+    }
+
+    /// A radio button or a checkbox with its label.
+    fn choice(
+        &self,
+        id: str,
+        round: bool,
+        on: bool,
+        off: bool,
+        label: str,
+        small: bool,
+        below: u32,
+        msg: Msg,
+        wide: f64 = 0.0,
+    ): Element<Msg> {
+        let ui = (*self).clone()
+        let side = ui.s(if small { 14.0 } else { 16.0 })
+        let style = ui.style(14.0, if off { ui.c.muted_fg } else { ui.c.foreground }, below)
+        let drop = ui.px(side * 0.125)
+        let line = ui.px(style.size * 1.25)
+        let height = line.max(side + drop)
+        let tw = if label.is_empty() { 0.0 } else { ui.s(8.0) + ui.text_w(label, &style) }
+        let text = label.to_string()
+        let full = (side + tw).max(wide)
+        let mut el = ui.ring_leaf(id, full, height, 3.0, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+            let fadeout = if off { 0.5 } else { 1.0 }
+            let radius = if round { side / 2.0 } else { 4.0 }
+            let box = Rect.new(r.x, r.y + drop, side, side)
+            let (bg, border) = if on {
+                (fade(ui.c.primary, fadeout), fade(ui.c.primary, fadeout))
+            } else {
+                (field_bg(&ui.c), fade(ui.c.input, fadeout))
+            }
+            ui.boxed(f, box, radius, bg, border, below)
+            if on {
+                let mark = ui.s(if small { 10.0 } else { 12.0 })
+                ui.icon_in(f, Icon.Check, box, mark, fade(ui.c.primary_fg, fadeout))
+            }
+            if !text.is_empty() {
+                let _ = ui.text(f, Rect.new(r.x + side + ui.s(8.0), r.y, tw + 1.0, line), text, &style)
+            }
+        })
+        el.enabled = !off
+        el.focusable = !off
+        el.checked = on
+        el.event_handler = Option.Some(press_events(self, id.to_string(), String.new(), Option.Some(msg)))
+        el = spoken(el, if round { Role.Radio } else { Role.Checkbox }, checked: Option.Some(on), acts: true)
+        if !label.is_empty() {
+            el = el.named(label)
+        }
+        self.ring_slot(id, el, full, height)
+    }
+
+    /// The popup surface: background, hairline ring and GPUI's two soft shadows.
+    fn popup_surface(&self, f: &mut DisplayList, r: Rect, radius: f64) {
+        let c = &self.c
+        let ink: u32 = 0x0000001a
+        self.shadow(f, r, radius, 4.0, 3.0, -1.0, ink)
+        self.shadow(f, r, radius, 2.0, 2.0, -2.0, ink)
+        let dpi = f.device_scale()
+        let edge = dpi.ceil() / dpi
+        self.fill(
+            f,
+            Rect.new(r.x - edge, r.y - edge, r.width + 2.0 * edge, r.height + 2.0 * edge),
+            radius + edge,
+            fade(c.foreground, 0.1),
+        )
+        self.fill(f, r, radius, c.popover)
+    }
+
+    /// Whether the focus ring shows: only after the keyboard moved the focus.
+    fn ring_on(&self): bool {
+        self.pulse.get().lock(|p| p.ring)
+    }
+
+    fn show_ring(&self, on: bool) {
+        self.pulse.get().lock(|p| { p.ring = on })
+    }
+
+    /// Ask for another frame in some milliseconds.
+    fn animate(&self, ms: u64) {
+        self.pulse.get().lock(|p| {
+                p.due = Option.Some(
+                    match p.due {
+                        Option.Some(d) => d.min(ms),
+                        Option.None => ms,
+                    },
+                )
+            })
+    }
+
+    /// When the next frame is due, counting scrollbars that fade.
+    fn take_wake(&self): Option<u64> {
+        if self.grips_move(clock()) {
+            self.animate(16)
+        }
+        let due = self.pulse.get().lock(|p| p.due.take())
+        match (due, self.scroll_wake(clock())) {
+            (Option.Some(a), Option.Some(b)) => Option.Some(a.min(b)),
+            (Option.Some(a), Option.None) => Option.Some(a),
+            (Option.None, other) => other,
+        }
+    }
+
+    /// Size of a popup menu, its padding included.
+    fn menu_size(&self, list: &List<Entry>, min_width: f64 = 128.0): (f64, f64) {
+        let small = self.style(12.0, 0xffffffff, 0x000000ff)
+        let icons = has_icons(list)
+        let mut width = self.s(min_width) - 2.0 * self.s(4.0)
+        for e in list.iter() {
+            if let Entry.Item(m) = e {
+                let probe = self.style(14.0, 0xffffffff, 0x000000ff, m.weight)
+                let mut w = self.text_w(m.label, &probe) + 2.0 * self.px(8.0)
+                if icons {
+                    w += self.s(12.0) + self.s(4.0)
+                }
+                if !m.keys.is_empty() {
+                    w += self.s(12.0) + self.text_w(m.keys, &small).max(self.s(20.0))
+                }
+                if !m.sub.is_empty() {
+                    w += self.s(8.0) + self.s(12.0)
+                }
+                width = width.max(w)
+            }
+        }
+        (width + 2.0 * self.s(4.0), self.row_top(list, list.len()) - self.s(2.0) + self.s(4.0))
+    }
+
+    /// Where a menu row starts, measured from the top of the popup.
+    fn row_top(&self, list: &List<Entry>, index: usize): f64 {
+        let mut y = self.s(4.0)
+        for i in 0..index {
+            y +=
+                self.s(2.0) +
+                match list[i] {
+                    Entry.Rule => self.px(2.0) + 2.0 * self.s(2.0),
+                    Entry.Item(_) => self.px(26.0),
+                }
+        }
+        y
+    }
+
+    /// A popup menu. `cursor` is the row lit from the keyboard; a submenu names its `parent` row.
+    fn menu(&self, id: str, list: &List<Entry>, cursor: Option<usize>, parent: Option<usize>): Element<Msg> {
+        let (width, height) = self.menu_size(list)
+        let icons = has_icons(list)
+        let mut nested = false
+        for e in list.iter() {
+            if let Entry.Item(m) = e {
+                nested = nested || !m.sub.is_empty()
+            }
+        }
+        let pad = self.s(4.0)
+        let room = MENU_ROOM
+        let ui = (*self).clone()
+        let mut parts = List<Element<Msg>>.new()
+        let mut back = leaf(
+            width + 2.0 * room,
+            height + 2.0 * room,
+            |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                ui.popup_surface(f, Rect.new(r.x + room, r.y + room, r.width - 2.0 * room, r.height - 2.0 * room), 6.0)
+            },
+        ).at(0.0, 0.0)
+        back.skip_self_hit = true
+        parts.push(back)
+        parts.push(gap(width, height).at(room, room))
+        for ix in 0..list.len() {
+            let y = self.row_top(list, ix)
+            match list[ix] {
+                Entry.Rule => {
+                    let ui = (*self).clone()
+                    let mut line = leaf(
+                        width,
+                        self.s(2.0) * 2.0 + self.px(2.0),
+                        |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                            // GPUI paints a border no thicker than half of its box, and this box is all border.
+                            let half = ui.px(2.0) / 2.0
+                            ui.fill(f, Rect.new(r.x, r.y + ui.s(2.0) + half, r.width, half), 0.0, ui.c.border)
+                        },
+                    )
+                    line.skip_self_hit = true
+                    parts.push(line.at(room, room + y))
+                }
+                Entry.Item(m) => {
+                    let follow = parent.is_none() && (nested || cursor.is_some())
+                    let row = self.menu_row(
+                        "{id}-{ix}",
+                        &m,
+                        ix,
+                        width - 2.0 * pad,
+                        icons,
+                        cursor == Option.Some(ix),
+                        follow,
+                    )
+                    parts.push(row.at(room + pad, room + y))
+                }
+            }
+        }
+        let mut el = Element<Msg>.new(Kind.Stack)
+        el.children = parts
+        el.skip_self_hit = true
+        el.width(width + 2.0 * room).height(height + 2.0 * room)
+    }
+
+    priv fn menu_row(
+        &self,
+        id: str,
+        m: &MenuItem,
+        ix: usize,
+        width: f64,
+        icons: bool,
+        chosen: bool,
+        follow: bool,
+    ): Element<Msg> {
+        let ui = (*self).clone()
+        let c = self.c
+        let (off, weight) = (m.off, m.weight)
+        let label = m.label.clone()
+        let keys = m.keys.clone()
+        let nested = !m.sub.is_empty()
+        let face = if m.checked { Option.Some(Icon.Check) } else { m.icon }
+        let mut el = leaf(width, self.px(26.0), |f: &mut DisplayList, r: Rect, hovered: bool, _p: bool, _o: bool| {
+            let lit = (hovered || chosen) && !off
+            let bg = if lit { over(c.accent, c.popover) } else { c.popover }
+            if lit {
+                ui.fill(f, r, 6.0, bg)
+            }
+            let ink = if off { c.muted_fg } else { c.popover_fg }
+            let mut x = r.x + ui.px(8.0)
+            if icons {
+                if let Option.Some(icon) = face {
+                    let side = ui.s(12.0)
+                    ui.icon(f, icon, x, r.y + (r.height - side) / 2.0, side, ink)
+                }
+                x += ui.s(12.0) + ui.s(4.0)
+            }
+            let room = r.x + r.width - ui.px(8.0) - x + 1.0
+            let _ = ui.text(f, Rect.new(x, r.y, room, r.height), label, &ui.style(14.0, ink, bg, weight))
+            if !keys.is_empty() {
+                let quiet = ui.style(12.0, c.muted_fg, bg)
+                let w = ui.text_w(keys, &quiet).max(ui.s(20.0))
+                // The hint's line is only as tall as its letters.
+                let tall = ui.px(quiet.size)
+                let line = ui.line_height(14.0 * ui.scale)
+                let y = r.y + (r.height - line) / 2.0 + (line - tall) / 2.0
+                let _ = ui.text(f, Rect.new(x + room - 1.0 - w, y, w, tall), keys, &quiet, At.Center)
+            }
+            if nested {
+                let side = ui.s(12.0)
+                ui.icon(
+                    f,
+                    Icon.ChevronRight,
+                    r.x + r.width - ui.px(8.0) - side,
+                    r.y + (r.height - side) / 2.0,
+                    side,
+                    c.muted_fg,
+                )
+            }
+        }).key(id).named(m.label)
+        el.enabled = !off
+        el.checked = m.checked
+        let msg = m.msg.clone()
+        let handler: Fn(Input, Rect): Option<Msg> = |input: Input, _r: Rect|: Option<Msg> {
+            match input {
+                Input.Enter if follow => {
+                    Option.Some(act(|app: &mut FastDir| app.set_cursor(Option.Some(ix), Option.None)))
+                }
+                Input.Activate if !nested => {
+                    let run = msg.clone()
+                    Option.Some(act(|app: &mut FastDir| app.pick(run.clone())))
+                }
+                _ => Option.None,
+            }
+        }
+        el.event_handler = Option.Some(EventHandler.Bounds(handler))
+        if m.checked {
+            return spoken(el, Role.MenuItemCheckbox, checked: Option.Some(true), acts: !nested)
+        }
+        spoken(el, Role.MenuItem, acts: !nested)
+    }
+
+    /// A tooltip next to its trigger, inside a window of the given size.
+    fn tip_box(&self, tip: &Tip, window_w: f64, window_h: f64): Element<Msg> {
+        // How far the fade and the slide of its appearance have come.
+        let passed = (clock() - tip.since.min(clock())) as f64
+        let mut strength = 1.0
+        let (mut dx, mut dy) = (0.0, 0.0)
+        match tip.slide {
+            Option.Some(from) => {
+                let t = (passed / 200.0).min(1.0)
+                let back = 2.0 - 2.0 * t
+                dx = from * (1.0 - if t < 0.5 { 4.0 * t * t * t } else { 1.0 - back * back * back / 2.0 })
+                if t < 1.0 && from != 0.0 {
+                    self.animate(16)
+                }
+            }
+            Option.None => {
+                let left = 1.0 - (passed / 150.0).min(1.0)
+                strength = 1.0 - left * left * left
+                dy = 4.0 * left * left * left
+                if left > 0.0 {
+                    self.animate(16)
+                }
+            }
+        }
+        let c = &self.c
+        let style = self.style(14.0, fade(c.popover_fg, strength), c.popover)
+        let width = self.text_w(tip.text, &style) + self.s(16.0) + 2.0 * self.hair()
+        let height = self.line_height(style.size) + 2.0 * self.s(2.0) + 2.0 * self.hair()
+        // It sits above its control when there is room, with a margin all around.
+        let margin = self.s(12.0)
+        let (full_w, full_h) = (width + 2.0 * margin, height + 2.0 * margin)
+        let (above, below) = (tip.y - 4.0, window_h - 4.0 - tip.y - tip.height)
+        let up = full_h <= above || (full_h > below && above > below)
+        let mut left = tip.x + (tip.width - full_w) / 2.0
+        // Its layout is a part of a pixel lower than its box, which shows when it hangs above.
+        let mut top = if up { tip.y - full_h + self.hair() } else { tip.y + tip.height }
+        left = left.min(window_w - 4.0 - full_w).max(4.0)
+        top = top.min(window_h - 4.0 - full_h).max(4.0)
+        let x = self.moved(0.0, left + dx) + margin
+        let y = self.moved(0.0, top + dy) + margin
+        let ui = (*self).clone()
+        let text = tip.text.clone()
+        let mut el = leaf(width + 16.0, height + 16.0, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+            let box = Rect.new(r.x + 8.0, r.y + 8.0, r.width - 16.0, r.height - 16.0)
+            ui.shadow(f, box, 6.0, 4.0, 3.0, -1.0, fade(0x0000001a, strength))
+            ui.shadow(f, box, 6.0, 2.0, 2.0, -2.0, fade(0x0000001a, strength))
+            ui.boxed(f, box, 6.0, fade(ui.c.popover, strength), fade(ui.c.border, strength), ui.c.background)
+            let _ = ui.text(f, Rect.new(box.x + ui.s(8.0) + ui.hair(), box.y, box.width, box.height), text, &style)
+        }).at(x - 8.0, y - 8.0).key("tooltip")
+        el.skip_self_hit = true
+        el
+    }
+}
+
+fn ease_in_out(t: f64): f64 {
+    if t < 0.5 {
+        2.0 * t * t
+    } else {
+        let x = -2.0 * t + 2.0
+        1.0 - x * x / 2.0
+    }
+}
+
+priv fn has(set: str, c: char): bool {
+    for x in set.chars() {
+        if x == c {
+            return true
+        }
+    }
+    false
+}
+
+/// Characters a line never starts with unless a space comes before them.
+priv fn is_word_char(c: char): bool {
+    if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+        return true
+    }
+    let n = c as u32
+    // Latin, Cyrillic, Vietnamese, combining marks and Bengali.
+    if (n >= 0xc0 && n <= 0x24f)
+        || (n >= 0x400 && n <= 0x4ff)
+        || (n >= 0x1e00 && n <= 0x1eff)
+        || (n >= 0x300 && n <= 0x36f)
+        || (n >= 0x980 && n <= 0x9ff) {
+        return true
+    }
+    has("-_.'’‘$%@#^~,=:;!)]}}\"”»…⋯\u{202f}\u{a0}\u{2011}", c)
+}
+
+/// Whether a line may break between two characters without a space.
+priv fn may_break(before: char, c: char): bool {
+    if has("、。，．：；？！｡､）］｝」』】〉》〕〗〙〛〞〟｠｣’”…‥・･〜‼⁇⁈⁉々〻ゝゞヽヾ％", c) {
+        return false
+    }
+    if has("([{{（［｛「『【〈《〔〖〘〚〝｟｢‘“", before) || (before == '—' && c == '—') {
+        return false
+    }
+    let n = before as u32
+    let east =
+        (n >= 0x3000 && n <= 0x30ff)
+        || (n >= 0x3400 && n <= 0x4dbf)
+        || (n >= 0x4e00 && n <= 0x9fff)
+        || (n >= 0xac00 && n <= 0xd7af)
+        || (n >= 0xf900 && n <= 0xfaff)
+        || (n >= 0xff00 && n <= 0xffef)
+        || (n >= 0x20000 && n <= 0x3ffff)
+    !(east && has(",.;:!?)]}}%", c))
+}
+
+/// The height an element was given.
+fn tall(el: &Element<Msg>): f64 {
+    el.preferred_height.max(0.0)
+}
+
+/// A row with a gap, its children centred vertically. It is as tall as its tallest child.
+fn hflex(items: List<Element<Msg>>, spacing: f64): Element<Msg> {
+    let mut height = 0.0
+    for el in items.iter() {
+        height = height.max(tall(&el))
+    }
+    let mut placed = List<Element<Msg>>.with_capacity(items.len())
+    for el in items.into_iter() {
+        let (w, h) = (el.preferred_width, tall(&el))
+        if h <= 0.0 || h >= height || w <= 0.0 || el.flex_grow > 0.0 || el.flex_shrink > 0.0 {
+            placed.push(el)
+            continue
+        }
+        // Radish rounds half a pixel down the screen, GPUI rounds it up.
+        let mut slot = Element<Msg>.new(Kind.Stack)
+        slot.skip_self_hit = true
+        slot.children.push(el.at(0.0, (height - h) / 2.0 - 0.001))
+        placed.push(slot.width(w).height(height).shrink(0.0))
+    }
+    row_of(placed).spacing(spacing).align_children(Align.Center).height(height)
+}
+
+/// A column with a gap, its children stretched to its width. Its height is what they add up to.
+fn vflex(items: List<Element<Msg>>, spacing: f64): Element<Msg> {
+    let mut height = (items.len().max(1) - 1) as f64 * spacing
+    for el in items.iter() {
+        height += tall(&el)
+    }
+    column_of(items).spacing(spacing).align_children(Align.Stretch).height(height)
+}
+
+priv fn has_icons(list: &List<Entry>): bool {
+    for e in list.iter() {
+        if let Entry.Item(m) = e {
+            if m.icon.is_some() || m.checked {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Look inside an option without taking its value.
+fn peek<T>(x: &Option<T>): Option<&T> {
+    match *x {
+        Option.Some(v) => Option.Some(&v),
+        Option.None => Option.None,
+    }
+}
+
+Entry {
+    /// The row, unless this is a line between rows.
+    fn item(&self): Option<&MenuItem> {
+        match *self {
+            Entry.Item(m) => Option.Some(&m),
+            Entry.Rule => Option.None,
+        }
+    }
+}
+
+test "a tooltip lands on the pixels GPUI picks at 125 %" {
+    let mut ui = Ui.new(Colors.dark_theme(), 1.0)
+    ui.dpi = 1.25
+    let cases: [(str, f64, f64, f64); 2] = [
+        ("Export results… (Ctrl+Shift+E)", 399.0, 289.0, 250.0),
+        ("Settings (Ctrl+,)", 1690.0, 1632.0, 144.0),
+    ]
+    for (text, from, left, wide) in cases {
+        let tip = Tip {
+            id: "t".to_string(),
+            text: text.to_string(),
+            x: from / 1.25,
+            y: 52.0 / 1.25,
+            width: 24.0,
+            height: 24.0,
+            since: 0,
+            slide: Option.None,
+        }
+        let el = ui.tip_box(&tip, 1440.0, 920.0)
+        let (x, y) = el.position orelse panic("the tooltip has no place")
+        assert_eq(((x + 8.0) * 1.25).round(), left)?
+        assert_eq(((y + 8.0) * 1.25).round(), 97.0)?
+        assert_eq(((el.preferred_width - 16.0) * 1.25).round(), wide)?
+        assert_eq(((el.preferred_height - 16.0) * 1.25).round(), 34.0)?
+    }
+}

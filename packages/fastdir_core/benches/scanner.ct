@@ -1,0 +1,200 @@
+//! Scanner, tree and MFT benchmarks.
+//!
+//! ```text
+//! carrot bench packages/fastdir_core --bench scanner
+//! carrot bench packages/fastdir_core --bench scanner --save-baseline before
+//! carrot bench packages/fastdir_core --bench scanner --baseline before
+//! ```
+//!
+//! The on-disk tree is generated once from a fixed seed in
+//! `fastdir-bench-tree` below the temporary folder (or in the folder that
+//! `FASTDIR_BENCH_TREE` names) and reused between runs; delete the folder to
+//! regenerate it. Runs are warm-cache: see the README for cold-cache runs.
+
+use std.env
+use std.fs
+use std.io
+use std.mem
+use std.path
+
+use fastdir_core.mft
+use fastdir_core.model.{Arena, DirBuilder, Subtree, Tree}
+use fastdir_core.scanner.{Progress, ScanOptions, default_thread_count, scan}
+
+priv const FILES: usize = 200000
+priv const DIRS: usize = 20000
+
+/// What the marker file of a complete tree says. The first number is the
+/// generator's version: bump it when the generator changes.
+priv const COMPLETE: str = "1 200000 20000"
+
+priv struct Rng {
+    state: u64,
+}
+
+Rng {
+    priv fn next(&mut self): u64 {
+        // xorshift64*
+        self.state ^= self.state >> 12
+        self.state ^= self.state << 25
+        self.state ^= self.state >> 27
+        self.state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    priv fn below(&mut self, n: usize): usize {
+        (self.next() % (n as u64)) as usize
+    }
+}
+
+/// Directory layout: entry `i - 1` is the parent of dir `i` (dir 0 is the
+/// root). Most parents are recent dirs (deep chains), some are random (fan-out).
+priv fn layout(rng: &mut Rng): List<usize> {
+    let mut parents: List<usize> = .with_capacity(DIRS)
+    for i in 1..DIRS {
+        if rng.below(3) == 0 {
+            parents.push(rng.below(i))
+        } else {
+            parents.push(i - 1 - rng.below(if i < 8 { i } else { 8 }))
+        }
+    }
+    parents
+}
+
+/// Every 10th directory is `cache_N`, so an exclusion has work to do.
+priv fn dir_name(i: usize): String {
+    if i % 10 == 0 {
+        format("cache_{}", i)
+    } else {
+        format("dir_{}", i)
+    }
+}
+
+/// Where the on-disk tree lies: `FASTDIR_BENCH_TREE`, else `fastdir-bench-tree`
+/// in the system's temporary folder, where `carrot bench` puts its programs.
+priv fn tree_dir(): path.Path {
+    if let Option.Some(dir) = env.get("FASTDIR_BENCH_TREE") {
+        return path.Path.new(dir)
+    }
+    let program = path.Path.new(env.current_exe().unwrap())
+    let temp = program.parent().and_then(|p: path.Path| p.parent()) orelse path.Path.new(".")
+    temp.join("fastdir-bench-tree")
+}
+
+priv fn bench_root(): path.Path {
+    let root = tree_dir()
+    let marker = root.join(".complete")
+    if let Result.Ok(text) = io.read_to_string(marker.as_str()) {
+        if text.as_str() == COMPLETE {
+            return root
+        }
+    }
+    let _ = fs.remove_dir_all(root.as_str())
+    eprintln("generating benchmark tree in {root} ...")
+    let mut rng = Rng { state: 0x00C0_FFEE_D1CE_5EED }
+    let parents = layout(&mut rng)
+    let mut paths: List<path.Path> = .with_capacity(DIRS)
+    paths.push(root.clone())
+    for (i, p) in parents.iter().enumerate() {
+        let dir = paths[p].join(dir_name(i + 1))
+        fs.create_dir_all(dir.as_str()).unwrap()
+        paths.push(dir)
+    }
+    // A few huge dirs take 30% of the files, the rest is spread out.
+    let payload = "x".repeat(4096)
+    let extensions = ["txt", "rs", "png", "dll", "log"]
+    for f in 0..FILES {
+        let d = if f % 10 < 3 { rng.below(4) } else { rng.below(DIRS) }
+        let len = if rng.below(50) == 0 { 4096 as usize } else { rng.below(1024) }
+        let ext = extensions[rng.below(5)]
+        let file = paths[d].join(format("file_{}.{}", f, ext))
+        fs.write(file.as_str(), payload.as_bytes()[0..len]).unwrap()
+    }
+    fs.write(marker.as_str(), COMPLETE.as_bytes()).unwrap()
+    root
+}
+
+priv fn run_scan(options: &ScanOptions) {
+    let result = scan(bench_root(), Shared.new(Progress.new()), options)
+    assert(result.tree.root().files > 0, "the benchmark scan found no files")
+    let _ = black_box(result)
+}
+
+bench "scan default" {
+    run_scan(&ScanOptions.new())
+}
+
+bench "scan exclusions" {
+    let mut options = ScanOptions.new()
+    options.excluded_globs.push("cache_*".to_string())
+    options.excluded_globs.push("*.log".to_string())
+    run_scan(&options)
+}
+
+bench "scan 1 thread" {
+    let mut options = ScanOptions.new()
+    options.threads = Option.Some(1)
+    run_scan(&options)
+}
+
+bench "scan all threads" {
+    let mut options = ScanOptions.new()
+    options.threads = Option.Some(default_thread_count())
+    run_scan(&options)
+}
+
+priv fn fill(b: &mut DirBuilder, rng: &mut Rng, files: usize) {
+    for f in 0..files {
+        let size = rng.next() % 1000000
+        b.add_file(format("file_{}.dat", f), size, (size + 4095) / 4096 * 4096, 1700000000)
+    }
+}
+
+/// An in-memory tree of `dirs` directories with `per_dir` files each.
+priv fn build_tree(dirs: usize, per_dir: usize): Tree {
+    let mut rng = Rng { state: 42 }
+    let mut arena = Arena.new()
+    let mut top = DirBuilder.new(0)
+    for d in 0..dirs {
+        let mut b = DirBuilder.new(0)
+        fill(&mut b, &mut rng, per_dir)
+        let node = b.commit(&mut arena)
+        top.add_dir(format("dir_{}", d), node)
+    }
+    let root = top.commit(&mut arena)
+    Tree.new(Subtree.new(arena, "root", root), path.Path.new("root"))
+}
+
+bench "tree build arena" {
+    black_box(build_tree(2000, 100))
+}
+
+/// Filling, sorting and totalling a single huge directory.
+bench "tree sort huge dir" {
+    let mut dir = DirBuilder.new(0)
+    let mut rng = Rng { state: 7 }
+    fill(&mut dir, &mut rng, 100000)
+    dir.finish()
+    black_box(dir)
+}
+
+/// The image the MFT bench parses, made on its first run and kept.
+priv static mut MFT_IMAGE: usize = 0
+
+priv fn mft_image(): List<u8> {
+    unsafe {
+        if MFT_IMAGE == 0 {
+            let kept = mem.ManuallyDrop { value: Heap.new(mft.synthetic_volume(2000, 100)) }
+            MFT_IMAGE = (&*kept.value as CPtr<List<u8>>) as usize
+        }
+        (*(MFT_IMAGE as CPtr<List<u8>>)).clone()
+    }
+}
+
+/// Parsing raw MFT records and building the tree from them (the CPU side of
+/// the MFT scan; reading a real volume needs administrator rights). A copy of
+/// the 200 MB image is part of the time, because parsing changes it.
+bench "mft parse and build" {
+    let tree = mft.synthetic_tree(mft_image(), &ScanOptions.new())
+    assert_eq(tree.root().files as usize, 200000 as usize)
+    black_box(tree)
+}

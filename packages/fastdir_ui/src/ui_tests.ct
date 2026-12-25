@@ -1,0 +1,380 @@
+/// Whole-window tests: a headless FastDir driven with pointer and keyboard input.
+
+priv use std.env
+priv use std.fs
+priv use std.path
+priv use std.sync.RwLock
+priv use std.time
+
+priv use fastdir_core.model.{Arena, DirBuilder, Subtree, Tree}
+priv use fastdir_settings.Settings
+priv use radish.{
+    AccessNode,
+    Accessibility,
+    Driver,
+    DriverOptions,
+    Input,
+    Key,
+    Modifiers,
+    PointerButton,
+    Role,
+    Theme,
+    accessibility,
+    check_accessibility,
+}
+
+priv use app.{FastDir, Msg, act}
+priv use overlay
+
+/// A window with its own empty settings folder: tests run in an empty directory of their own.
+priv fn window(): Driver<FastDir, Msg> {
+    let here = env.current_dir().unwrap()
+    env.set("APPDATA", "{here}").unwrap()
+    let mut settings = Settings.load()
+    settings.updates.auto_check = false
+    let model = FastDir.new(settings, true)
+    let mut d = Driver<FastDir, Msg>.with_options(model, 1440.0, 920.0, DriverOptions.native(1.0, Theme.dark()))
+    d.program.model.window_changed(1440.0, 920.0, 1.0, false)
+    d
+}
+
+priv fn send(d: &mut Driver<FastDir, Msg>, msg: Msg) {
+    d.program.send(msg)
+    d.advance(1)
+}
+
+/// Paint once: lists learn the height they have from their painter.
+priv fn show(d: &mut Driver<FastDir, Msg>) {
+    d.advance(16)
+    let _ = d.host_frame(Option.None)
+    d.advance(16)
+    let _ = d.host_frame(Option.None)
+}
+
+/// A window with a finished scan of a small folder tree.
+priv fn scanned(): Driver<FastDir, Msg> {
+    let here = env.current_dir().unwrap()
+    for folder in ["big", "small", "empty"] {
+        fs.create_dir_all("{here}/data/{folder}").unwrap()
+    }
+    let count: usize = 60
+    for i in 0..count {
+        fs.write("{here}/data/big/file{i:02}.txt", "x".repeat(5000 - i * 10).as_bytes()).unwrap()
+    }
+    fs.write("{here}/data/small/one.log", "small".as_bytes()).unwrap()
+    let mut d = window()
+    d.program.model.settings.scan.use_mft = false
+    let root = "{here}\\data"
+    send(&mut d, act(|app: &mut FastDir| app.start_scan(root)))
+    for _ in 0..500 {
+        if d.program.model.is_ready() {
+            break
+        }
+        time.sleep(time.Duration.from_millis(10))
+        d.advance(10)
+    }
+    assert(d.program.model.is_ready())
+    show(&mut d)
+    d
+}
+
+/// Let the map finish drawing on its thread, so nothing outlives the test.
+priv fn finish(d: &mut Driver<FastDir, Msg>) {
+    // Drawings a newer one replaced take a moment to notice, longer on a busy computer.
+    let mut quiet = 0
+    for _ in 0..500 {
+        time.sleep(time.Duration.from_millis(60))
+        d.advance(60)
+        quiet = if d.program.model.map.pending.is_none() { quiet + 1 } else { 0 }
+        if quiet == 5 {
+            break
+        }
+    }
+}
+
+/// Keys more than one visible element has: focus and pointer state follow keys, so they must differ.
+priv fn repeated_keys(d: &Driver<FastDir, Msg>): List<String> {
+    let mut seen = Set<String>.new()
+    let mut twice = List<String>.new()
+    for node in d.program.tree.nodes.iter() {
+        let key = node.element.key_name.clone()
+        if !key.is_empty() && !seen.insert(key.clone()) {
+            twice.push(key)
+        }
+    }
+    twice
+}
+
+test "the close button of a notice closes it" {
+    let mut d = window()
+    // The card slides in by the real clock, so on a busy machine it would move between two steps.
+    d.program.model.reduce_motion = true
+    send(&mut d, act(|app: &mut FastDir| app.notify_info("Title", "Text")))
+    d.advance(400)
+    let id = d.program.model.notices[0].id
+    assert(d.find_key("notice-close-{id}").is_none(), "the button shows without the pointer")?
+    assert(d.hover("notice-{id}"))?
+    // From the card onto its button, which must not hide the button.
+    assert(d.hover("notice-close-{id}"))?
+    assert(d.click("notice-close-{id}"))?
+    assert(d.program.model.notices[0].gone.is_some())?
+    d.advance(300)
+    assert(d.program.model.notices.is_empty())?
+}
+
+test "a notice with a button stays, and the button closes it" {
+    let mut d = window()
+    send(
+        &mut d,
+        act(|app: &mut FastDir| {
+            app.notify_with(
+                overlay.Tone.Info,
+                "Title",
+                "Text",
+                "Do it".to_string(),
+                act(|app: &mut FastDir| app.announce("done")),
+            )
+        }),
+    )
+    assert(d.program.model.notices[0].ends.is_none())?
+    d.advance(60000)
+    assert_eq(d.program.model.notices.len(), 1)?
+    let id = d.program.model.notices[0].id
+    assert(d.click("notice-action-{id}"))?
+    assert_eq(d.program.model.announcement.as_str(), "done")?
+    d.advance(300)
+    assert(d.program.model.notices.is_empty())?
+}
+
+test "the search field keeps the focus while the list is filtered" {
+    let mut d = scanned()
+    send(&mut d, act(|app: &mut FastDir| app.focus_search()))
+    assert_eq(d.focused_key(), Option.Some("search"))?
+    for ch in ["o", "n", "e"] {
+        let _ = d.type_text(ch)
+        d.advance(400)
+        assert_eq(d.focused_key(), Option.Some("search"))?
+    }
+    assert_eq(d.program.model.ui.field_text("search"), String.from("one"))?
+    // The root, the folder and the file that matches.
+    assert_eq(d.program.model.rows.len(), 3)?
+    finish(&mut d)
+}
+
+test "renaming focuses its field with the name selected and renames on Enter" {
+    let mut d = scanned()
+    let _ = d.press(Key.Down, Modifiers.none())
+    let _ = d.press(Key.Down, Modifiers.none())
+    let _ = d.press(Key.F2, Modifiers.none())
+    d.advance(400)
+    assert_eq(d.program.model.dialogs.len(), 1)?
+    assert_eq(d.focused_key(), Option.Some("rename-name"))?
+    let old = d.program.model.ui.field_text("rename-name")
+    let _ = d.type_text("renamed")
+    assert_eq(d.program.model.ui.field_text("rename-name"), String.from("renamed"))?
+    let _ = d.press(Key.Enter, Modifiers.none())
+    d.advance(400)
+    assert(d.program.model.dialogs.is_empty())?
+    assert(fs.exists("data/renamed"))?
+    assert(!fs.exists("data/{old}"))?
+    finish(&mut d)
+}
+
+test "no two controls share a key" {
+    let mut d = scanned()
+    assert_eq(repeated_keys(&d), List<String>.new())?
+    send(&mut d, act(|app: &mut FastDir| app.open_settings()))
+    d.advance(400)
+    show(&mut d)
+    assert_eq(repeated_keys(&d), List<String>.new())?
+    send(&mut d, act(|app: &mut FastDir| app.close_dialog()))
+    d.advance(400)
+    send(&mut d, act(|app: &mut FastDir| app.open_filters()))
+    d.advance(400)
+    show(&mut d)
+    assert_eq(repeated_keys(&d), List<String>.new())?
+    finish(&mut d)
+}
+
+test "a tooltip waits, stays while crossing and goes after the grace time" {
+    let mut d = window()
+    assert(d.hover("settings"))?
+    d.advance(450)
+    assert(d.find_key("tooltip").is_none())?
+    d.advance(100)
+    assert(d.find_key("tooltip").is_some())?
+    assert(d.hover("more"))?
+    d.advance(1)
+    assert(d.find_key("tooltip").is_some())?
+    let _ = d.input(Input.Leave)
+    d.advance(250)
+    assert(d.find_key("tooltip").is_some())?
+    d.advance(100)
+    assert(d.find_key("tooltip").is_none())?
+    // Pressing a control hides its tooltip.
+    assert(d.hover("theme"))?
+    d.advance(600)
+    assert(d.find_key("tooltip").is_some())?
+    assert(d.click("theme"))?
+    assert(d.find_key("tooltip").is_none())?
+}
+
+test "the panels keep their proportions when the window changes size" {
+    let mut d = scanned()
+    let before = d.program.model.lists_height(d.program.model.results_room()) / d.program.model.results_room()
+    let ext = d.program.model.ext_width(1440.0) / 1440.0
+    d.resize(1800.0, 1150.0, 1.0)
+    send(&mut d, act(|app: &mut FastDir| app.window_changed(1800.0, 1150.0, 1.0, false)))
+    let after = d.program.model.lists_height(d.program.model.results_room()) / d.program.model.results_room()
+    assert((before - after).abs() < 0.002)?
+    assert((ext - d.program.model.ext_width(1800.0) / 1800.0).abs() < 0.002)?
+    finish(&mut d)
+}
+
+test "the wheel scrolls the settings" {
+    let mut d = window()
+    send(&mut d, act(|app: &mut FastDir| app.open_settings()))
+    d.advance(400)
+    show(&mut d)
+    let _ = d.scroll("settings-scroll", 0.0, 3.0)
+    show(&mut d)
+    assert(d.program.model.ui.scroller("settings-scroll").offset > 0.0)?
+}
+
+test "the list of unreadable folders shows its rows and scrolls" {
+    let mut d = window()
+    let mut arena = Arena.new()
+    let mut root = DirBuilder.new(0)
+    for i in 0..40 {
+        let mut denied = DirBuilder.new(0)
+        denied.set_error()
+        root.add_dir("denied{i:02}", denied.commit(&mut arena))
+    }
+    let node = root.commit(&mut arena)
+    let tree = Tree.new(Subtree.new(arena, "r", node), path.Path.new("C:/r"))
+    d.program.model.tree = Option.Some(Shared.new(RwLock.new(tree)))
+    send(&mut d, act(|app: &mut FastDir| app.show_unreadable()))
+    d.advance(400)
+    show(&mut d)
+    assert_eq(d.program.model.dialogs.len(), 1)?
+    let first = d.find_key("unreadable-0") orelse panic("no rows")
+    let row = d.bounds(first).unwrap()
+    assert(row.height >= 15.0 && row.width > 500.0)?
+    assert(d.point(first).is_some())?
+    let last = d.find_key("unreadable-39")
+    assert(last.is_none())?
+    let _ = d.scroll("unreadable-list", 0.0, 1000.0)
+    show(&mut d)
+    let last = d.find_key("unreadable-39") orelse panic("does not scroll")
+    assert(d.point(last).is_some())?
+}
+
+/// Press and release the main button on the element `key`, with `mods` held.
+priv fn click_with(d: &mut Driver<FastDir, Msg>, key: str, mods: Modifiers) {
+    let id = d.find_key(key) orelse panic("no such element")
+    let (x, y) = d.point(id) orelse panic("not visible")
+    let _ = d.input(Input.PointerDown(PointerButton.Primary, x, y, mods))
+    let _ = d.input(Input.PointerUp(PointerButton.Primary, x, y, mods))
+    d.advance(1)
+}
+
+test "Ctrl adds rows to the selection and Shift selects up to the row" {
+    let mut d = scanned()
+    let ctrl = Modifiers { ctrl: true, ..Modifiers.none() }
+    let shift = Modifiers { shift: true, ..Modifiers.none() }
+    click_with(&mut d, "row-1", Modifiers.none())
+    assert_eq(d.program.model.selected, Option.Some(1))?
+    click_with(&mut d, "row-3", ctrl)
+    assert_eq(d.program.model.selection().len(), 2)?
+    click_with(&mut d, "row-3", ctrl)
+    assert_eq(d.program.model.selection().len(), 1)?
+    click_with(&mut d, "row-1", Modifiers.none())
+    click_with(&mut d, "row-3", shift)
+    assert_eq(d.program.model.selection().len(), 3)?
+    finish(&mut d)
+}
+
+test "pointing at the map names the file and Z zooms in and out" {
+    let mut d = scanned()
+    let id = d.find_key("treemap") orelse panic("no map")
+    let (x, y) = d.point(id) orelse panic("not visible")
+    finish(&mut d)
+    let _ = d.input(Input.Move(x, y))
+    d.advance(1)
+    let (_, label) = d.program.model.map.hover.clone() orelse panic("no label")
+    assert(label.contains("file"))?
+    let _ = d.input(Input.Leave)
+    d.advance(1)
+    assert(d.program.model.map.hover.is_none())?
+    assert(d.click("row-1"))?
+    let _ = d.press(Key.Letter('z'), Modifiers.none())
+    d.advance(1)
+    assert_eq(d.program.model.map.zoom.len(), 1)?
+    let _ = d.press(Key.Letter('z'), Modifiers { shift: true, ..Modifiers.none() })
+    d.advance(1)
+    assert(d.program.model.map.zoom.is_empty())?
+    finish(&mut d)
+}
+
+test "a dragged splitter stays under the pointer" {
+    let mut d = scanned()
+    for (key, across) in [("top-split", false), ("main-split", true)] {
+        let id = d.find_key(key) orelse panic("no splitter")
+        let (x, y) = d.point(id) orelse panic("not visible")
+        let _ = d.input(Input.PointerDown(PointerButton.Primary, x, y, Modifiers.none()))
+        // Several moves arrive before the next frame.
+        for step in 1..5 {
+            let by = step as f64 * 10.0
+            let _ = d.input(if across { Input.Move(x, y - by) } else { Input.Move(x - by, y) })
+        }
+        d.advance(1)
+        let id = d.find_key(key) orelse panic("no splitter")
+        let (nx, ny) = d.point(id) orelse panic("not visible")
+        let moved = if across { y - ny } else { x - nx }
+        assert((moved - 40.0).abs() < 1.5)?
+    }
+    finish(&mut d)
+}
+
+/// What a screen reader finds under the name.
+priv fn heard(tree: &Accessibility, name: str): Option<AccessNode> {
+    for node in tree.nodes.iter() {
+        if node.name.starts_with(name) {
+            return Option.Some(node.clone())
+        }
+    }
+    Option.None
+}
+
+/// The key of the first focusable control without a name.
+priv fn unnamed(d: &Driver<FastDir, Msg>): String {
+    match check_accessibility(&d.program.tree) {
+        Result.Ok(_) => String.new(),
+        Result.Err(missing) => "{missing.kind:?} {missing.key}",
+    }
+}
+
+test "screen readers hear the role and the state of the controls" {
+    let mut d = scanned()
+    assert_eq(unnamed(&d).as_str(), "")?
+    let said = accessibility(&d.program.tree)
+    let folder = heard(&said, "big, ").unwrap()
+    assert_eq(folder.role, Role.TreeItem)?
+    assert_eq(folder.level, Option.Some(2 as usize))?
+    assert_eq(folder.expanded, Option.Some(false))?
+    assert_eq(folder.selected, Option.Some(false))?
+    assert_eq(heard(&said, d.program.model.tr("list.tree_tab")).unwrap().role, Role.Tab)?
+    assert_eq(heard(&said, d.program.model.tr("a11y.treemap")).unwrap().role, Role.Group)?
+    let settings = heard(&said, d.program.model.mod_tip("tb.settings_tip")).unwrap()
+    assert_eq(settings.role, Role.Button)?
+    assert(settings.can_activate)?
+    send(&mut d, act(|app: &mut FastDir| app.open_settings()))
+    show(&mut d)
+    assert_eq(unnamed(&d).as_str(), "")?
+    let said = accessibility(&d.program.tree)
+    let shading = heard(&said, d.program.model.tr("set.tree.cushion")).unwrap()
+    assert(said.nodes.iter().any(|n: &AccessNode|: bool { n.role == Role.Switch && n.checked == Option.Some(true) }))?
+    assert(said.nodes.iter().any(|n: &AccessNode|: bool { n.role == Role.Dialog }))?
+    assert(!shading.name.is_empty())?
+    finish(&mut d)
+}

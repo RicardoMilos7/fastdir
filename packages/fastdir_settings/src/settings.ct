@@ -1,0 +1,2878 @@
+// Persisted FastDir config (`%APPDATA%\FastDir\config.toml` on Windows,
+// `$XDG_CONFIG_HOME/FastDir/config.toml` or `~/.config/FastDir/config.toml` elsewhere).
+//
+// Ported 1:1 from `crates/fastdir-settings/src/settings.rs`.
+// Uses `toml.parse` -> `toml.Value` and `toml.render` for resilient loading with
+// defaults and legacy migrations (missing keys and older flat `config.toml` or
+// `settings.json` files always load cleanly).
+
+use std.env
+use std.fs
+use std.io
+use std.path.Path
+
+use fastdir_locale
+use fastdir_locale.{io_text}
+use json
+use toml
+
+// ----- Enums -----------------------------------------------------------------
+
+/// Which theme the user picked.
+enum ThemePreference : Copy, Clone, Eq, Debug {
+    /// Follow the Windows light / dark setting.
+    System,
+    Light,
+    Dark,
+}
+
+ThemePreference {
+    fn default(): ThemePreference {
+        ThemePreference.System
+    }
+
+    fn as_str(&self): str {
+        match *self {
+            ThemePreference.System => "system",
+            ThemePreference.Light => "light",
+            ThemePreference.Dark => "dark",
+        }
+    }
+
+    fn from_str(s: str): Result<ThemePreference, String> {
+        match s {
+            "system" => Result.Ok(ThemePreference.System),
+            "light" => Result.Ok(ThemePreference.Light),
+            "dark" => Result.Ok(ThemePreference.Dark),
+            _ => Result.Err("unknown theme preference: {s}"),
+        }
+    }
+}
+
+/// The column the directory list is sorted by.
+enum SortColumn : Copy, Clone, Eq, Debug {
+    Name,
+    Size,
+    Disk,
+    Items,
+    Files,
+    Dirs,
+    Modified,
+    Owner,
+    /// Size change against a saved scan (comparison view only).
+    Delta,
+    /// Change status (comparison view only).
+    Status,
+}
+
+SortColumn {
+    fn default(): SortColumn {
+        SortColumn.Size
+    }
+
+    fn as_str(&self): str {
+        match *self {
+            SortColumn.Name => "name",
+            SortColumn.Size => "size",
+            SortColumn.Disk => "disk",
+            SortColumn.Items => "items",
+            SortColumn.Files => "files",
+            SortColumn.Dirs => "dirs",
+            SortColumn.Modified => "modified",
+            SortColumn.Owner => "owner",
+            SortColumn.Delta => "delta",
+            SortColumn.Status => "status",
+        }
+    }
+
+    fn from_str(s: str): Result<SortColumn, String> {
+        match s {
+            "name" => Result.Ok(SortColumn.Name),
+            "size" => Result.Ok(SortColumn.Size),
+            "disk" => Result.Ok(SortColumn.Disk),
+            "items" => Result.Ok(SortColumn.Items),
+            "files" => Result.Ok(SortColumn.Files),
+            "dirs" => Result.Ok(SortColumn.Dirs),
+            "modified" => Result.Ok(SortColumn.Modified),
+            "owner" => Result.Ok(SortColumn.Owner),
+            "delta" => Result.Ok(SortColumn.Delta),
+            "status" => Result.Ok(SortColumn.Status),
+            _ => Result.Err("unknown sort column: {s}"),
+        }
+    }
+}
+
+/// How folder sizes are displayed in the list, the status bar and tooltips.
+enum SizeUnit : Copy, Clone, Eq, Debug {
+    /// 1024-based (the Windows convention).
+    Binary,
+    /// 1000-based (SI, like macOS and drive manufacturers).
+    Decimal,
+}
+
+SizeUnit {
+    fn default(): SizeUnit {
+        SizeUnit.Binary
+    }
+
+    fn as_str(&self): str {
+        match *self {
+            SizeUnit.Binary => "binary",
+            SizeUnit.Decimal => "decimal",
+        }
+    }
+
+    fn from_str(s: str): Result<SizeUnit, String> {
+        match s {
+            "binary" => Result.Ok(SizeUnit.Binary),
+            "decimal" => Result.Ok(SizeUnit.Decimal),
+            _ => Result.Err("unknown size unit: {s}"),
+        }
+    }
+}
+
+/// What the subtree `%` column is relative to.
+enum PercentBase : Copy, Clone, Eq, Debug {
+    /// The parent folder (WinDirStat style).
+    Parent,
+    /// The whole scan root.
+    Total,
+}
+
+PercentBase {
+    fn default(): PercentBase {
+        PercentBase.Parent
+    }
+
+    fn as_str(&self): str {
+        match *self {
+            PercentBase.Parent => "parent",
+            PercentBase.Total => "total",
+        }
+    }
+
+    fn from_str(s: str): Result<PercentBase, String> {
+        match s {
+            "parent" => Result.Ok(PercentBase.Parent),
+            "total" => Result.Ok(PercentBase.Total),
+            _ => Result.Err("unknown percent base: {s}"),
+        }
+    }
+}
+
+/// Absolute timestamps vs. relative ones (`3 days ago`).
+enum DateFormat : Copy, Clone, Eq, Debug {
+    Absolute,
+    Relative,
+}
+
+DateFormat {
+    fn default(): DateFormat {
+        DateFormat.Absolute
+    }
+
+    fn as_str(&self): str {
+        match *self {
+            DateFormat.Absolute => "absolute",
+            DateFormat.Relative => "relative",
+        }
+    }
+
+    fn from_str(s: str): Result<DateFormat, String> {
+        match s {
+            "absolute" => Result.Ok(DateFormat.Absolute),
+            "relative" => Result.Ok(DateFormat.Relative),
+            _ => Result.Err("unknown date format: {s}"),
+        }
+    }
+}
+
+/// Which treemap palette maps extension ranks to colours.
+enum TreemapPalette : Copy, Clone, Eq, Debug {
+    /// WinDirStat-style rainbow.
+    Default,
+    /// Friendlier to red-green colour blindness.
+    ColorBlind,
+    /// Greyscale ramp.
+    Mono,
+}
+
+TreemapPalette {
+    fn default(): TreemapPalette {
+        TreemapPalette.Default
+    }
+
+    fn as_str(&self): str {
+        match *self {
+            TreemapPalette.Default => "default",
+            TreemapPalette.ColorBlind => "colorblind",
+            TreemapPalette.Mono => "mono",
+        }
+    }
+
+    fn from_str(s: str): Result<TreemapPalette, String> {
+        match s {
+            "default" => Result.Ok(TreemapPalette.Default),
+            "colorblind" => Result.Ok(TreemapPalette.ColorBlind),
+            "mono" => Result.Ok(TreemapPalette.Mono),
+            _ => Result.Err("unknown treemap palette: {s}"),
+        }
+    }
+}
+
+/// Which picture the map panel draws.
+enum TreemapLayout : Copy, Clone, Eq, Debug {
+    /// Squarified cushion treemap.
+    Treemap,
+    /// Radial sunburst: the folder in the middle, one ring per level.
+    Sunburst,
+}
+
+TreemapLayout {
+    fn default(): TreemapLayout {
+        TreemapLayout.Treemap
+    }
+
+    fn as_str(&self): str {
+        match *self {
+            TreemapLayout.Treemap => "treemap",
+            TreemapLayout.Sunburst => "sunburst",
+        }
+    }
+
+    fn from_str(s: str): Result<TreemapLayout, String> {
+        match s {
+            "treemap" => Result.Ok(TreemapLayout.Treemap),
+            "sunburst" => Result.Ok(TreemapLayout.Sunburst),
+            _ => Result.Err("unknown treemap layout: {s}"),
+        }
+    }
+}
+
+/// What decides a treemap leaf's colour.
+enum TreemapColorMode : Copy, Clone, Eq, Debug {
+    /// Colour by file extension (the extension list is the legend).
+    Extension,
+    /// Colour by age: new files are warm, old files are cold.
+    Age,
+    /// Colour by file-type category (video, images, archives, ...).
+    Category,
+    /// Colour by size change against a saved scan (green shrank, red grew).
+    Change,
+}
+
+TreemapColorMode {
+    fn default(): TreemapColorMode {
+        TreemapColorMode.Extension
+    }
+
+    fn as_str(&self): str {
+        match *self {
+            TreemapColorMode.Extension => "extension",
+            TreemapColorMode.Age => "age",
+            TreemapColorMode.Category => "category",
+            TreemapColorMode.Change => "change",
+        }
+    }
+
+    fn from_str(s: str): Result<TreemapColorMode, String> {
+        match s {
+            "extension" => Result.Ok(TreemapColorMode.Extension),
+            "age" => Result.Ok(TreemapColorMode.Age),
+            "category" => Result.Ok(TreemapColorMode.Category),
+            "change" => Result.Ok(TreemapColorMode.Change),
+            _ => Result.Err("unknown treemap color mode: {s}"),
+        }
+    }
+}
+
+/// How the extension panel groups its rows.
+enum ExtGrouping : Copy, Clone, Eq, Debug {
+    /// One row per extension.
+    Extension,
+    /// Expandable category rows, each listing its extensions.
+    Category,
+    /// Per-user totals (only offered when the scan collected owners).
+    Owner,
+}
+
+ExtGrouping {
+    fn default(): ExtGrouping {
+        ExtGrouping.Extension
+    }
+
+    fn as_str(&self): str {
+        match *self {
+            ExtGrouping.Extension => "extension",
+            ExtGrouping.Category => "category",
+            ExtGrouping.Owner => "owner",
+        }
+    }
+
+    fn from_str(s: str): Result<ExtGrouping, String> {
+        match s {
+            "extension" => Result.Ok(ExtGrouping.Extension),
+            "category" => Result.Ok(ExtGrouping.Category),
+            "owner" => Result.Ok(ExtGrouping.Owner),
+            _ => Result.Err("unknown extension grouping: {s}"),
+        }
+    }
+}
+
+/// What the Delete key does (Shift+Delete always does the other).
+enum DeleteAction : Copy, Clone, Eq, Debug {
+    /// Move to the Recycle Bin.
+    Recycle,
+    /// Delete permanently.
+    Permanent,
+}
+
+DeleteAction {
+    fn default(): DeleteAction {
+        DeleteAction.Recycle
+    }
+
+    fn as_str(&self): str {
+        match *self {
+            DeleteAction.Recycle => "recycle",
+            DeleteAction.Permanent => "permanent",
+        }
+    }
+
+    fn from_str(s: str): Result<DeleteAction, String> {
+        match s {
+            "recycle" => Result.Ok(DeleteAction.Recycle),
+            "permanent" => Result.Ok(DeleteAction.Permanent),
+            _ => Result.Err("unknown delete action: {s}"),
+        }
+    }
+}
+
+/// What FastDir shows on startup (a path argument always wins).
+enum StartupMode : Copy, Clone, Eq, Debug {
+    /// The drive overview.
+    Drives,
+    /// Re-scan the last scanned path.
+    Last,
+    /// A blank home screen with just a "Scan a folder" button.
+    Empty,
+}
+
+StartupMode {
+    fn default(): StartupMode {
+        StartupMode.Drives
+    }
+
+    fn as_str(&self): str {
+        match *self {
+            StartupMode.Drives => "drives",
+            StartupMode.Last => "last",
+            StartupMode.Empty => "empty",
+        }
+    }
+
+    fn from_str(s: str): Result<StartupMode, String> {
+        match s {
+            "drives" => Result.Ok(StartupMode.Drives),
+            "last" => Result.Ok(StartupMode.Last),
+            "empty" => Result.Ok(StartupMode.Empty),
+            _ => Result.Err("unknown startup mode: {s}"),
+        }
+    }
+}
+
+/// Which releases the update check looks at.
+enum UpdateChannel : Copy, Clone, Eq, Debug {
+    /// Finished releases only.
+    Stable,
+    /// Also offer pre-releases.
+    Prerelease,
+}
+
+UpdateChannel {
+    fn default(): UpdateChannel {
+        UpdateChannel.Stable
+    }
+
+    fn as_str(&self): str {
+        match *self {
+            UpdateChannel.Stable => "stable",
+            UpdateChannel.Prerelease => "prerelease",
+        }
+    }
+
+    fn from_str(s: str): Result<UpdateChannel, String> {
+        match s {
+            "stable" => Result.Ok(UpdateChannel.Stable),
+            "prerelease" => Result.Ok(UpdateChannel.Prerelease),
+            _ => Result.Err("unknown update channel: {s}"),
+        }
+    }
+}
+
+/// How often the automatic update check runs.
+enum UpdateFrequency : Copy, Clone, Eq, Debug {
+    /// On every launch.
+    Start,
+    /// At most once a day.
+    Daily,
+    /// At most once a week.
+    Weekly,
+}
+
+UpdateFrequency {
+    fn default(): UpdateFrequency {
+        UpdateFrequency.Start
+    }
+
+    fn as_str(&self): str {
+        match *self {
+            UpdateFrequency.Start => "start",
+            UpdateFrequency.Daily => "daily",
+            UpdateFrequency.Weekly => "weekly",
+        }
+    }
+
+    fn from_str(s: str): Result<UpdateFrequency, String> {
+        match s {
+            "start" => Result.Ok(UpdateFrequency.Start),
+            "daily" => Result.Ok(UpdateFrequency.Daily),
+            "weekly" => Result.Ok(UpdateFrequency.Weekly),
+            _ => Result.Err("unknown update frequency: {s}"),
+        }
+    }
+}
+
+/// What a context-menu action applies to.
+enum ActionAppliesTo : Copy, Clone, Eq, Debug {
+    /// Only folders.
+    Dir,
+    /// Only files.
+    File,
+    /// Both.
+    Both,
+}
+
+ActionAppliesTo {
+    fn default(): ActionAppliesTo {
+        ActionAppliesTo.Both
+    }
+
+    fn as_str(&self): str {
+        match *self {
+            ActionAppliesTo.Dir => "dir",
+            ActionAppliesTo.File => "file",
+            ActionAppliesTo.Both => "both",
+        }
+    }
+
+    fn from_str(s: str): Result<ActionAppliesTo, String> {
+        match s {
+            "dir" => Result.Ok(ActionAppliesTo.Dir),
+            "file" => Result.Ok(ActionAppliesTo.File),
+            "both" => Result.Ok(ActionAppliesTo.Both),
+            _ => Result.Err("unknown applies_to value: {s}"),
+        }
+    }
+}
+
+// ----- Structs ---------------------------------------------------------------
+
+/// One user-defined command in the context menu's *Run* submenu
+/// (`[[actions]]` in `config.toml`).
+///
+/// Placeholders in `command`, `args` and `working_dir`: `{path}`, `{name}`,
+/// `{parent}` and `{ext}`. `name` and `command` are required in practice; an
+/// action missing either is never shown.
+struct ActionDef : Clone, Eq, Debug {
+    /// Label shown in the menu and in confirmations.
+    name: String,
+    /// Program to run. With `shell = false` (the default) it is spawned
+    /// directly; with `shell = true` the whole line goes through
+    /// `cmd /C` / `sh -c`.
+    command: String,
+    /// Arguments, one entry each.
+    args: List<String>,
+    /// Folder to run in; empty means the item (a file's folder for files).
+    working_dir: String,
+    /// Folders, files or both.
+    applies_to: ActionAppliesTo,
+    /// Optional extra condition: a name glob (`*.zip`) or, for folders, a
+    /// file the folder must contain (`Cargo.toml`, `.git`).
+    /// Serialized under the TOML key `match`.
+    match_pattern: Option<String>,
+    /// Ask before running, showing the exact command line.
+    confirm: bool,
+    /// Re-scan the target folder after the command finishes.
+    refresh_after: bool,
+    /// Show stdout / stderr in a dialog afterwards.
+    show_output: bool,
+    /// Run through the platform shell.
+    shell: bool,
+    /// Keyboard shortcut: `1`..`9` binds Ctrl+1..Ctrl+9.
+    shortcut: Option<u8>,
+    /// Disabled actions stay in the config but are not offered in the menu.
+    enabled: bool,
+}
+
+ActionDef {
+    fn default(): ActionDef {
+        ActionDef {
+            name: String.new(),
+            command: String.new(),
+            args: List<String>.new(),
+            working_dir: String.new(),
+            applies_to: ActionAppliesTo.Both,
+            match_pattern: Option.None,
+            confirm: true,
+            refresh_after: false,
+            show_output: false,
+            shell: false,
+            shortcut: Option.None,
+            enabled: true,
+        }
+    }
+
+    /// Ready-made examples for the Settings *Add preset* menu and for fresh
+    /// configs. They start disabled so nothing runs by accident.
+    fn presets(): List<ActionDef> {
+        let mut terminal = ActionDef.default()
+        terminal.name = String.from("Open terminal here")
+        if target.os == target.Os.Windows {
+            terminal.command = String.from("cmd")
+            terminal.args = List.from([
+                String.from("/C"),
+                String.from("start"),
+                String.new(),
+                String.from("cmd"),
+                String.from("/K"),
+                String.from("cd"),
+                String.from("/D"),
+                String.from("{{path}}"),
+            ])
+        } else {
+            terminal.command = String.from("x-terminal-emulator")
+        }
+        terminal.working_dir = String.from("{{path}}")
+        terminal.applies_to = ActionAppliesTo.Dir
+        terminal.enabled = false
+
+        let mut vscode = ActionDef.default()
+        vscode.name = String.from("Open in VS Code")
+        vscode.command = String.from("code")
+        vscode.args = List.from([String.from("{{path}}")])
+        vscode.confirm = false
+        vscode.enabled = false
+
+        let mut cargo_clean = ActionDef.default()
+        cargo_clean.name = String.from("cargo clean")
+        cargo_clean.command = String.from("cargo")
+        cargo_clean.args = List.from([String.from("clean")])
+        cargo_clean.working_dir = String.from("{{path}}")
+        cargo_clean.applies_to = ActionAppliesTo.Dir
+        cargo_clean.match_pattern = Option.Some(String.from("Cargo.toml"))
+        cargo_clean.refresh_after = true
+        cargo_clean.enabled = false
+
+        let mut git_gc = ActionDef.default()
+        git_gc.name = String.from("git gc")
+        git_gc.command = String.from("git")
+        git_gc.args = List.from([String.from("gc")])
+        git_gc.working_dir = String.from("{{path}}")
+        git_gc.applies_to = ActionAppliesTo.Dir
+        git_gc.match_pattern = Option.Some(String.from(".git"))
+        git_gc.refresh_after = true
+        git_gc.enabled = false
+
+        List.from([terminal, vscode, cargo_clean, git_gc])
+    }
+
+    /// Whether the action is complete enough to offer.
+    fn is_usable(&self): bool {
+        self.enabled && !self.name.trim().is_empty() && !self.command.trim().is_empty()
+    }
+}
+
+/// Sort column and direction remembered across launches.
+struct SortSettings : Copy, Clone, Eq, Debug {
+    column: SortColumn,
+    descending: bool,
+}
+
+SortSettings {
+    fn default(): SortSettings {
+        SortSettings {
+            column: SortColumn.Size,
+            descending: true,
+        }
+    }
+}
+
+/// Window position, size and maximized state.
+struct WindowState : Copy, Clone, Eq, Debug {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    maximized: bool,
+}
+
+WindowState {
+    fn default(): WindowState {
+        WindowState {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 920.0,
+            maximized: false,
+        }
+    }
+}
+
+/// Sizes of the resizable panels, in logical pixels.
+struct PanelSizes : Clone, Eq, Debug {
+    /// Top section vs. treemap (vertical split).
+    main: List<f32>,
+    /// Directory list vs. extension list (horizontal split).
+    top: List<f32>,
+}
+
+PanelSizes {
+    fn default(): PanelSizes {
+        PanelSizes {
+            main: List<f32>.new(),
+            top: List<f32>.new(),
+        }
+    }
+}
+
+/// What to scan and how: exclusions, hidden files, junctions, threads.
+struct ScanSettings : Clone, Eq, Debug {
+    /// Folder/file names to skip, matched case-insensitively against each
+    /// entry's name (`*` and `?` wildcards), e.g. `$Recycle.Bin`, `*.tmp`.
+    excluded: List<String>,
+    /// Skip hidden and system entries (dot-files on Unix).
+    skip_hidden_system: bool,
+    /// Descend into junctions / symlinked folders. Off by default: following
+    /// them can double-count files, and loops are only entered once.
+    follow_junctions: bool,
+    /// Descend into mount points on other volumes. Off by default, so a scan
+    /// stays on the volume it started on.
+    cross_volumes: bool,
+    /// Scan threads, or `None` for automatic. A fixed number keeps a slow
+    /// HDD or network share responsive.
+    thread_count: Option<u16>,
+    /// Show finished top-level folders and a treemap preview while scanning.
+    show_partial_results: bool,
+    /// Record the owning account of every entry. Off by default because on
+    /// Windows it needs one extra security query per file.
+    collect_owners: bool,
+    /// Skip the Windows folder (`%SystemRoot%`) when scanning the system
+    /// drive, which makes the scan much faster. Off by default.
+    skip_windows_dir: bool,
+    /// Read the NTFS Master File Table directly instead of walking folders
+    /// (much faster). Needs administrator rights; scans fall back to the
+    /// normal walk when the MFT cannot be read. On by default.
+    use_mft: bool,
+    /// Measure NTFS alternate data streams and show them per folder as an
+    /// `<Alternate streams>` item. Free with the MFT scan, slower with the
+    /// normal walk (every file is opened). Off by default.
+    count_streams: bool,
+}
+
+ScanSettings {
+    fn default(): ScanSettings {
+        ScanSettings {
+            excluded: List<String>.new(),
+            skip_hidden_system: false,
+            follow_junctions: false,
+            cross_volumes: false,
+            thread_count: Option.None,
+            show_partial_results: true,
+            collect_owners: false,
+            skip_windows_dir: false,
+            use_mft: true,
+            count_streams: false,
+        }
+    }
+}
+
+/// How the treemap looks.
+struct TreemapSettings : Clone, Eq, Debug {
+    /// Show `<Free space>` in the treemap (F6, off by default like WinDirStat).
+    show_free_space: bool,
+    /// Show `<Unknown>` in the treemap (F7, off by default like WinDirStat).
+    show_unknown: bool,
+    /// Size treemap cells by allocated (on-disk) bytes instead of logical bytes.
+    disk_size: bool,
+    /// Which palette maps extension ranks to colours.
+    palette: TreemapPalette,
+    /// Colour by extension or by age.
+    color_mode: TreemapColorMode,
+    /// Cushion (pillow) shading, or flat rectangles.
+    cushion: bool,
+    /// Ridge height multiplier for the cushion shading (0.0..=2.0).
+    cushion_strength: f32,
+    /// Leave a 1px gap between cells.
+    borders: bool,
+    /// Stop subdividing below this cell size (device px).
+    min_cell: f32,
+    /// Show the treemap at all (off gives a list-only layout for small
+    /// screens or very large scans).
+    show: bool,
+    /// Draw the tree as a treemap or as a sunburst. Everything else in this
+    /// section applies to both.
+    layout: TreemapLayout,
+}
+
+TreemapSettings {
+    fn default(): TreemapSettings {
+        TreemapSettings {
+            show_free_space: false,
+            show_unknown: false,
+            disk_size: false,
+            palette: TreemapPalette.Default,
+            color_mode: TreemapColorMode.Extension,
+            cushion: true,
+            cushion_strength: 1.0,
+            borders: false,
+            min_cell: 1.0,
+            show: true,
+            layout: TreemapLayout.Treemap,
+        }
+    }
+}
+
+/// Default number of rows in the "Top files" view.
+fn default_top_files_limit(): usize {
+    1000
+}
+
+/// How the directory list looks.
+struct ListSettings : Clone, Eq, Debug {
+    /// Binary (1024-based) vs. decimal (1000-based) size units.
+    size_unit: SizeUnit,
+    /// Subtree `%` relative to the parent folder or the whole scan.
+    percent_base: PercentBase,
+    /// Absolute timestamps vs. relative ones (`3 days ago`).
+    date_format: DateFormat,
+    /// Tint the "Last change" column on the same new-to-old age scale as the
+    /// treemap.
+    age_tint: bool,
+    /// Column and direction for new scans.
+    sort: SortSettings,
+    /// How many files the "Top files" view lists.
+    top_files_limit: usize,
+    /// Visible columns.
+    show_items: bool,
+    show_files: bool,
+    show_folders: bool,
+    show_modified: bool,
+    show_disk: bool,
+    /// Show the Owner column (only meaningful when the scan collected owners).
+    show_owner: bool,
+    /// Hide folders that contain no data (no files and zero size, recursively).
+    hide_empty_folders: bool,
+    /// Whether the extension panel lists extensions or file-type categories.
+    ext_grouping: ExtGrouping,
+}
+
+ListSettings {
+    fn default(): ListSettings {
+        ListSettings {
+            size_unit: SizeUnit.Binary,
+            percent_base: PercentBase.Parent,
+            date_format: DateFormat.Absolute,
+            age_tint: false,
+            sort: SortSettings.default(),
+            top_files_limit: default_top_files_limit(),
+            show_items: true,
+            show_files: true,
+            show_folders: true,
+            show_modified: true,
+            show_disk: true,
+            show_owner: true,
+            hide_empty_folders: false,
+            ext_grouping: ExtGrouping.Extension,
+        }
+    }
+}
+
+/// Confirmations and defaults for file operations.
+struct OpSettings : Clone, Eq, Debug {
+    /// Confirm before moving to the Recycle Bin.
+    confirm_recycle: bool,
+    /// Confirm before deleting permanently.
+    confirm_permanent: bool,
+    /// Confirm before moving files.
+    confirm_move: bool,
+    /// What the Delete key does (Shift+Delete does the other).
+    default_delete: DeleteAction,
+    /// Keep the current cursor and scroll position when a delete finishes
+    /// instead of moving to the deleted item's folder. On by default, since
+    /// staying put after a delete is what most people expect.
+    keep_selection_after_delete: bool,
+    /// Where the last move went, remembered for convenience.
+    last_move_dest: Option<String>,
+}
+
+OpSettings {
+    fn default(): OpSettings {
+        OpSettings {
+            confirm_recycle: true,
+            confirm_permanent: true,
+            confirm_move: true,
+            default_delete: DeleteAction.Recycle,
+            keep_selection_after_delete: true,
+            last_move_dest: Option.None,
+        }
+    }
+}
+
+/// What FastDir shows on startup.
+struct StartupSettings : Clone, Eq, Debug {
+    mode: StartupMode,
+    /// Root of the last scan, remembered for convenience (and re-scanned
+    /// when `mode` is `Last`).
+    last_path: Option<String>,
+}
+
+StartupSettings {
+    fn default(): StartupSettings {
+        StartupSettings {
+            mode: StartupMode.Drives,
+            last_path: Option.None,
+        }
+    }
+}
+
+/// Updater state and preferences.
+struct UpdateSettings : Clone, Eq, Debug {
+    /// Run the update check automatically (gated by `frequency`).
+    auto_check: bool,
+    /// Stable releases only, or pre-releases too.
+    channel: UpdateChannel,
+    /// How often the automatic check runs.
+    frequency: UpdateFrequency,
+    /// Unix timestamp of the last check (any check, manual or automatic).
+    last_check: Option<i64>,
+    /// Version the user chose to skip ("Skip this version").
+    skipped_version: Option<String>,
+    /// Version that ran last, used to show "Updated to vX" after an update.
+    last_run_version: Option<String>,
+}
+
+UpdateSettings {
+    fn default(): UpdateSettings {
+        UpdateSettings {
+            auto_check: true,
+            channel: UpdateChannel.Stable,
+            frequency: UpdateFrequency.Start,
+            last_check: Option.None,
+            skipped_version: Option.None,
+            last_run_version: Option.None,
+        }
+    }
+}
+
+priv fn supported_lang_codes(): [str; 16] {
+    [
+        "en",
+        "ar",
+        "cs",
+        "de",
+        "es",
+        "fr",
+        "it",
+        "ja",
+        "ko",
+        "nl",
+        "pl",
+        "pt",
+        "ru",
+        "tr",
+        "uk",
+        "zh",
+    ]
+}
+
+priv fn match_lang_code(lower: str): Option<str> {
+    let codes = supported_lang_codes()
+    for c in codes {
+        if c == lower {
+            return Option.Some(c)
+        }
+    }
+    let base = match lower.find_str("-") {
+        Option.Some(idx) => lower[0..idx],
+        Option.None => lower,
+    }
+    for c in codes {
+        if c == base {
+            return Option.Some(c)
+        }
+    }
+    Option.None
+}
+
+priv fn is_supported_lang(code: str): bool {
+    let norm = code.to_lowercase().replace("_", "-")
+    match_lang_code(norm.as_str()).is_some()
+}
+
+/// Mirrors `fastdir_locale::system_language()` without modifying `fastdir_locale`
+/// while it is still a stub. Checks `FASTDIR_LANG`, then `LC_ALL`/`LC_MESSAGES`/`LANG`,
+/// falling back to `"en"`.
+priv fn detect_system_language(): str {
+    match env.get("FASTDIR_LANG") {
+        Option.Some(tag) => {
+            let trimmed = tag.trim().to_string()
+            if !trimmed.is_empty() {
+                let norm = trimmed.to_lowercase().replace("_", "-")
+                return match_lang_code(norm.as_str()) orelse "en"
+            }
+        }
+        Option.None => {}
+    }
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        match env.get(var) {
+            Option.Some(tag) => {
+                let trimmed = tag.trim().to_string()
+                if !trimmed.is_empty() {
+                    let norm = trimmed.to_lowercase().replace("_", "-")
+                    return match_lang_code(norm.as_str()) orelse "en"
+                }
+            }
+            Option.None => {}
+        }
+    }
+    "en"
+}
+
+/// The default for a fresh config: the OS display language resolved to a
+/// supported code, with an English fallback.
+priv fn default_language(): String {
+    String.from(fastdir_locale.system_language())
+}
+
+/// Interface language (`[locale] language`).
+struct LocaleSettings : Clone, Eq, Debug {
+    /// Language code (`en`, `es`, ...) or `system` to follow Windows.
+    /// Missing values re-detect the OS language so old files keep working.
+    language: String,
+}
+
+LocaleSettings {
+    fn default(): LocaleSettings {
+        LocaleSettings {
+            language: default_language(),
+        }
+    }
+}
+
+/// Light, dark, or follow Windows; plus the interface scale.
+struct AppearanceSettings : Clone, Eq, Debug {
+    theme: ThemePreference,
+    /// Interface scale factor (1.0 = 100%), separate from Windows DPI.
+    /// Applied to the window's rem size, so text and rem-based layout grow.
+    ui_scale: f32,
+}
+
+AppearanceSettings {
+    fn default(): AppearanceSettings {
+        AppearanceSettings {
+            theme: ThemePreference.System,
+            ui_scale: 1.0,
+        }
+    }
+}
+
+/// Explorer integration and multi-instance behaviour.
+struct IntegrationSettings : Clone, Eq, Debug {
+    /// "Analyze with FastDir" in the Explorer folder/drive context menu
+    /// (Windows only). Adopted from the registry on startup; toggling writes
+    /// the per-user keys, mirroring what the installer creates.
+    context_menu: bool,
+    /// Second launches forward their folder to the open window and exit
+    /// instead of starting a new process. Takes effect on next launch.
+    single_instance: bool,
+}
+
+IntegrationSettings {
+    fn default(): IntegrationSettings {
+        IntegrationSettings {
+            context_menu: true,
+            single_instance: false,
+        }
+    }
+}
+
+/// Saved scan snapshots for the growth-over-time view (`[snapshots]`).
+struct SnapshotSettings : Clone, Eq, Debug {
+    /// Snapshot folder, or `None` for `default_snapshot_dir`.
+    dir: Option<String>,
+    /// Save a snapshot after every completed scan in the GUI. Off by default:
+    /// a whole-drive snapshot can be large.
+    auto_save: bool,
+    /// Keep at most this many snapshots per root (`0` = no limit).
+    keep_count: u32,
+    /// Remove snapshots older than this many days (`0` = no limit).
+    max_age_days: u32,
+}
+
+SnapshotSettings {
+    fn default(): SnapshotSettings {
+        SnapshotSettings {
+            dir: Option.None,
+            auto_save: false,
+            keep_count: 30,
+            max_age_days: 365,
+        }
+    }
+
+    /// The configured folder, falling back to `default_snapshot_dir`.
+    fn effective_dir(&self): Option<String> {
+        match self.dir.clone() {
+            Option.Some(d) => {
+                if !d.is_empty() {
+                    return Option.Some(d)
+                }
+            }
+            Option.None => {}
+        }
+        default_snapshot_dir()
+    }
+}
+
+/// Disabled example actions for fresh configs.
+fn default_actions(): List<ActionDef> {
+    ActionDef.presets()
+}
+
+/// Full persisted application settings.
+struct Settings : Clone, Eq, Debug {
+    scan: ScanSettings,
+    treemap: TreemapSettings,
+    list: ListSettings,
+    ops: OpSettings,
+    startup: StartupSettings,
+    updates: UpdateSettings,
+    appearance: AppearanceSettings,
+    /// Explorer context menu and single-instance behaviour.
+    integration: IntegrationSettings,
+    /// Interface language.
+    locale: LocaleSettings,
+    /// Scan snapshots and their retention.
+    snapshots: SnapshotSettings,
+    /// User overrides for file-type categories (`[categories]`): category id
+    /// (`video`, `images`, ...) to extension names. Overrides both move
+    /// built-in extensions and add new ones.
+    categories: Map<String, List<String>>,
+    /// User-defined context-menu commands (`[[actions]]`).
+    actions: List<ActionDef>,
+    /// Last window geometry, restored on the next launch.
+    window: Option<WindowState>,
+    /// Last divider positions.
+    panels: PanelSizes,
+    /// Kept so very old files still parse; use `list.sort` instead.
+    sort: SortSettings,
+}
+
+// ----- Paths -----------------------------------------------------------------
+
+/// The config file currently in use: `%APPDATA%\FastDir\config.toml` on
+/// Windows, `$XDG_CONFIG_HOME/FastDir/config.toml` (or
+/// `~/.config/FastDir/config.toml`) elsewhere.
+fn config_path(): Option<String> {
+    if target.os == target.Os.Windows {
+        let base = env.get("APPDATA")?
+        if base.is_empty() {
+            return Option.None
+        }
+        let p = Path.new(base.as_str()).join("FastDir").join("config.toml")
+        return Option.Some(String.from(p.as_str()))
+    }
+    match env.get("XDG_CONFIG_HOME") {
+        Option.Some(dir) => {
+            if !dir.is_empty() {
+                let p = Path.new(dir.as_str()).join("FastDir").join("config.toml")
+                return Option.Some(String.from(p.as_str()))
+            }
+        }
+        Option.None => {}
+    }
+    let home = env.get("HOME")?
+    if home.is_empty() {
+        return Option.None
+    }
+    let p = Path.new(home.as_str()).join(".config").join("FastDir").join("config.toml")
+    Option.Some(String.from(p.as_str()))
+}
+
+/// `snapshots` next to the config file (`%APPDATA%\FastDir\snapshots` on
+/// Windows).
+fn default_snapshot_dir(): Option<String> {
+    let cfg = config_path()?
+    let parent = Path.new(cfg.as_str()).parent()?
+    Option.Some(String.from(parent.join("snapshots").as_str()))
+}
+
+/// Where versions before the TOML config stored their updater settings:
+/// `settings.json` next to the given config file.
+priv fn legacy_path_for(cfg_path: str): String {
+    let p = Path.new(cfg_path).with_file_name("settings.json")
+    String.from(p.as_str())
+}
+
+// ----- Legacy migration struct -----------------------------------------------
+
+priv struct LegacySettings {
+    auto_check_updates: bool,
+    skipped_version: Option<String>,
+    last_run_version: Option<String>,
+    show_free_space: bool,
+    show_unknown: bool,
+    treemap_disk_size: bool,
+    show_partial_results: bool,
+    top_files_limit: usize,
+    theme: ThemePreference,
+    sort: SortSettings,
+    window: Option<WindowState>,
+    panels: PanelSizes,
+    last_scan_path: Option<String>,
+}
+
+LegacySettings {
+    fn default(): LegacySettings {
+        LegacySettings {
+            auto_check_updates: true,
+            skipped_version: Option.None,
+            last_run_version: Option.None,
+            show_free_space: false,
+            show_unknown: false,
+            treemap_disk_size: false,
+            show_partial_results: true,
+            top_files_limit: default_top_files_limit(),
+            theme: ThemePreference.System,
+            sort: SortSettings.default(),
+            window: Option.None,
+            panels: PanelSizes.default(),
+            last_scan_path: Option.None,
+        }
+    }
+
+    fn into_settings(self): Settings {
+        let mut s = Settings.default()
+        s.scan.show_partial_results = self.show_partial_results
+        s.treemap.show_free_space = self.show_free_space
+        s.treemap.show_unknown = self.show_unknown
+        s.treemap.disk_size = self.treemap_disk_size
+        s.list.sort = self.sort
+        s.list.top_files_limit = self.top_files_limit
+        s.startup.last_path = self.last_scan_path
+        s.updates.auto_check = self.auto_check_updates
+        s.updates.skipped_version = self.skipped_version
+        s.updates.last_run_version = self.last_run_version
+        s.appearance.theme = self.theme
+        s.window = self.window
+        s.panels = self.panels
+        // Written before the sort lived in `[list]`; keep both in step.
+        s.sort = self.sort
+        s
+    }
+}
+
+// ----- TOML Value helpers (resilient decoding + canonical rendering) ---------
+
+priv fn zero_span(): toml.Span {
+    toml.Span { line: 0, column: 0, start: 0, end: 0 }
+}
+
+priv fn toml_item(v: toml.Value): toml.Item {
+    toml.Item { value: Heap.new(v), span: zero_span() }
+}
+
+priv fn toml_entry(key: str, v: toml.Value): toml.Entry {
+    toml.Entry {
+        key: String.from(key),
+        key_span: zero_span(),
+        item: toml_item(v),
+    }
+}
+
+priv fn push_opt_str(entries: &mut List<toml.Entry>, key: str, opt: &Option<String>) {
+    match *opt {
+        Option.Some(s) => entries.push(toml_entry(key, toml.Value.Str(s.clone()))),
+        Option.None => {}
+    }
+}
+
+priv fn push_opt_i64(entries: &mut List<toml.Entry>, key: str, opt: &Option<i64>) {
+    match *opt {
+        Option.Some(n) => entries.push(toml_entry(key, toml.Value.Int(n))),
+        Option.None => {}
+    }
+}
+
+priv fn push_opt_u16(entries: &mut List<toml.Entry>, key: str, opt: &Option<u16>) {
+    match *opt {
+        Option.Some(n) => entries.push(toml_entry(key, toml.Value.Int(n as i64))),
+        Option.None => {}
+    }
+}
+
+priv fn push_opt_u8(entries: &mut List<toml.Entry>, key: str, opt: &Option<u8>) {
+    match *opt {
+        Option.Some(n) => entries.push(toml_entry(key, toml.Value.Int(n as i64))),
+        Option.None => {}
+    }
+}
+
+priv fn str_array_value(xs: &List<String>): toml.Value {
+    let mut items = List<toml.Item>.new()
+    for x in xs.iter() {
+        items.push(toml_item(toml.Value.Str(x.clone())))
+    }
+    toml.Value.Array(items)
+}
+
+priv fn f32_array_value(xs: &List<f32>): toml.Value {
+    let mut items = List<toml.Item>.new()
+    for x in xs.iter() {
+        items.push(toml_item(toml.Value.Float(x as f64)))
+    }
+    toml.Value.Array(items)
+}
+
+priv fn byte_less(a: str, b: str): bool {
+    let x = a.as_bytes()
+    let y = b.as_bytes()
+    let mut i: usize = 0
+    while i < x.len() && i < y.len() {
+        if x[i] != y[i] {
+            return x[i] < y[i]
+        }
+        i = i + 1
+    }
+    x.len() < y.len()
+}
+
+priv fn encode_sort(s: &SortSettings): toml.Value {
+    let mut entries = List<toml.Entry>.new()
+    entries.push(toml_entry("column", toml.Value.Str(String.from(s.column.as_str()))))
+    entries.push(toml_entry("descending", toml.Value.Bool(s.descending)))
+    toml.Value.Table(entries)
+}
+
+priv fn encode_window(w: &WindowState): toml.Value {
+    let mut entries = List<toml.Entry>.new()
+    entries.push(toml_entry("x", toml.Value.Float(w.x as f64)))
+    entries.push(toml_entry("y", toml.Value.Float(w.y as f64)))
+    entries.push(toml_entry("width", toml.Value.Float(w.width as f64)))
+    entries.push(toml_entry("height", toml.Value.Float(w.height as f64)))
+    entries.push(toml_entry("maximized", toml.Value.Bool(w.maximized)))
+    toml.Value.Table(entries)
+}
+
+priv fn encode_panels(p: &PanelSizes): toml.Value {
+    let mut entries = List<toml.Entry>.new()
+    entries.push(toml_entry("main", f32_array_value(&p.main)))
+    entries.push(toml_entry("top", f32_array_value(&p.top)))
+    toml.Value.Table(entries)
+}
+
+priv fn encode_scan(s: &ScanSettings): toml.Value {
+    let mut entries = List<toml.Entry>.new()
+    entries.push(toml_entry("excluded", str_array_value(&s.excluded)))
+    entries.push(toml_entry("skip_hidden_system", toml.Value.Bool(s.skip_hidden_system)))
+    entries.push(toml_entry("follow_junctions", toml.Value.Bool(s.follow_junctions)))
+    entries.push(toml_entry("cross_volumes", toml.Value.Bool(s.cross_volumes)))
+    push_opt_u16(&mut entries, "thread_count", &s.thread_count)
+    entries.push(toml_entry("show_partial_results", toml.Value.Bool(s.show_partial_results)))
+    entries.push(toml_entry("collect_owners", toml.Value.Bool(s.collect_owners)))
+    entries.push(toml_entry("skip_windows_dir", toml.Value.Bool(s.skip_windows_dir)))
+    entries.push(toml_entry("use_mft", toml.Value.Bool(s.use_mft)))
+    entries.push(toml_entry("count_streams", toml.Value.Bool(s.count_streams)))
+    toml.Value.Table(entries)
+}
+
+priv fn encode_treemap(t: &TreemapSettings): toml.Value {
+    let mut entries = List<toml.Entry>.new()
+    entries.push(toml_entry("show_free_space", toml.Value.Bool(t.show_free_space)))
+    entries.push(toml_entry("show_unknown", toml.Value.Bool(t.show_unknown)))
+    entries.push(toml_entry("disk_size", toml.Value.Bool(t.disk_size)))
+    entries.push(toml_entry("palette", toml.Value.Str(String.from(t.palette.as_str()))))
+    entries.push(toml_entry("color_mode", toml.Value.Str(String.from(t.color_mode.as_str()))))
+    entries.push(toml_entry("cushion", toml.Value.Bool(t.cushion)))
+    entries.push(toml_entry("cushion_strength", toml.Value.Float(t.cushion_strength as f64)))
+    entries.push(toml_entry("borders", toml.Value.Bool(t.borders)))
+    entries.push(toml_entry("min_cell", toml.Value.Float(t.min_cell as f64)))
+    entries.push(toml_entry("show", toml.Value.Bool(t.show)))
+    entries.push(toml_entry("layout", toml.Value.Str(String.from(t.layout.as_str()))))
+    toml.Value.Table(entries)
+}
+
+priv fn encode_list(l: &ListSettings): toml.Value {
+    let mut entries = List<toml.Entry>.new()
+    entries.push(toml_entry("size_unit", toml.Value.Str(String.from(l.size_unit.as_str()))))
+    entries.push(toml_entry("percent_base", toml.Value.Str(String.from(l.percent_base.as_str()))))
+    entries.push(toml_entry("date_format", toml.Value.Str(String.from(l.date_format.as_str()))))
+    entries.push(toml_entry("age_tint", toml.Value.Bool(l.age_tint)))
+    entries.push(toml_entry("sort", encode_sort(&l.sort)))
+    entries.push(toml_entry("top_files_limit", toml.Value.Int(l.top_files_limit as i64)))
+    entries.push(toml_entry("show_items", toml.Value.Bool(l.show_items)))
+    entries.push(toml_entry("show_files", toml.Value.Bool(l.show_files)))
+    entries.push(toml_entry("show_folders", toml.Value.Bool(l.show_folders)))
+    entries.push(toml_entry("show_modified", toml.Value.Bool(l.show_modified)))
+    entries.push(toml_entry("show_disk", toml.Value.Bool(l.show_disk)))
+    entries.push(toml_entry("show_owner", toml.Value.Bool(l.show_owner)))
+    entries.push(toml_entry("hide_empty_folders", toml.Value.Bool(l.hide_empty_folders)))
+    entries.push(toml_entry("ext_grouping", toml.Value.Str(String.from(l.ext_grouping.as_str()))))
+    toml.Value.Table(entries)
+}
+
+priv fn encode_ops(o: &OpSettings): toml.Value {
+    let mut entries = List<toml.Entry>.new()
+    entries.push(toml_entry("confirm_recycle", toml.Value.Bool(o.confirm_recycle)))
+    entries.push(toml_entry("confirm_permanent", toml.Value.Bool(o.confirm_permanent)))
+    entries.push(toml_entry("confirm_move", toml.Value.Bool(o.confirm_move)))
+    entries.push(toml_entry("default_delete", toml.Value.Str(String.from(o.default_delete.as_str()))))
+    entries.push(toml_entry("keep_selection_after_delete", toml.Value.Bool(o.keep_selection_after_delete)))
+    push_opt_str(&mut entries, "last_move_dest", &o.last_move_dest)
+    toml.Value.Table(entries)
+}
+
+priv fn encode_startup(s: &StartupSettings): toml.Value {
+    let mut entries = List<toml.Entry>.new()
+    entries.push(toml_entry("mode", toml.Value.Str(String.from(s.mode.as_str()))))
+    push_opt_str(&mut entries, "last_path", &s.last_path)
+    toml.Value.Table(entries)
+}
+
+priv fn encode_updates(u: &UpdateSettings): toml.Value {
+    let mut entries = List<toml.Entry>.new()
+    entries.push(toml_entry("auto_check", toml.Value.Bool(u.auto_check)))
+    entries.push(toml_entry("channel", toml.Value.Str(String.from(u.channel.as_str()))))
+    entries.push(toml_entry("frequency", toml.Value.Str(String.from(u.frequency.as_str()))))
+    push_opt_i64(&mut entries, "last_check", &u.last_check)
+    push_opt_str(&mut entries, "skipped_version", &u.skipped_version)
+    push_opt_str(&mut entries, "last_run_version", &u.last_run_version)
+    toml.Value.Table(entries)
+}
+
+priv fn encode_appearance(a: &AppearanceSettings): toml.Value {
+    let mut entries = List<toml.Entry>.new()
+    entries.push(toml_entry("theme", toml.Value.Str(String.from(a.theme.as_str()))))
+    entries.push(toml_entry("ui_scale", toml.Value.Float(a.ui_scale as f64)))
+    toml.Value.Table(entries)
+}
+
+priv fn encode_integration(i: &IntegrationSettings): toml.Value {
+    let mut entries = List<toml.Entry>.new()
+    entries.push(toml_entry("context_menu", toml.Value.Bool(i.context_menu)))
+    entries.push(toml_entry("single_instance", toml.Value.Bool(i.single_instance)))
+    toml.Value.Table(entries)
+}
+
+priv fn encode_locale(l: &LocaleSettings): toml.Value {
+    let mut entries = List<toml.Entry>.new()
+    entries.push(toml_entry("language", toml.Value.Str(l.language.clone())))
+    toml.Value.Table(entries)
+}
+
+priv fn encode_snapshots(s: &SnapshotSettings): toml.Value {
+    let mut entries = List<toml.Entry>.new()
+    push_opt_str(&mut entries, "dir", &s.dir)
+    entries.push(toml_entry("auto_save", toml.Value.Bool(s.auto_save)))
+    entries.push(toml_entry("keep_count", toml.Value.Int(s.keep_count as i64)))
+    entries.push(toml_entry("max_age_days", toml.Value.Int(s.max_age_days as i64)))
+    toml.Value.Table(entries)
+}
+
+priv fn encode_categories(cats: &Map<String, List<String>>): toml.Value {
+    let mut keys = List<String>.new()
+    for (k, _) in cats.iter() {
+        keys.push((*k).clone())
+    }
+    keys.sort_by(|a: &String, b: &String|: Ordering {
+        if a.as_str() == b.as_str() {
+            Ordering.Equal
+        } else if byte_less(a.as_str(), b.as_str()) {
+            Ordering.Less
+        } else {
+            Ordering.Greater
+        }
+    })
+    let mut entries = List<toml.Entry>.new()
+    for k in keys.iter() {
+        match cats.get(&k) {
+            Option.Some(exts) => entries.push(toml_entry(k.as_str(), str_array_value(exts))),
+            Option.None => {}
+        }
+    }
+    toml.Value.Table(entries)
+}
+
+priv fn encode_action(a: &ActionDef): toml.Value {
+    let mut entries = List<toml.Entry>.new()
+    entries.push(toml_entry("name", toml.Value.Str(a.name.clone())))
+    entries.push(toml_entry("command", toml.Value.Str(a.command.clone())))
+    entries.push(toml_entry("args", str_array_value(&a.args)))
+    entries.push(toml_entry("working_dir", toml.Value.Str(a.working_dir.clone())))
+    entries.push(toml_entry("applies_to", toml.Value.Str(String.from(a.applies_to.as_str()))))
+    push_opt_str(&mut entries, "match", &a.match_pattern)
+    entries.push(toml_entry("confirm", toml.Value.Bool(a.confirm)))
+    entries.push(toml_entry("refresh_after", toml.Value.Bool(a.refresh_after)))
+    entries.push(toml_entry("show_output", toml.Value.Bool(a.show_output)))
+    entries.push(toml_entry("shell", toml.Value.Bool(a.shell)))
+    push_opt_u8(&mut entries, "shortcut", &a.shortcut)
+    entries.push(toml_entry("enabled", toml.Value.Bool(a.enabled)))
+    toml.Value.Table(entries)
+}
+
+priv fn encode_actions(actions: &List<ActionDef>): toml.Value {
+    let mut items = List<toml.Item>.new()
+    for a in actions.iter() {
+        items.push(toml_item(encode_action(&a)))
+    }
+    toml.Value.Array(items)
+}
+
+/// Serialize `settings` to canonical grouped TOML matching Rust's output.
+fn to_toml_string(settings: &Settings): Result<String, String> {
+    let mut entries = List<toml.Entry>.new()
+    entries.push(toml_entry("scan", encode_scan(&settings.scan)))
+    entries.push(toml_entry("treemap", encode_treemap(&settings.treemap)))
+    entries.push(toml_entry("list", encode_list(&settings.list)))
+    entries.push(toml_entry("ops", encode_ops(&settings.ops)))
+    entries.push(toml_entry("startup", encode_startup(&settings.startup)))
+    entries.push(toml_entry("updates", encode_updates(&settings.updates)))
+    entries.push(toml_entry("appearance", encode_appearance(&settings.appearance)))
+    entries.push(toml_entry("integration", encode_integration(&settings.integration)))
+    entries.push(toml_entry("locale", encode_locale(&settings.locale)))
+    entries.push(toml_entry("snapshots", encode_snapshots(&settings.snapshots)))
+    entries.push(toml_entry("categories", encode_categories(&settings.categories)))
+    entries.push(toml_entry("actions", encode_actions(&settings.actions)))
+    match *&settings.window {
+        Option.Some(w) => entries.push(toml_entry("window", encode_window(&w))),
+        Option.None => {}
+    }
+    entries.push(toml_entry("panels", encode_panels(&settings.panels)))
+    entries.push(toml_entry("sort", encode_sort(&settings.sort)))
+    let root = toml.Value.Table(entries)
+    match toml.render(&root) {
+        Result.Ok(text) => Result.Ok(text),
+        Result.Err(e) => Result.Err("{e}"),
+    }
+}
+
+// ----- Resilient TOML decoding helpers ---------------------------------------
+
+priv fn toml_as_bool(v: &toml.Value, path: str): Result<bool, String> {
+    match *v {
+        toml.Value.Bool(b) => Result.Ok(b),
+        _ => Result.Err("expected a boolean at {path}"),
+    }
+}
+
+priv fn toml_as_string(v: &toml.Value, path: str): Result<String, String> {
+    match *v {
+        toml.Value.Str(s) => Result.Ok(s.clone()),
+        _ => Result.Err("expected a string at {path}"),
+    }
+}
+
+priv fn toml_as_i64(v: &toml.Value, path: str): Result<i64, String> {
+    match *v {
+        toml.Value.Int(n) => Result.Ok(n),
+        _ => Result.Err("expected an integer at {path}"),
+    }
+}
+
+priv fn toml_as_u8(v: &toml.Value, path: str): Result<u8, String> {
+    match *v {
+        toml.Value.Int(n) => {
+            if n < 0 || n > 255 {
+                Result.Err("integer out of range for u8 at {path}")
+            } else {
+                Result.Ok(n as u8)
+            }
+        }
+        _ => Result.Err("expected an integer at {path}"),
+    }
+}
+
+priv fn toml_as_u16(v: &toml.Value, path: str): Result<u16, String> {
+    match *v {
+        toml.Value.Int(n) => {
+            if n < 0 || n > 65535 {
+                Result.Err("integer out of range for u16 at {path}")
+            } else {
+                Result.Ok(n as u16)
+            }
+        }
+        _ => Result.Err("expected an integer at {path}"),
+    }
+}
+
+priv fn toml_as_u32(v: &toml.Value, path: str): Result<u32, String> {
+    match *v {
+        toml.Value.Int(n) => {
+            if n < 0 || n > 4294967295 {
+                Result.Err("integer out of range for u32 at {path}")
+            } else {
+                Result.Ok(n as u32)
+            }
+        }
+        _ => Result.Err("expected an integer at {path}"),
+    }
+}
+
+priv fn toml_as_usize(v: &toml.Value, path: str): Result<usize, String> {
+    match *v {
+        toml.Value.Int(n) => {
+            if n < 0 {
+                Result.Err("integer out of range for usize at {path}")
+            } else {
+                Result.Ok(n as usize)
+            }
+        }
+        _ => Result.Err("expected an integer at {path}"),
+    }
+}
+
+priv fn toml_as_f32(v: &toml.Value, path: str): Result<f32, String> {
+    match *v {
+        toml.Value.Float(f) => Result.Ok(f as f32),
+        _ => Result.Err("expected a float at {path}"),
+    }
+}
+
+priv fn toml_as_str_list(v: &toml.Value, path: str): Result<List<String>, String> {
+    match *v {
+        toml.Value.Array(items) => {
+            let mut out = List<String>.new()
+            let mut i: usize = 0
+            while i < items.len() {
+                let s = toml_as_string(&*items[i].value, "{path}[{i}]")?
+                out.push(s)
+                i = i + 1
+            }
+            Result.Ok(out)
+        }
+        _ => Result.Err("expected an array at {path}"),
+    }
+}
+
+priv fn toml_as_f32_list(v: &toml.Value, path: str): Result<List<f32>, String> {
+    match *v {
+        toml.Value.Array(items) => {
+            let mut out = List<f32>.new()
+            let mut i: usize = 0
+            while i < items.len() {
+                let f = toml_as_f32(&*items[i].value, "{path}[{i}]")?
+                out.push(f)
+                i = i + 1
+            }
+            Result.Ok(out)
+        }
+        _ => Result.Err("expected an array at {path}"),
+    }
+}
+
+priv fn decode_sort(v: &toml.Value, path: str): Result<SortSettings, String> {
+    match *v {
+        toml.Value.Table(entries) => {
+            let mut s = SortSettings.default()
+            for e in entries.iter() {
+                let k = e.key.as_str()
+                let val = &*e.item.value
+                if k == "column" {
+                    let raw = toml_as_string(val, "{path}.column")?
+                    s.column = SortColumn.from_str(raw.as_str())?
+                } else if k == "descending" {
+                    s.descending = toml_as_bool(val, "{path}.descending")?
+                }
+            }
+            Result.Ok(s)
+        }
+        _ => Result.Err("expected a table at {path}"),
+    }
+}
+
+priv fn decode_window(v: &toml.Value, path: str): Result<WindowState, String> {
+    match *v {
+        toml.Value.Table(entries) => {
+            let mut w = WindowState.default()
+            for e in entries.iter() {
+                let k = e.key.as_str()
+                let val = &*e.item.value
+                if k == "x" {
+                    w.x = toml_as_f32(val, "{path}.x")?
+                } else if k == "y" {
+                    w.y = toml_as_f32(val, "{path}.y")?
+                } else if k == "width" {
+                    w.width = toml_as_f32(val, "{path}.width")?
+                } else if k == "height" {
+                    w.height = toml_as_f32(val, "{path}.height")?
+                } else if k == "maximized" {
+                    w.maximized = toml_as_bool(val, "{path}.maximized")?
+                }
+            }
+            Result.Ok(w)
+        }
+        _ => Result.Err("expected a table at {path}"),
+    }
+}
+
+priv fn decode_panels(v: &toml.Value, path: str): Result<PanelSizes, String> {
+    match *v {
+        toml.Value.Table(entries) => {
+            let mut p = PanelSizes.default()
+            for e in entries.iter() {
+                let k = e.key.as_str()
+                let val = &*e.item.value
+                if k == "main" {
+                    p.main = toml_as_f32_list(val, "{path}.main")?
+                } else if k == "top" {
+                    p.top = toml_as_f32_list(val, "{path}.top")?
+                }
+            }
+            Result.Ok(p)
+        }
+        _ => Result.Err("expected a table at {path}"),
+    }
+}
+
+priv fn decode_scan(v: &toml.Value, path: str): Result<ScanSettings, String> {
+    match *v {
+        toml.Value.Table(entries) => {
+            let mut s = ScanSettings.default()
+            for e in entries.iter() {
+                let k = e.key.as_str()
+                let val = &*e.item.value
+                if k == "excluded" {
+                    s.excluded = toml_as_str_list(val, "{path}.excluded")?
+                } else if k == "skip_hidden_system" {
+                    s.skip_hidden_system = toml_as_bool(val, "{path}.skip_hidden_system")?
+                } else if k == "follow_junctions" {
+                    s.follow_junctions = toml_as_bool(val, "{path}.follow_junctions")?
+                } else if k == "cross_volumes" {
+                    s.cross_volumes = toml_as_bool(val, "{path}.cross_volumes")?
+                } else if k == "thread_count" {
+                    s.thread_count = Option.Some(toml_as_u16(val, "{path}.thread_count")?)
+                } else if k == "show_partial_results" {
+                    s.show_partial_results = toml_as_bool(val, "{path}.show_partial_results")?
+                } else if k == "collect_owners" {
+                    s.collect_owners = toml_as_bool(val, "{path}.collect_owners")?
+                } else if k == "skip_windows_dir" {
+                    s.skip_windows_dir = toml_as_bool(val, "{path}.skip_windows_dir")?
+                } else if k == "use_mft" {
+                    s.use_mft = toml_as_bool(val, "{path}.use_mft")?
+                } else if k == "count_streams" {
+                    s.count_streams = toml_as_bool(val, "{path}.count_streams")?
+                }
+            }
+            Result.Ok(s)
+        }
+        _ => Result.Err("expected a table at {path}"),
+    }
+}
+
+priv fn decode_treemap(v: &toml.Value, path: str): Result<TreemapSettings, String> {
+    match *v {
+        toml.Value.Table(entries) => {
+            let mut t = TreemapSettings.default()
+            for e in entries.iter() {
+                let k = e.key.as_str()
+                let val = &*e.item.value
+                if k == "show_free_space" {
+                    t.show_free_space = toml_as_bool(val, "{path}.show_free_space")?
+                } else if k == "show_unknown" {
+                    t.show_unknown = toml_as_bool(val, "{path}.show_unknown")?
+                } else if k == "disk_size" {
+                    t.disk_size = toml_as_bool(val, "{path}.disk_size")?
+                } else if k == "palette" {
+                    let raw = toml_as_string(val, "{path}.palette")?
+                    t.palette = TreemapPalette.from_str(raw.as_str())?
+                } else if k == "color_mode" {
+                    let raw = toml_as_string(val, "{path}.color_mode")?
+                    t.color_mode = TreemapColorMode.from_str(raw.as_str())?
+                } else if k == "cushion" {
+                    t.cushion = toml_as_bool(val, "{path}.cushion")?
+                } else if k == "cushion_strength" {
+                    t.cushion_strength = toml_as_f32(val, "{path}.cushion_strength")?
+                } else if k == "borders" {
+                    t.borders = toml_as_bool(val, "{path}.borders")?
+                } else if k == "min_cell" {
+                    t.min_cell = toml_as_f32(val, "{path}.min_cell")?
+                } else if k == "show" {
+                    t.show = toml_as_bool(val, "{path}.show")?
+                } else if k == "layout" {
+                    let raw = toml_as_string(val, "{path}.layout")?
+                    t.layout = TreemapLayout.from_str(raw.as_str())?
+                }
+            }
+            Result.Ok(t)
+        }
+        _ => Result.Err("expected a table at {path}"),
+    }
+}
+
+priv fn decode_list(v: &toml.Value, path: str): Result<ListSettings, String> {
+    match *v {
+        toml.Value.Table(entries) => {
+            let mut l = ListSettings.default()
+            for e in entries.iter() {
+                let k = e.key.as_str()
+                let val = &*e.item.value
+                if k == "size_unit" {
+                    let raw = toml_as_string(val, "{path}.size_unit")?
+                    l.size_unit = SizeUnit.from_str(raw.as_str())?
+                } else if k == "percent_base" {
+                    let raw = toml_as_string(val, "{path}.percent_base")?
+                    l.percent_base = PercentBase.from_str(raw.as_str())?
+                } else if k == "date_format" {
+                    let raw = toml_as_string(val, "{path}.date_format")?
+                    l.date_format = DateFormat.from_str(raw.as_str())?
+                } else if k == "age_tint" {
+                    l.age_tint = toml_as_bool(val, "{path}.age_tint")?
+                } else if k == "sort" {
+                    l.sort = decode_sort(val, "{path}.sort")?
+                } else if k == "top_files_limit" {
+                    l.top_files_limit = toml_as_usize(val, "{path}.top_files_limit")?
+                } else if k == "show_items" {
+                    l.show_items = toml_as_bool(val, "{path}.show_items")?
+                } else if k == "show_files" {
+                    l.show_files = toml_as_bool(val, "{path}.show_files")?
+                } else if k == "show_folders" {
+                    l.show_folders = toml_as_bool(val, "{path}.show_folders")?
+                } else if k == "show_modified" {
+                    l.show_modified = toml_as_bool(val, "{path}.show_modified")?
+                } else if k == "show_disk" {
+                    l.show_disk = toml_as_bool(val, "{path}.show_disk")?
+                } else if k == "show_owner" {
+                    l.show_owner = toml_as_bool(val, "{path}.show_owner")?
+                } else if k == "hide_empty_folders" {
+                    l.hide_empty_folders = toml_as_bool(val, "{path}.hide_empty_folders")?
+                } else if k == "ext_grouping" {
+                    let raw = toml_as_string(val, "{path}.ext_grouping")?
+                    l.ext_grouping = ExtGrouping.from_str(raw.as_str())?
+                }
+            }
+            Result.Ok(l)
+        }
+        _ => Result.Err("expected a table at {path}"),
+    }
+}
+
+priv fn decode_ops(v: &toml.Value, path: str): Result<OpSettings, String> {
+    match *v {
+        toml.Value.Table(entries) => {
+            let mut o = OpSettings.default()
+            for e in entries.iter() {
+                let k = e.key.as_str()
+                let val = &*e.item.value
+                if k == "confirm_recycle" {
+                    o.confirm_recycle = toml_as_bool(val, "{path}.confirm_recycle")?
+                } else if k == "confirm_permanent" {
+                    o.confirm_permanent = toml_as_bool(val, "{path}.confirm_permanent")?
+                } else if k == "confirm_move" {
+                    o.confirm_move = toml_as_bool(val, "{path}.confirm_move")?
+                } else if k == "default_delete" {
+                    let raw = toml_as_string(val, "{path}.default_delete")?
+                    o.default_delete = DeleteAction.from_str(raw.as_str())?
+                } else if k == "keep_selection_after_delete" {
+                    o.keep_selection_after_delete = toml_as_bool(val, "{path}.keep_selection_after_delete")?
+                } else if k == "last_move_dest" {
+                    o.last_move_dest = Option.Some(toml_as_string(val, "{path}.last_move_dest")?)
+                }
+            }
+            Result.Ok(o)
+        }
+        _ => Result.Err("expected a table at {path}"),
+    }
+}
+
+priv fn decode_startup(v: &toml.Value, path: str): Result<StartupSettings, String> {
+    match *v {
+        toml.Value.Table(entries) => {
+            let mut s = StartupSettings.default()
+            for e in entries.iter() {
+                let k = e.key.as_str()
+                let val = &*e.item.value
+                if k == "mode" {
+                    let raw = toml_as_string(val, "{path}.mode")?
+                    s.mode = StartupMode.from_str(raw.as_str())?
+                } else if k == "last_path" {
+                    s.last_path = Option.Some(toml_as_string(val, "{path}.last_path")?)
+                }
+            }
+            Result.Ok(s)
+        }
+        _ => Result.Err("expected a table at {path}"),
+    }
+}
+
+priv fn decode_updates(v: &toml.Value, path: str): Result<UpdateSettings, String> {
+    match *v {
+        toml.Value.Table(entries) => {
+            let mut u = UpdateSettings.default()
+            for e in entries.iter() {
+                let k = e.key.as_str()
+                let val = &*e.item.value
+                if k == "auto_check" {
+                    u.auto_check = toml_as_bool(val, "{path}.auto_check")?
+                } else if k == "channel" {
+                    let raw = toml_as_string(val, "{path}.channel")?
+                    u.channel = UpdateChannel.from_str(raw.as_str())?
+                } else if k == "frequency" {
+                    let raw = toml_as_string(val, "{path}.frequency")?
+                    u.frequency = UpdateFrequency.from_str(raw.as_str())?
+                } else if k == "last_check" {
+                    u.last_check = Option.Some(toml_as_i64(val, "{path}.last_check")?)
+                } else if k == "skipped_version" {
+                    u.skipped_version = Option.Some(toml_as_string(val, "{path}.skipped_version")?)
+                } else if k == "last_run_version" {
+                    u.last_run_version = Option.Some(toml_as_string(val, "{path}.last_run_version")?)
+                }
+            }
+            Result.Ok(u)
+        }
+        _ => Result.Err("expected a table at {path}"),
+    }
+}
+
+priv fn decode_locale(v: &toml.Value, path: str): Result<LocaleSettings, String> {
+    match *v {
+        toml.Value.Table(entries) => {
+            let mut l = LocaleSettings.default()
+            for e in entries.iter() {
+                let k = e.key.as_str()
+                let val = &*e.item.value
+                if k == "language" {
+                    l.language = toml_as_string(val, "{path}.language")?
+                }
+            }
+            Result.Ok(l)
+        }
+        _ => Result.Err("expected a table at {path}"),
+    }
+}
+
+priv fn decode_appearance(v: &toml.Value, path: str): Result<AppearanceSettings, String> {
+    match *v {
+        toml.Value.Table(entries) => {
+            let mut a = AppearanceSettings.default()
+            for e in entries.iter() {
+                let k = e.key.as_str()
+                let val = &*e.item.value
+                if k == "theme" {
+                    let raw = toml_as_string(val, "{path}.theme")?
+                    a.theme = ThemePreference.from_str(raw.as_str())?
+                } else if k == "ui_scale" {
+                    a.ui_scale = toml_as_f32(val, "{path}.ui_scale")?
+                }
+            }
+            Result.Ok(a)
+        }
+        _ => Result.Err("expected a table at {path}"),
+    }
+}
+
+priv fn decode_integration(v: &toml.Value, path: str): Result<IntegrationSettings, String> {
+    match *v {
+        toml.Value.Table(entries) => {
+            let mut i = IntegrationSettings.default()
+            for e in entries.iter() {
+                let k = e.key.as_str()
+                let val = &*e.item.value
+                if k == "context_menu" {
+                    i.context_menu = toml_as_bool(val, "{path}.context_menu")?
+                } else if k == "single_instance" {
+                    i.single_instance = toml_as_bool(val, "{path}.single_instance")?
+                }
+            }
+            Result.Ok(i)
+        }
+        _ => Result.Err("expected a table at {path}"),
+    }
+}
+
+priv fn decode_snapshots(v: &toml.Value, path: str): Result<SnapshotSettings, String> {
+    match *v {
+        toml.Value.Table(entries) => {
+            let mut s = SnapshotSettings.default()
+            for e in entries.iter() {
+                let k = e.key.as_str()
+                let val = &*e.item.value
+                if k == "dir" {
+                    s.dir = Option.Some(toml_as_string(val, "{path}.dir")?)
+                } else if k == "auto_save" {
+                    s.auto_save = toml_as_bool(val, "{path}.auto_save")?
+                } else if k == "keep_count" {
+                    s.keep_count = toml_as_u32(val, "{path}.keep_count")?
+                } else if k == "max_age_days" {
+                    s.max_age_days = toml_as_u32(val, "{path}.max_age_days")?
+                }
+            }
+            Result.Ok(s)
+        }
+        _ => Result.Err("expected a table at {path}"),
+    }
+}
+
+priv fn decode_categories(v: &toml.Value, path: str): Result<Map<String, List<String>>, String> {
+    match *v {
+        toml.Value.Table(entries) => {
+            let mut out = Map<String, List<String>>.new()
+            for e in entries.iter() {
+                let list = toml_as_str_list(&*e.item.value, "{path}.{e.key}")?
+                out.insert(e.key.clone(), list)
+            }
+            Result.Ok(out)
+        }
+        _ => Result.Err("expected a table at {path}"),
+    }
+}
+
+priv fn decode_action(v: &toml.Value, path: str): Result<ActionDef, String> {
+    match *v {
+        toml.Value.Table(entries) => {
+            let mut a = ActionDef.default()
+            for e in entries.iter() {
+                let k = e.key.as_str()
+                let val = &*e.item.value
+                if k == "name" {
+                    a.name = toml_as_string(val, "{path}.name")?
+                } else if k == "command" {
+                    a.command = toml_as_string(val, "{path}.command")?
+                } else if k == "args" {
+                    a.args = toml_as_str_list(val, "{path}.args")?
+                } else if k == "working_dir" {
+                    a.working_dir = toml_as_string(val, "{path}.working_dir")?
+                } else if k == "applies_to" {
+                    let raw = toml_as_string(val, "{path}.applies_to")?
+                    a.applies_to = ActionAppliesTo.from_str(raw.as_str())?
+                } else if k == "match" {
+                    a.match_pattern = Option.Some(toml_as_string(val, "{path}.match")?)
+                } else if k == "confirm" {
+                    a.confirm = toml_as_bool(val, "{path}.confirm")?
+                } else if k == "refresh_after" {
+                    a.refresh_after = toml_as_bool(val, "{path}.refresh_after")?
+                } else if k == "show_output" {
+                    a.show_output = toml_as_bool(val, "{path}.show_output")?
+                } else if k == "shell" {
+                    a.shell = toml_as_bool(val, "{path}.shell")?
+                } else if k == "shortcut" {
+                    a.shortcut = Option.Some(toml_as_u8(val, "{path}.shortcut")?)
+                } else if k == "enabled" {
+                    a.enabled = toml_as_bool(val, "{path}.enabled")?
+                }
+            }
+            Result.Ok(a)
+        }
+        _ => Result.Err("expected a table at {path}"),
+    }
+}
+
+priv fn decode_actions(v: &toml.Value, path: str): Result<List<ActionDef>, String> {
+    match *v {
+        toml.Value.Array(items) => {
+            let mut out = List<ActionDef>.new()
+            let mut i: usize = 0
+            while i < items.len() {
+                let a = decode_action(&*items[i].value, "{path}[{i}]")?
+                out.push(a)
+                i = i + 1
+            }
+            Result.Ok(out)
+        }
+        _ => Result.Err("expected an array at {path}"),
+    }
+}
+
+priv fn decode_settings_table(entries: &List<toml.Entry>): Result<Settings, String> {
+    let mut s = Settings.default()
+    for e in entries.iter() {
+        let k = e.key.as_str()
+        let val = &*e.item.value
+        if k == "scan" {
+            s.scan = decode_scan(val, "scan")?
+        } else if k == "treemap" {
+            s.treemap = decode_treemap(val, "treemap")?
+        } else if k == "list" {
+            s.list = decode_list(val, "list")?
+        } else if k == "ops" {
+            s.ops = decode_ops(val, "ops")?
+        } else if k == "startup" {
+            s.startup = decode_startup(val, "startup")?
+        } else if k == "updates" {
+            s.updates = decode_updates(val, "updates")?
+        } else if k == "appearance" {
+            s.appearance = decode_appearance(val, "appearance")?
+        } else if k == "integration" {
+            s.integration = decode_integration(val, "integration")?
+        } else if k == "locale" {
+            s.locale = decode_locale(val, "locale")?
+        } else if k == "snapshots" {
+            s.snapshots = decode_snapshots(val, "snapshots")?
+        } else if k == "categories" {
+            s.categories = decode_categories(val, "categories")?
+        } else if k == "actions" {
+            s.actions = decode_actions(val, "actions")?
+        } else if k == "window" {
+            s.window = Option.Some(decode_window(val, "window")?)
+        } else if k == "panels" {
+            s.panels = decode_panels(val, "panels")?
+        } else if k == "sort" {
+            s.sort = decode_sort(val, "sort")?
+        }
+    }
+    Result.Ok(s)
+}
+
+/// Strictly parse TOML text into `Settings`, defaulting any omitted sections or fields.
+fn from_toml_str(text: str): Result<Settings, String> {
+    let doc = match toml.parse(text) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result.Err("{e}"),
+    }
+    match doc {
+        toml.Value.Table(entries) => decode_settings_table(&entries),
+        _ => Result.Err(String.from("expected a TOML table at document root")),
+    }
+}
+
+/// Top-level section names of the current format. A file containing any of
+/// them is parsed as `Settings`; anything else falls back to the legacy
+/// flat keys so old files keep loading.
+priv fn section_keys(): [str; 11] {
+    [
+        "scan",
+        "treemap",
+        "list",
+        "ops",
+        "startup",
+        "updates",
+        "appearance",
+        "integration",
+        "locale",
+        "categories",
+        "actions",
+    ]
+}
+
+priv fn has_current_section(entries: &List<toml.Entry>): bool {
+    let keys = section_keys()
+    for e in entries.iter() {
+        let name = e.key.as_str()
+        for sk in keys {
+            if name == sk {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Parse `text` if it uses the current grouped TOML format (contains at least
+/// one key from `section_keys`).
+fn parse_current(text: str): Option<Settings> {
+    let doc = match toml.parse(text) {
+        Result.Ok(v) => v,
+        Result.Err(_) => return Option.None,
+    }
+    match doc {
+        toml.Value.Table(entries) => {
+            if !has_current_section(&entries) {
+                return Option.None
+            }
+            match decode_settings_table(&entries) {
+                Result.Ok(s) => Option.Some(s),
+                Result.Err(_) => Option.None,
+            }
+        }
+        _ => Option.None,
+    }
+}
+
+/// Parse flat TOML keys from versions before settings were grouped into sections.
+fn parse_legacy_toml(text: str): Option<Settings> {
+    let doc = match toml.parse(text) {
+        Result.Ok(v) => v,
+        Result.Err(_) => return Option.None,
+    }
+    let entries = match doc {
+        toml.Value.Table(e) => e,
+        _ => return Option.None,
+    }
+    let mut old = LegacySettings.default()
+    for e in entries.iter() {
+        let k = e.key.as_str()
+        let val = &*e.item.value
+        if k == "auto_check_updates" {
+            old.auto_check_updates = toml_as_bool(val, "auto_check_updates").ok()?
+        } else if k == "skipped_version" {
+            old.skipped_version = Option.Some(toml_as_string(val, "skipped_version").ok()?)
+        } else if k == "last_run_version" {
+            old.last_run_version = Option.Some(toml_as_string(val, "last_run_version").ok()?)
+        } else if k == "show_free_space" {
+            old.show_free_space = toml_as_bool(val, "show_free_space").ok()?
+        } else if k == "show_unknown" {
+            old.show_unknown = toml_as_bool(val, "show_unknown").ok()?
+        } else if k == "treemap_disk_size" {
+            old.treemap_disk_size = toml_as_bool(val, "treemap_disk_size").ok()?
+        } else if k == "show_partial_results" {
+            old.show_partial_results = toml_as_bool(val, "show_partial_results").ok()?
+        } else if k == "top_files_limit" {
+            old.top_files_limit = toml_as_usize(val, "top_files_limit").ok()?
+        } else if k == "theme" {
+            let raw = toml_as_string(val, "theme").ok()?
+            old.theme = ThemePreference.from_str(raw.as_str()).ok()?
+        } else if k == "sort" {
+            old.sort = decode_sort(val, "sort").ok()?
+        } else if k == "window" {
+            old.window = Option.Some(decode_window(val, "window").ok()?)
+        } else if k == "panels" {
+            old.panels = decode_panels(val, "panels").ok()?
+        } else if k == "last_scan_path" {
+            old.last_scan_path = Option.Some(toml_as_string(val, "last_scan_path").ok()?)
+        }
+    }
+    Option.Some(old.into_settings())
+}
+
+// ----- Legacy JSON migration (`settings.json`) -------------------------------
+
+priv fn json_as_bool(v: &json.Value, path: str): Result<bool, String> {
+    v.as_bool().ok_or(String.from("expected a boolean at {path}"))
+}
+
+priv fn json_as_string(v: &json.Value, path: str): Result<String, String> {
+    match v.as_str() {
+        Option.Some(s) => Result.Ok(String.from(s)),
+        Option.None => Result.Err("expected a string at {path}"),
+    }
+}
+
+priv fn json_as_opt_string(v: &json.Value, path: str): Result<Option<String>, String> {
+    if v.is_null() {
+        return Result.Ok(Option.None)
+    }
+    let s = json_as_string(v, path)?
+    Result.Ok(Option.Some(s))
+}
+
+priv fn json_as_usize(v: &json.Value, path: str): Result<usize, String> {
+    let n = v.as_number().ok_or(String.from("expected an integer at {path}"))?
+    let u = n.as_u64().ok_or(String.from("expected a non-negative integer at {path}"))?
+    Result.Ok(u as usize)
+}
+
+priv fn json_as_f32(v: &json.Value, path: str): Result<f32, String> {
+    let n = v.as_number().ok_or(String.from("expected a number at {path}"))?
+    let f = n.as_f64().ok_or(String.from("invalid number at {path}"))?
+    Result.Ok(f as f32)
+}
+
+priv fn json_as_f32_list(v: &json.Value, path: str): Result<List<f32>, String> {
+    let arr = v.as_array().ok_or(String.from("expected an array at {path}"))?
+    let mut out = List<f32>.new()
+    let mut i: usize = 0
+    while i < arr.len() {
+        out.push(json_as_f32(&arr[i], "{path}[{i}]")?)
+        i = i + 1
+    }
+    Result.Ok(out)
+}
+
+priv fn json_decode_sort(v: &json.Value, path: str): Result<SortSettings, String> {
+    let obj = v.as_object().ok_or(String.from("expected an object at {path}"))?
+    let mut s = SortSettings.default()
+    for (k, val) in obj.iter() {
+        let key = k.as_str()
+        if key == "column" {
+            let raw = json_as_string(&val, "{path}.column")?
+            s.column = SortColumn.from_str(raw.as_str())?
+        } else if key == "descending" {
+            s.descending = json_as_bool(&val, "{path}.descending")?
+        }
+    }
+    Result.Ok(s)
+}
+
+priv fn json_decode_window(v: &json.Value, path: str): Result<Option<WindowState>, String> {
+    if v.is_null() {
+        return Result.Ok(Option.None)
+    }
+    let obj = v.as_object().ok_or(String.from("expected an object at {path}"))?
+    let mut w = WindowState.default()
+    for (k, val) in obj.iter() {
+        let key = k.as_str()
+        if key == "x" {
+            w.x = json_as_f32(&val, "{path}.x")?
+        } else if key == "y" {
+            w.y = json_as_f32(&val, "{path}.y")?
+        } else if key == "width" {
+            w.width = json_as_f32(&val, "{path}.width")?
+        } else if key == "height" {
+            w.height = json_as_f32(&val, "{path}.height")?
+        } else if key == "maximized" {
+            w.maximized = json_as_bool(&val, "{path}.maximized")?
+        }
+    }
+    Result.Ok(Option.Some(w))
+}
+
+priv fn json_decode_panels(v: &json.Value, path: str): Result<PanelSizes, String> {
+    let obj = v.as_object().ok_or(String.from("expected an object at {path}"))?
+    let mut p = PanelSizes.default()
+    for (k, val) in obj.iter() {
+        let key = k.as_str()
+        if key == "main" {
+            p.main = json_as_f32_list(&val, "{path}.main")?
+        } else if key == "top" {
+            p.top = json_as_f32_list(&val, "{path}.top")?
+        }
+    }
+    Result.Ok(p)
+}
+
+/// Parse legacy `settings.json` text into `Settings`.
+fn parse_legacy_json(text: str): Result<Settings, String> {
+    let doc = match json.Document.parse(text) {
+        Result.Ok(d) => d,
+        Result.Err(e) => return Result.Err("{e}"),
+    }
+    let obj = doc.root().as_object().ok_or(String.from("expected a JSON object"))?
+    let mut old = LegacySettings.default()
+    for (k, val) in obj.iter() {
+        let key = k.as_str()
+        if key == "auto_check_updates" {
+            old.auto_check_updates = json_as_bool(&val, "auto_check_updates")?
+        } else if key == "skipped_version" {
+            old.skipped_version = json_as_opt_string(&val, "skipped_version")?
+        } else if key == "last_run_version" {
+            old.last_run_version = json_as_opt_string(&val, "last_run_version")?
+        } else if key == "show_free_space" {
+            old.show_free_space = json_as_bool(&val, "show_free_space")?
+        } else if key == "show_unknown" {
+            old.show_unknown = json_as_bool(&val, "show_unknown")?
+        } else if key == "treemap_disk_size" {
+            old.treemap_disk_size = json_as_bool(&val, "treemap_disk_size")?
+        } else if key == "show_partial_results" {
+            old.show_partial_results = json_as_bool(&val, "show_partial_results")?
+        } else if key == "top_files_limit" {
+            old.top_files_limit = json_as_usize(&val, "top_files_limit")?
+        } else if key == "theme" {
+            let raw = json_as_string(&val, "theme")?
+            old.theme = ThemePreference.from_str(raw.as_str())?
+        } else if key == "sort" {
+            old.sort = json_decode_sort(&val, "sort")?
+        } else if key == "window" {
+            old.window = json_decode_window(&val, "window")?
+        } else if key == "panels" {
+            old.panels = json_decode_panels(&val, "panels")?
+        } else if key == "last_scan_path" {
+            old.last_scan_path = json_as_opt_string(&val, "last_scan_path")?
+        }
+    }
+    Result.Ok(old.into_settings())
+}
+
+// ----- Strict section loaders (CLI) ------------------------------------------
+
+/// Strictly reads only the `[scan]` section of a config file, for the command
+/// line. Unlike `load`, a missing or invalid file is an error rather than a
+/// silent fall back to defaults. `path` of `None` means the default
+/// `config_path`. A file without a `[scan]` section yields the default scan
+/// settings.
+fn load_scan_settings(path: Option<str>): Result<ScanSettings, String> {
+    let target_path = match path {
+        Option.Some(p) => String.from(p),
+        Option.None => config_path().ok_or(String.from("cannot locate the default config file"))?,
+    }
+    let text = match io.read_to_string(target_path.as_str()) {
+        Result.Ok(t) => t,
+        Result.Err(e) => return Result.Err("cannot read config file {target_path}: {io_text(&e)}"),
+    }
+    let doc = match toml.parse(text.as_str()) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result.Err("invalid config file {target_path}: {e}"),
+    }
+    let entries = match doc {
+        toml.Value.Table(e) => e,
+        _ => return Result.Err("invalid config file {target_path}: expected a table"),
+    }
+    for e in entries.iter() {
+        if e.key.as_str() == "scan" {
+            return match decode_scan(&*e.item.value, "scan") {
+                Result.Ok(s) => Result.Ok(s),
+                Result.Err(err) => Result.Err("invalid config file {target_path}: {err}"),
+            }
+        }
+    }
+    Result.Ok(ScanSettings.default())
+}
+
+/// Strictly reads only the `[snapshots]` section of a config file, for the
+/// command line (see `load_scan_settings`).
+fn load_snapshot_settings(path: Option<str>): Result<SnapshotSettings, String> {
+    let target_path = match path {
+        Option.Some(p) => String.from(p),
+        Option.None => config_path().ok_or(String.from("cannot locate the default config file"))?,
+    }
+    let text = match io.read_to_string(target_path.as_str()) {
+        Result.Ok(t) => t,
+        Result.Err(e) => return Result.Err("cannot read config file {target_path}: {io_text(&e)}"),
+    }
+    let doc = match toml.parse(text.as_str()) {
+        Result.Ok(v) => v,
+        Result.Err(e) => return Result.Err("invalid config file {target_path}: {e}"),
+    }
+    let entries = match doc {
+        toml.Value.Table(e) => e,
+        _ => return Result.Err("invalid config file {target_path}: expected a table"),
+    }
+    for e in entries.iter() {
+        if e.key.as_str() == "snapshots" {
+            return match decode_snapshots(&*e.item.value, "snapshots") {
+                Result.Ok(s) => Result.Ok(s),
+                Result.Err(err) => Result.Err("invalid config file {target_path}: {err}"),
+            }
+        }
+    }
+    Result.Ok(SnapshotSettings.default())
+}
+
+// ----- Load / Save -----------------------------------------------------------
+
+/// Save `settings` atomically to `path`, creating parent directories as needed.
+fn save_to(settings: &Settings, path: str): Result<(), String> {
+    match Path.new(path).parent() {
+        Option.Some(dir) => {
+            if !dir.as_str().is_empty() {
+                match fs.create_dir_all(dir.as_str()) {
+                    Result.Ok(_) => {}
+                    Result.Err(e) => return Result.Err("cannot create config directory: {io_text(&e)}"),
+                }
+            }
+        }
+        Option.None => {}
+    }
+    let text = to_toml_string(settings)?
+    let tmp = "{path}.tmp"
+    match io.write_file(tmp.as_str(), text.as_str()) {
+        Result.Ok(_) => {}
+        Result.Err(e) => return Result.Err("cannot write temp config file: {io_text(&e)}"),
+    }
+    match fs.rename(tmp.as_str(), path) {
+        Result.Ok(_) => Result.Ok(()),
+        Result.Err(e) => {
+            let _ = fs.remove_file(tmp.as_str())
+            Result.Err("cannot replace config file: {io_text(&e)}")
+        }
+    }
+}
+
+/// Best effort save to the default `config_path`.
+fn save(settings: &Settings) {
+    match config_path() {
+        Option.Some(path) => {
+            let _ = save_to(settings, path.as_str())
+        }
+        Option.None => {}
+    }
+}
+
+/// Load settings from `path`. Missing or unreadable files give the defaults.
+/// A flat `config.toml` or a sibling `settings.json` from an older version is
+/// migrated on first load (`settings.json` is saved to `path` and removed only
+/// once `path` exists).
+fn load_from(path: str): Settings {
+    match io.read_to_string(path) {
+        Result.Ok(text) => {
+            match parse_current(text.as_str()) {
+                Option.Some(s) => return s,
+                Option.None => {}
+            }
+            match parse_legacy_toml(text.as_str()) {
+                Option.Some(s) => return s,
+                Option.None => {}
+            }
+        }
+        Result.Err(_) => {}
+    }
+    let legacy = legacy_path_for(path)
+    match io.read_to_string(legacy.as_str()) {
+        Result.Ok(text) => {
+            match parse_legacy_json(text.as_str()) {
+                Result.Ok(settings) => {
+                    let _ = save_to(&settings, path)
+                    // Only drop the legacy file once the migrated config exists.
+                    if fs.exists(path) {
+                        let _ = fs.remove_file(legacy.as_str())
+                    }
+                    return settings
+                }
+                Result.Err(_) => {}
+            }
+        }
+        Result.Err(_) => {}
+    }
+    Settings.default()
+}
+
+/// Load settings from the default `config_path`.
+fn load(): Settings {
+    match config_path() {
+        Option.Some(path) => load_from(path.as_str()),
+        Option.None => Settings.default(),
+    }
+}
+
+Settings {
+    fn default(): Settings {
+        Settings {
+            scan: ScanSettings.default(),
+            treemap: TreemapSettings.default(),
+            list: ListSettings.default(),
+            ops: OpSettings.default(),
+            startup: StartupSettings.default(),
+            updates: UpdateSettings.default(),
+            appearance: AppearanceSettings.default(),
+            integration: IntegrationSettings.default(),
+            locale: LocaleSettings.default(),
+            snapshots: SnapshotSettings.default(),
+            categories: Map<String, List<String>>.new(),
+            actions: default_actions(),
+            window: Option.None,
+            panels: PanelSizes.default(),
+            sort: SortSettings.default(),
+        }
+    }
+
+    fn load(): Settings {
+        load()
+    }
+
+    fn load_from(path: str): Settings {
+        load_from(path)
+    }
+
+    fn save(&self) {
+        save(self)
+    }
+
+    fn save_to(&self, path: str): Result<(), String> {
+        save_to(self, path)
+    }
+
+    /// The sort currently in force: `[list] sort` wins, the legacy top-level
+    /// `sort` is only a fallback for files that predate it.
+    fn effective_sort(&self): SortSettings {
+        self.list.sort
+    }
+}
+
+// ----- Tests -----------------------------------------------------------------
+
+test "defaults_when_fields_missing" {
+    let s = from_toml_str("").unwrap()
+    assert(s.updates.auto_check)?
+    assert(s.updates.skipped_version.is_none())?
+    assert(!s.treemap.show_free_space)?
+    assert(!s.treemap.show_unknown)?
+    assert(!s.treemap.disk_size)?
+    assert(s.scan.show_partial_results)?
+    assert(!s.scan.cross_volumes)?
+    assert(!s.scan.collect_owners)?
+    assert(s.list.show_owner)?
+    assert_eq(s.appearance.ui_scale, 1.0)?
+    assert(s.integration.context_menu)?
+    assert(!s.integration.single_instance)?
+    assert(s.scan.thread_count.is_none())?
+    assert_eq(s.appearance.theme, ThemePreference.System)?
+    assert_eq(s.list.sort, SortSettings.default())?
+    assert_eq(s.list.top_files_limit, default_top_files_limit())?
+    assert(s.window.is_none())?
+    assert(s.panels.main.is_empty())?
+    assert(s.startup.last_path.is_none())?
+    assert_eq(s.list.size_unit, SizeUnit.Binary)?
+    assert_eq(s.list.date_format, DateFormat.Absolute)?
+    assert(!s.list.hide_empty_folders)?
+    assert(s.ops.confirm_recycle)?
+    assert_eq(s.ops.default_delete, DeleteAction.Recycle)?
+    assert(s.ops.keep_selection_after_delete)?
+    assert_eq(s.updates.channel, UpdateChannel.Stable)?
+    assert(!s.snapshots.auto_save)?
+    assert_eq(s.snapshots.keep_count, 30)?
+    assert_eq(s.snapshots.max_age_days, 365)?
+    assert(s.snapshots.dir.is_none())?
+    assert(is_supported_lang(s.locale.language.as_str()) || s.locale.language.as_str() == "system")?
+}
+
+test "nested_defaults_when_only_some_fields_are_given" {
+    let text = r#"
+[appearance]
+theme = "dark"
+
+[list.sort]
+column = "name"
+"#
+    let s = from_toml_str(text).unwrap()
+    assert_eq(s.appearance.theme, ThemePreference.Dark)?
+    assert_eq(s.list.sort.column, SortColumn.Name)?
+    assert(s.list.sort.descending)?
+}
+
+test "roundtrip" {
+    let mut cats = Map<String, List<String>>.new()
+    cats.insert(String.from("video"), List.from([String.from("mp4"), String.from("mkv")]))
+    cats.insert(String.from("other"), List.from([String.from("custom")]))
+    let s = Settings {
+        scan: ScanSettings {
+            excluded: List.from([String.from("$Recycle.Bin"), String.from("*.tmp")]),
+            skip_hidden_system: true,
+            follow_junctions: true,
+            cross_volumes: false,
+            thread_count: Option.Some(4),
+            show_partial_results: false,
+            collect_owners: true,
+            skip_windows_dir: true,
+            use_mft: true,
+            count_streams: true,
+        },
+        treemap: TreemapSettings {
+            show_free_space: true,
+            show_unknown: true,
+            disk_size: true,
+            palette: TreemapPalette.ColorBlind,
+            color_mode: TreemapColorMode.Age,
+            cushion: false,
+            cushion_strength: 0.5,
+            borders: true,
+            min_cell: 2.0,
+            show: false,
+            layout: TreemapLayout.Sunburst,
+        },
+        list: ListSettings {
+            size_unit: SizeUnit.Decimal,
+            percent_base: PercentBase.Total,
+            date_format: DateFormat.Relative,
+            age_tint: true,
+            sort: SortSettings {
+                column: SortColumn.Modified,
+                descending: false,
+            },
+            top_files_limit: 250,
+            show_items: false,
+            show_files: true,
+            show_folders: true,
+            show_modified: false,
+            show_disk: true,
+            show_owner: false,
+            hide_empty_folders: true,
+            ext_grouping: ExtGrouping.Category,
+        },
+        ops: OpSettings {
+            confirm_recycle: false,
+            confirm_permanent: true,
+            confirm_move: false,
+            default_delete: DeleteAction.Permanent,
+            keep_selection_after_delete: true,
+            last_move_dest: Option.Some(String.from(r"C:\backup")),
+        },
+        startup: StartupSettings {
+            mode: StartupMode.Last,
+            last_path: Option.Some(String.from(r"C:\Users")),
+        },
+        updates: UpdateSettings {
+            auto_check: false,
+            channel: UpdateChannel.Prerelease,
+            frequency: UpdateFrequency.Weekly,
+            last_check: Option.Some(1800000000),
+            skipped_version: Option.Some(String.from("0.2.0")),
+            last_run_version: Option.Some(String.from("0.1.0")),
+        },
+        appearance: AppearanceSettings {
+            theme: ThemePreference.Light,
+            ui_scale: 1.25,
+        },
+        integration: IntegrationSettings {
+            context_menu: false,
+            single_instance: true,
+        },
+        locale: LocaleSettings {
+            language: String.from("es"),
+        },
+        snapshots: SnapshotSettings {
+            dir: Option.Some(String.from("D:/Snapshots")),
+            auto_save: true,
+            keep_count: 12,
+            max_age_days: 0,
+        },
+        categories: cats,
+        actions: List.from([
+            ActionDef {
+                name: String.from("cargo clean"),
+                command: String.from("cargo"),
+                args: List.from([String.from("clean")]),
+                working_dir: String.from("{{path}}"),
+                applies_to: ActionAppliesTo.Dir,
+                match_pattern: Option.Some(String.from("Cargo.toml")),
+                confirm: true,
+                refresh_after: true,
+                show_output: true,
+                shell: true,
+                shortcut: Option.Some(1),
+                enabled: true,
+            },
+        ]),
+        window: Option.Some(WindowState {
+            x: 10.5,
+            y: 20.5,
+            width: 1280.0,
+            height: 720.0,
+            maximized: true,
+        }),
+        panels: PanelSizes {
+            main: List.from([420.0, 500.0]),
+            top: List.from([700.0, 330.0]),
+        },
+        sort: SortSettings {
+            column: SortColumn.Modified,
+            descending: false,
+        },
+    }
+    let text = to_toml_string(&s).unwrap()
+    assert(text.contains("[scan]"))?
+    assert(text.contains("[treemap]"))?
+    assert(text.contains("[locale]"))?
+    assert(text.contains("[categories]"))?
+    assert(text.contains("mp4"))?
+    assert(text.contains("[[actions]]"))?
+    assert(text.contains("match = \"Cargo.toml\""))?
+    let back = from_toml_str(text.as_str()).unwrap()
+    assert_eq(back, s)?
+}
+
+test "actions_parse_and_default_safely" {
+    let text = r#"
+[[actions]]
+name = "cargo clean"
+command = "cargo"
+args = ["clean"]
+working_dir = "{path}"
+applies_to = "dir"
+match = "Cargo.toml"
+confirm = false
+refresh_after = true
+shortcut = 2
+
+[[actions]]
+name = "open"
+command = "code"
+applies_to = "both"
+"#
+    let s = from_toml_str(text).unwrap()
+    assert_eq(s.actions.len(), 2)?
+    assert_eq(s.actions[0].applies_to, ActionAppliesTo.Dir)?
+    assert_eq(s.actions[0].match_pattern, Option.Some(String.from("Cargo.toml")))?
+    assert(!s.actions[0].confirm)?
+    assert(s.actions[0].refresh_after)?
+    assert_eq(s.actions[0].shortcut, Option.Some(2))?
+    assert(!s.actions[0].show_output)?
+    assert(!s.actions[0].shell)?
+    assert(s.actions[1].confirm)?
+    assert(s.actions[1].enabled)?
+}
+
+test "fresh_configs_offer_disabled_presets" {
+    let s = from_toml_str("").unwrap()
+    assert(!s.actions.is_empty())?
+    for a in s.actions.iter() {
+        assert(!a.enabled)?
+        assert(!a.is_usable())?
+    }
+    let old = from_toml_str("[scan]\ncross_volumes = false\n").unwrap()
+    assert_eq(old.actions, s.actions)?
+    let only = from_toml_str("[[actions]]\nname = \"x\"\ncommand = \"y\"\n").unwrap()
+    assert_eq(only.actions[0].name.as_str(), "x")?
+}
+
+test "category_overrides_parse_on_their_own" {
+    let s = from_toml_str("[categories]\nvideo = [\"mp4\", \"custom\"]\narchives = [\"zip\"]\n").unwrap()
+    assert_eq(
+        (*s.categories.get(&String.from("video")).unwrap()).clone(),
+        List.from([String.from("mp4"), String.from("custom")]),
+    )?
+    assert_eq(
+        (*s.categories.get(&String.from("archives")).unwrap()).clone(),
+        List.from([String.from("zip")]),
+    )?
+    let unknown = from_toml_str("[categories]\nnope = [\"x\"]\n").unwrap()
+    assert(unknown.categories.contains_key(&String.from("nope")))?
+}
+
+test "locale_section_parses_and_old_files_keep_loading" {
+    let s = from_toml_str("[locale]\nlanguage = \"es\"\n").unwrap()
+    assert_eq(s.locale.language.as_str(), "es")?
+    let old = from_toml_str("[scan]\ncross_volumes = false\n").unwrap()
+    assert(!old.scan.cross_volumes)?
+    assert(!old.locale.language.is_empty())?
+}
+
+test "legacy_toml_maps_flat_keys_into_sections" {
+    let toml_text = r#"
+auto_check_updates = false
+skipped_version = "0.2.0"
+last_run_version = "0.1.0"
+show_free_space = true
+show_unknown = true
+treemap_disk_size = true
+show_partial_results = false
+theme = "light"
+last_scan_path = "C:\\Users"
+
+[sort]
+column = "modified"
+descending = false
+"#
+    assert(parse_current(toml_text).is_none())?
+    let s = parse_legacy_toml(toml_text).unwrap()
+    assert(!s.updates.auto_check)?
+    assert_eq(s.updates.skipped_version, Option.Some(String.from("0.2.0")))?
+    assert_eq(s.updates.last_run_version, Option.Some(String.from("0.1.0")))?
+    assert(s.treemap.show_free_space)?
+    assert(s.treemap.show_unknown)?
+    assert(s.treemap.disk_size)?
+    assert(!s.scan.show_partial_results)?
+    assert_eq(s.appearance.theme, ThemePreference.Light)?
+    assert_eq(s.list.sort.column, SortColumn.Modified)?
+    assert_eq(s.startup.last_path, Option.Some(String.from(r"C:\Users")))?
+    assert_eq(s.ops, OpSettings.default())?
+    assert_eq(s.list.size_unit, SizeUnit.Binary)?
+}
+
+test "legacy_toml_keeps_old_defaults_for_missing_keys" {
+    let s = parse_legacy_toml("show_free_space = true\n").unwrap()
+    assert(s.updates.auto_check)?
+    assert(s.scan.show_partial_results)?
+    assert_eq(s.appearance.theme, ThemePreference.System)?
+}
+
+test "legacy_json_still_deserializes" {
+    let text = r#"{
+        "auto_check_updates": false,
+        "skipped_version": "0.2.0",
+        "last_run_version": "0.1.0",
+        "show_free_space": true,
+        "show_unknown": true,
+        "treemap_disk_size": true
+    }"#
+    let s = parse_legacy_json(text).unwrap()
+    assert(!s.updates.auto_check)?
+    assert_eq(s.updates.skipped_version, Option.Some(String.from("0.2.0")))?
+    assert(s.treemap.show_free_space)?
+    assert_eq(s.appearance.theme, ThemePreference.System)?
+    assert_eq(s.list.sort, SortSettings.default())?
+    assert_eq(s.list.top_files_limit, default_top_files_limit())?
+}
+
+test "scan_settings_load_is_strict" {
+    let dir = "fastdir-scan-cfg-test"
+    fs.create_dir_all(dir).unwrap()
+    let ok = "{dir}/ok.toml"
+    io.write_file(ok.as_str(), "[scan]\nexcluded = [\"*.tmp\"]\nfollow_junctions = true\nthread_count = 4\n").unwrap()
+    let s = load_scan_settings(Option.Some(ok.as_str())).unwrap()
+    assert_eq(s.excluded, List.from([String.from("*.tmp")]))?
+    assert(s.follow_junctions)?
+    assert_eq(s.thread_count, Option.Some(4))?
+
+    let none_path = "{dir}/none.toml"
+    io.write_file(none_path.as_str(), "[treemap]\nshow = false\n").unwrap()
+    assert_eq(load_scan_settings(Option.Some(none_path.as_str())).unwrap(), ScanSettings.default())?
+
+    let bad = "{dir}/bad.toml"
+    io.write_file(bad.as_str(), "[scan\nnope").unwrap()
+    let err = match load_scan_settings(Option.Some(bad.as_str())) {
+        Result.Err(e) => e,
+        Result.Ok(_) => String.new(),
+    }
+    assert(err.contains("invalid"))?
+    assert(load_scan_settings(Option.Some("{dir}/missing.toml")).is_err())?
+    let _ = fs.remove_dir_all(dir)
+}
+
+test "snapshot_settings_load_is_strict_and_defaulted" {
+    let dir = "fastdir-snap-cfg-test"
+    fs.create_dir_all(dir).unwrap()
+    let ok = "{dir}/ok.toml"
+    io.write_file(ok.as_str(), "[snapshots]\nkeep_count = 5\ndir = \"X:/snaps\"\n").unwrap()
+    let s = load_snapshot_settings(Option.Some(ok.as_str())).unwrap()
+    assert_eq(s.keep_count, 5)?
+    assert_eq(s.max_age_days, 365)?
+    assert_eq(s.effective_dir(), Option.Some(String.from("X:/snaps")))?
+
+    let none_path = "{dir}/none.toml"
+    io.write_file(none_path.as_str(), "[scan]\nfollow_junctions = true\n").unwrap()
+    assert_eq(load_snapshot_settings(Option.Some(none_path.as_str())).unwrap(), SnapshotSettings.default())?
+    assert(load_snapshot_settings(Option.Some("{dir}/missing.toml")).is_err())?
+
+    let mut empty = SnapshotSettings.default()
+    empty.dir = Option.Some(String.new())
+    assert_eq(empty.effective_dir(), default_snapshot_dir())?
+    let _ = fs.remove_dir_all(dir)
+}
+
+test "mft_scan_is_on_by_default_but_explicit_off_is_kept" {
+    assert(ScanSettings.default().use_mft)?
+    let missing = from_toml_str("[scan]\nskip_hidden_system = true\n").unwrap()
+    assert(missing.scan.use_mft)?
+    let off = from_toml_str("[scan]\nuse_mft = false\n").unwrap()
+    assert(!off.scan.use_mft)?
+}
+
+test "treemap_layout_defaults_to_treemap_and_round_trips" {
+    let old = from_toml_str("[treemap]\nshow = true\n").unwrap()
+    assert_eq(old.treemap.layout, TreemapLayout.Treemap)?
+
+    let new = from_toml_str("[treemap]\nlayout = \"sunburst\"\n").unwrap()
+    assert_eq(new.treemap.layout, TreemapLayout.Sunburst)?
+    assert(new.treemap.show)?
+    let text = to_toml_string(&new).unwrap()
+    assert(text.contains("layout = \"sunburst\""))?
+}
+
+test "load_from_migrates_legacy_json_and_removes_it" {
+    let dir = "fastdir-migrate-test"
+    fs.create_dir_all(dir).unwrap()
+    let cfg = "{dir}/config.toml"
+    let leg = "{dir}/settings.json"
+    io.write_file(leg.as_str(), r#"{"auto_check_updates": false, "show_free_space": true, "theme": "dark"}"#).unwrap()
+    let s = load_from(cfg.as_str())
+    assert(!s.updates.auto_check)?
+    assert(s.treemap.show_free_space)?
+    assert_eq(s.appearance.theme, ThemePreference.Dark)?
+    assert(fs.exists(cfg.as_str()))?
+    assert(!fs.exists(leg.as_str()))?
+    let again = load_from(cfg.as_str())
+    assert_eq(again, s)?
+    let _ = fs.remove_dir_all(dir)
+}
+
+test "save_to_overwrites_existing_config" {
+    let dir = "fastdir-save-test"
+    fs.create_dir_all(dir).unwrap()
+    let cfg = "{dir}/config.toml"
+    let mut s = Settings.default()
+    s.appearance.theme = ThemePreference.Dark
+    save_to(&s, cfg.as_str()).unwrap()
+    s.appearance.theme = ThemePreference.Light
+    save_to(&s, cfg.as_str()).unwrap()
+    let loaded = load_from(cfg.as_str())
+    assert_eq(loaded.appearance.theme, ThemePreference.Light)?
+    let _ = fs.remove_dir_all(dir)
+}

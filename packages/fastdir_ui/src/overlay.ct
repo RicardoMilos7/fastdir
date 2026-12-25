@@ -1,0 +1,1011 @@
+/// What floats above the window: dialogs, popup menus, popovers, notices and tooltips.
+
+use radish.{Align, DisplayList, Effect, Element, Input, Key, Kind, Modifiers, Rect, Role}
+use radish.events.EventHandler
+
+use app.{FastDir, Msg, TITLE_BAR_H, act}
+use colors.{fade, over}
+use grip.bezier
+use icon.Icon
+use kit.{Entry, Look, MENU_ROOM, MenuItem, Painter, Size, fill_space, gap, hflex, leaf, peek, tall, vflex}
+use paint.{At, SEMIBOLD, Slip, Ui}
+use scroll.clock
+use voice.spoken
+
+/// Draws a piece of a dialog or popover from the current model, for a given width.
+struct Part {
+    draw: Fn(&FastDir, f64): Element<Msg> + Send + Sync,
+}
+
+fn part(draw: Fn(&FastDir, f64): Element<Msg> + Send + Sync): Shared<Part> {
+    Shared.new(Part { draw })
+}
+
+/// Builds a menu's rows from the current model.
+struct Rows {
+    list: Fn(&FastDir): List<Entry> + Send + Sync,
+}
+
+// ----------------------------------------------------------------------
+// Tooltips
+// ----------------------------------------------------------------------
+
+priv const TIP_DELAY_MS: u64 = 500
+/// How long a tooltip stays after the pointer left, so the next control shows its own at once.
+priv const TIP_GRACE_MS: u64 = 300
+
+/// The space a popup keeps from the window's edges.
+priv const POPUP_MARGIN: f64 = 8.0
+/// The room GPUI reserves for the widest menu.
+priv const MENU_MAX: f64 = 500.0
+
+/// A tooltip and the box of the control it belongs to.
+struct Tip : Clone {
+    id: String,
+    text: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    /// When it appeared; zero while it waits for the pointer to rest.
+    since: u64,
+    /// Where it slides in from when it took over from the tooltip of another control.
+    slide: Option<f64>,
+}
+
+// ----------------------------------------------------------------------
+// Dialogs
+// ----------------------------------------------------------------------
+
+struct Dialog {
+    id: u64,
+    title: String,
+    /// The text under an alert's title.
+    about: String,
+    /// Authored width; it follows the interface scale unless this is an alert.
+    width: f64,
+    alert: bool,
+    /// As wide as 70 % of the window, within readable bounds.
+    wide: bool,
+    /// Escape, the close button and a press on the backdrop close it.
+    closable: bool,
+    body: Option<Shared<Part>>,
+    foot: Option<Shared<Part>>,
+    /// An alert's confirm action, also run by Enter.
+    ok: Option<Msg>,
+    /// Runs when an alert is cancelled.
+    cancel: Option<Msg>,
+    /// Name in the panel's keys.
+    name: String,
+}
+
+Dialog {
+    fn new(title: str, width: f64): Dialog {
+        Dialog {
+            id: 0,
+            title: title.to_string(),
+            about: String.new(),
+            width,
+            alert: false,
+            wide: false,
+            closable: true,
+            body: Option.None,
+            foot: Option.None,
+            ok: Option.None,
+            cancel: Option.None,
+            name: "dialog".to_string(),
+        }
+    }
+
+    fn body(self, draw: Fn(&FastDir, f64): Element<Msg> + Send + Sync): Dialog {
+        let mut d = self
+        d.body = Option.Some(part(draw))
+        d
+    }
+
+    fn footer(self, draw: Fn(&FastDir, f64): Element<Msg> + Send + Sync): Dialog {
+        let mut d = self
+        d.foot = Option.Some(part(draw))
+        d
+    }
+
+    /// Follow the width of the window.
+    fn wide(self): Dialog {
+        let mut d = self
+        d.wide = true
+        d
+    }
+
+    /// Without a close button, and deaf to Escape and the backdrop.
+    fn fixed(self): Dialog {
+        let mut d = self
+        d.closable = false
+        d
+    }
+}
+
+/// The question an alert asks.
+struct Alert {
+    title: String,
+    about: String,
+    ok: String,
+    danger: bool,
+    cancel: String,
+}
+
+// ----------------------------------------------------------------------
+// Popups
+// ----------------------------------------------------------------------
+
+enum Shown : Clone {
+    Menu(Shared<Rows>),
+    Panel(Shared<Part>, f64),
+}
+
+struct Popup : Clone {
+    /// The control that opened it.
+    key: String,
+    area: Rect,
+    /// For a menu at the pointer, the edge its place is measured from in whole units.
+    base: f64,
+    /// The part of a pixel that the control lost.
+    slip: Slip,
+    /// Line up with the right edge of the control.
+    end: bool,
+    shown: Shown,
+    cursor: Option<usize>,
+    /// The highlighted row of the open submenu.
+    sub: Option<usize>,
+}
+
+// ----------------------------------------------------------------------
+// Notices
+// ----------------------------------------------------------------------
+
+enum Tone : Copy, Clone, Eq, Debug {
+    Plain,
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+struct Notice : Clone {
+    id: u64,
+    tone: Tone,
+    title: String,
+    text: String,
+    /// A button inside the notice: its label and what it does.
+    action: Option<(String, Msg)>,
+    born: u64,
+    /// When it hides on its own. One with a button waits for an answer.
+    ends: Option<u64>,
+    /// When it started to leave.
+    gone: Option<u64>,
+}
+
+priv const NOTICE_W: f64 = 382.0
+priv const NOTICE_MS: u64 = 5000
+priv const NOTICE_IN_MS: u64 = 400
+priv const NOTICE_OUT_MS: u64 = 200
+priv const NOTICE_STEP: f64 = 14.0
+
+/// The CSS `ease` curve.
+priv fn ease(x: f64): f64 {
+    bezier(x, 0.25, 0.1, 0.25, 1.0)
+}
+
+FastDir {
+    // ------------------------------------------------------------------
+    // Tooltips
+    // ------------------------------------------------------------------
+
+    fn tip_enter(&mut self, tip: Tip) {
+        let mut tip = tip
+        self.cancel_timer("tip-hide")
+        if let Option.Some(old) = self.tip.clone() {
+            if old.since > 0 {
+                let across = old.x + old.width / 2.0 - tip.x - tip.width / 2.0
+                tip.slide = Option.Some(if (tip.y - old.y).abs() < 10.0 { across } else { 0.0 })
+                tip.since = clock()
+                self.tip = Option.Some(tip)
+                return
+            }
+        }
+        self.tip = Option.Some(tip)
+        let show = act(|app: &mut FastDir| {
+            if let Option.Some(tip) = app.tip.clone() {
+                let mut tip = tip
+                tip.since = clock()
+                app.tip = Option.Some(tip)
+            }
+        })
+        self.run(Effect<Msg>.debounce("tip", TIP_DELAY_MS, show))
+    }
+
+    fn tip_leave(&mut self) {
+        self.cancel_timer("tip")
+        let shown = match self.tip.clone() {
+            Option.Some(tip) => tip.since > 0,
+            Option.None => false,
+        }
+        if shown {
+            self.run(Effect<Msg>.debounce("tip-hide", TIP_GRACE_MS, Msg.TipDrop))
+        } else {
+            self.tip = Option.None
+        }
+    }
+
+    fn drop_tip(&mut self) {
+        self.tip = Option.None
+        self.cancel_timer("tip")
+        self.cancel_timer("tip-hide")
+    }
+
+    // ------------------------------------------------------------------
+    // Dialogs
+    // ------------------------------------------------------------------
+
+    fn open_dialog(&mut self, dialog: Dialog) {
+        let mut d = dialog
+        d.id = self.fresh_id()
+        d.name = "dialog-{d.id}"
+        let name = d.name.clone()
+        self.dialogs.push(d)
+        self.popup = Option.None
+        self.drop_tip()
+        self.ui.show_ring(false)
+        self.run(Effect<Msg>.focus(name))
+    }
+
+    /// Ask a question with two buttons; `ok` runs when it is confirmed.
+    fn ask(&mut self, alert: Alert, ok: Msg, cancel: Msg = Msg.Noop) {
+        let mut d = Dialog.new(alert.title, 448.0)
+        d.alert = true
+        d.about = alert.about
+        d.ok = Option.Some(ok)
+        d.cancel = Option.Some(cancel)
+        let (yes, no, danger) = (alert.ok, alert.cancel, alert.danger)
+        self.open_dialog(d.footer(|app: &FastDir, w: f64| {
+                let ui = &app.ui
+                app.buttons(w, List.from([
+                        ui
+                            .button("cancel")
+                            .look(Look.Outline)
+                            .label(no)
+                            .on(act(|app: &mut FastDir| app.cancel_dialog())),
+                        ui
+                            .button("ok")
+                            .look(if danger { Look.Danger } else { Look.Primary })
+                            .label(yes)
+                            .on(act(|app: &mut FastDir| app.confirm_dialog())),
+                    ]))
+            }))
+    }
+
+    /// Close the topmost dialog.
+    fn close_dialog(&mut self) {
+        let _ = self.dialogs.pop()
+        self.popup = Option.None
+        self.drop_tip()
+        match self.dialogs.last() {
+            Option.Some(d) => {
+                let name = d.name.clone()
+                self.run(Effect<Msg>.focus(name))
+            }
+            Option.None => self.focus_main(),
+        }
+    }
+
+    fn cancel_dialog(&mut self) {
+        let msg = match self.dialogs.last() {
+            Option.Some(d) => d.cancel.clone(),
+            Option.None => return,
+        }
+        self.close_dialog()
+        self.act_on(msg)
+    }
+
+    fn confirm_dialog(&mut self) {
+        let msg = match self.dialogs.last() {
+            Option.Some(d) => d.ok.clone(),
+            Option.None => return,
+        }
+        self.close_dialog()
+        self.act_on(msg)
+    }
+
+    /// Run a stored handler.
+    fn act_on(&mut self, msg: Option<Msg>) {
+        if let Option.Some(Msg.Call(a)) = msg {
+            (a.get().run)(self)
+        }
+    }
+
+    /// Enter confirms and Escape cancels the topmost dialog.
+    fn dialog_key(&mut self, key: Key) {
+        let open = match self.dialogs.last() {
+            Option.Some(d) => d.closable,
+            Option.None => return,
+        }
+        if !open {
+            return
+        }
+        match key {
+            Key.Enter | Key.KeypadEnter => self.confirm_dialog(),
+            Key.Escape => self.cancel_dialog(),
+            _ => {}
+        }
+    }
+
+    /// Right-aligned footer buttons.
+    fn buttons(&self, width: f64, list: List<kit.Btn>): Element<Msg> {
+        let mut row = List<Element<Msg>>.new()
+        row.push(fill_space())
+        for b in list.into_iter() {
+            row.push(b.build())
+        }
+        // The spacer adds one more gap in front of the first button, which the free space absorbs.
+        hflex(row, self.ui.s(8.0)).width(width)
+    }
+
+    priv fn dialog_panel(&self, d: &Dialog, layer: usize): Element<Msg> {
+        let ui = &self.ui
+        let c = &ui.c
+        let edge = ui.hair()
+        let step = layer as f64 * 16.0
+        let asked = if d.wide {
+            (self.width * 0.7).clamp(680.0, 1000.0)
+        } else if d.alert {
+            d.width
+        } else {
+            ui.s(d.width)
+        }
+        let width = asked.min((self.width - 32.0).max(0.0))
+        let tallest = (self.height - 32.0 - step).max(0.0)
+        let inner = width - 2.0 * edge - 32.0
+        let base = ui.style(16.0, c.foreground, c.background, SEMIBOLD)
+        let lead = ui.px(20.0 * ui.scale)
+        let left = edge + 16.0
+        ui.begin_panel()
+        let mut parts = List<Element<Msg>>.new()
+        let mut y = edge + 16.0
+        let lines = ui.wrap_lines(d.title, &base, inner)
+        // The letters are taller than the line.
+        let spill = ui.px(3.0)
+        for line in lines.iter() {
+            parts.push(ui.line_box(line, base, lead, spill).at(left, y - spill))
+            y += lead
+        }
+        if !d.about.is_empty() {
+            let small = ui.style(14.0, c.muted_fg, c.background)
+            y += ui.s(4.0)
+            let text = ui.paragraph(d.about, small, inner)
+            let h = tall(&text)
+            parts.push(text.at(left, y))
+            y += h
+        }
+        let foot = match d.foot {
+            Option.Some(p) => Option.Some((p.get().draw)(self, inner)),
+            Option.None => Option.None,
+        }
+        let foot_h = match peek(&foot) {
+            Option.Some(f) => 16.0 + tall(f),
+            Option.None => 0.0,
+        }
+        if let Option.Some(p) = d.body {
+            y += ui.s(8.0)
+            let body = (p.get().draw)(self, inner)
+            let want = tall(&body)
+            let room = (tallest - y - foot_h - 16.0 - edge).max(0.0)
+            if want > room {
+                // The body scrolls edge to edge, so its bar sits at the dialog's right side.
+                let mut shifted = Element<Msg>.new(Kind.Stack)
+                shifted.children.push(body.width(inner).height(want).at(16.0, 0.0))
+                let full = width - 2.0 * edge
+                parts.push(ui.scroll_box("{d.name}-body", shifted, full, want).width(full).height(room).at(edge, y))
+                y += room
+            } else {
+                // Content that is too long runs into the padding, as in GPUI.
+                parts.push(body.width(inner + 16.0).at(left, y))
+                y += want
+            }
+        }
+        if let Option.Some(f) = foot {
+            y += 16.0
+            parts.push(f.width(inner).at(left, y))
+            y += foot_h - 16.0
+        }
+        y = (y + 16.0 + edge).max(ui.s(96.0))
+        if d.closable && !d.alert {
+            let close = ui
+                .button("{d.name}-close")
+                .called(self.tr("action.close"))
+                .look(Look.Ghost)
+                .size(Size.Small)
+                .icon(Icon.Close)
+                .on(
+                    act(|app: &mut FastDir| app.cancel_dialog()),
+                )
+            parts.push(close.build().at(width - edge - 8.0 - ui.s(24.0), edge + 8.0))
+        }
+        // GPUI centres the dialog in the window and then moves it up to its place.
+        let (mid_x, mid_y) = ((self.width - width) / 2.0, (self.height - y) / 2.0)
+        let x = ui.px(mid_x)
+        let y0 = ui.px(mid_y)
+        let top = ui.moved(y0, (self.height / 10.0 + step).min(self.height - 16.0 - y).max(16.0))
+        ui.end_panel(Slip { dx: mid_x - x, dy: mid_y - y0 })
+        let room = 48.0
+        let paint_ui = (*ui).clone()
+        let mut panel = Element<Msg>.new(Kind.Stack)
+        panel.children = parts
+        let card: Painter = |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+            let box = Rect.new(r.x + room, r.y + room, r.width - 2.0 * room, r.height - 2.0 * room)
+            paint_ui.shadow(f, box, 8.0, 20.0, 25.0, -5.0, 0x0000001a)
+            paint_ui.shadow(f, box, 8.0, 8.0, 10.0, -6.0, 0x0000001a)
+            paint_ui.boxed(f, box, 8.0, paint_ui.c.background, paint_ui.c.border, paint_ui.c.background)
+        }
+        let mut frame = Element<Msg>.new(Kind.Canvas)
+        frame.paint_handler = Option.Some(card)
+        frame.skip_self_hit = true
+        // Presses on the panel itself must not reach the backdrop.
+        let shield = leaf(width, y, |_f: &mut DisplayList, _r: Rect, _h: bool, _p: bool, _o: bool| {})
+        frame.children.push(shield.at(room, room))
+        panel.kind = Kind.Custom
+        let mut scope = panel.width(width).height(y).key(d.name).named(d.title).at(room, room)
+        scope = spoken(scope, Role.Dialog)
+        scope.focusable = true
+        scope.focus_scope = true
+        scope.focus_on_mount = true
+        frame.children.push(scope)
+        frame.width(width + 2.0 * room).height(y + 2.0 * room).at(x - room, top - room)
+    }
+
+    priv fn backdrop(&self, dialog: bool, closable: bool): Element<Msg> {
+        let ui = self.ui.clone()
+        let color = if dialog { ui.c.overlay } else { 0 }
+        let bar_h = ui.px(TITLE_BAR_H)
+        let mut el = leaf(self.width, self.height, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+            if (color & 255) != 0 {
+                f.rect(r.x, r.y, r.width, r.height, 0.0, color)
+            }
+        }).at(0.0, 0.0)
+        let handler: Fn(Input, Rect): Option<Msg> = |input: Input, _r: Rect|: Option<Msg> {
+            match input {
+                Input.Down(_, y) | Input.ContextMenu(_, y) => {
+                    if !dialog {
+                        return Option.Some(act(|app: &mut FastDir| { app.popup = Option.None }))
+                    }
+                    if closable && y >= bar_h {
+                        return Option.Some(act(|app: &mut FastDir| app.cancel_dialog()))
+                    }
+                    Option.Some(Msg.Noop)
+                }
+                Input.Scroll(_, _, _, _) => Option.Some(Msg.Noop),
+                _ => Option.None,
+            }
+        }
+        el.event_handler = Option.Some(EventHandler.Bounds(handler))
+        el
+    }
+
+    // ------------------------------------------------------------------
+    // Popups
+    // ------------------------------------------------------------------
+
+    fn popup_open(&self, key: str): bool {
+        match self.popup {
+            Option.Some(p) => p.key.as_str() == key,
+            Option.None => false,
+        }
+    }
+
+    /// Open a menu below a control, or close it when it is open already.
+    fn toggle_menu(&mut self, key: str, area: Rect, slip: Slip, rows: Shared<Rows>) {
+        self.drop_tip()
+        self.popup = if self.popup_open(key) { Option.None } else { Option.Some(Popup {
+                key: key.to_string(),
+                area,
+                base: 0.0,
+                slip,
+                end: false,
+                shown: Shown.Menu(rows),
+                cursor: Option.None,
+                sub: Option.None,
+            }) }
+    }
+
+    /// Open a popover below a control, lined up with its right edge.
+    fn toggle_panel(&mut self, key: str, area: Rect, slip: Slip, width: f64, body: Shared<Part>) {
+        self.drop_tip()
+        self.popup = if self.popup_open(key) { Option.None } else { Option.Some(Popup {
+                key: key.to_string(),
+                area,
+                base: 0.0,
+                slip,
+                end: true,
+                shown: Shown.Panel(body, width),
+                cursor: Option.None,
+                sub: Option.None,
+            }) }
+    }
+
+    /// Open a menu at the pointer.
+    fn context_menu_at(&mut self, x: f64, y: f64, base: f64, rows: Shared<Rows>) {
+        self.drop_tip()
+        self.popup = Option.Some(Popup {
+            key: String.new(),
+            area: Rect.new(x, y, 0.0, 0.0),
+            base,
+            slip: Slip { dx: 0.0, dy: 0.0 },
+            end: false,
+            shown: Shown.Menu(rows),
+            cursor: Option.None,
+            sub: Option.None,
+        })
+    }
+
+    priv fn popup_rows(&self): List<Entry> {
+        match self.popup {
+            Option.Some(p) => match p.shown {
+                Shown.Menu(rows) => (rows.get().list)(self),
+                Shown.Panel(_, _) => List<Entry>.new(),
+            }
+            Option.None => List<Entry>.new(),
+        }
+    }
+
+    priv fn set_cursor(&mut self, cursor: Option<usize>, sub: Option<usize>) {
+        if let Option.Some(p) = self.popup.clone() {
+            let mut p = p
+            p.cursor = cursor
+            p.sub = sub
+            self.popup = Option.Some(p)
+        }
+    }
+
+    /// Close the popup and run a row.
+    fn pick(&mut self, msg: Msg) {
+        self.popup = Option.None
+        self.act_on(Option.Some(msg))
+    }
+
+    fn popup_key(&mut self, key: Key) {
+        let (cursor, sub) = match self.popup {
+            Option.Some(p) => (p.cursor, p.sub),
+            Option.None => return,
+        }
+        if key == Key.Escape {
+            if sub.is_some() {
+                self.set_cursor(cursor, Option.None)
+            } else {
+                self.popup = Option.None
+            }
+            return
+        }
+        let rows = self.popup_rows()
+        if let Option.Some(at) = sub {
+            if let Option.Some(m) = rows[cursor orelse 0].item() {
+                match key {
+                    Key.Up => self.set_cursor(cursor, next_row(&m.sub, sub, true)),
+                    Key.Down => self.set_cursor(cursor, next_row(&m.sub, sub, false)),
+                    Key.Left => self.set_cursor(cursor, Option.None),
+                    Key.Enter => if at < m.sub.len() {
+                        if let Option.Some(row) = m.sub[at].item() {
+                            let msg = row.msg.clone()
+                            self.pick(msg)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return
+        }
+        match key {
+            Key.Up => self.set_cursor(next_row(&rows, cursor, true), Option.None),
+            Key.Down => self.set_cursor(next_row(&rows, cursor, false), Option.None),
+            Key.Enter | Key.Right => if let Option.Some(at) = cursor {
+                if let Option.Some(row) = rows[at].item() {
+                    if !row.sub.is_empty() {
+                        self.set_cursor(cursor, next_row(&row.sub, Option.None, false))
+                    } else if key == Key.Enter && !row.off {
+                        let msg = row.msg.clone()
+                        self.pick(msg)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    priv fn popup_layer(&self, p: &Popup): List<Element<Msg>> {
+        let ui = &self.ui
+        let mut out = List<Element<Msg>>.new()
+        out.push(self.backdrop(false, true))
+        let point = p.area.width == 0.0 && p.area.height == 0.0
+        let drop = if point { 0.0 } else { ui.s(4.0) }
+        match p.shown {
+            Shown.Menu(rows) => {
+                let list = (rows.get().list)(self)
+                let (w, h) = ui.menu_size(&list)
+                let (x, y) = self.place(p, w, h, drop)
+                let ui = ui.within(p.slip)
+                let mut open: Option<(f64, usize)> = Option.None
+                if let Option.Some(at) = p.cursor {
+                    if at < list.len() {
+                        if let Option.Some(m) = list[at].item() {
+                            if !m.sub.is_empty() {
+                                open = Option.Some((ui.row_top(&list, at), at))
+                            }
+                        }
+                    }
+                }
+                if let Option.Some((top, at)) = open {
+                    if let Option.Some(m) = list[at].item() {
+                        let (sw, sh) = ui.menu_size(&m.sub)
+                        // A menu near the right edge opens its submenu to the left.
+                        let sx = if x + MENU_MAX > self.width { (x - sw - 4.0).max(4.0) } else { x + w + 4.0 }
+                        let sy = (y + top).min(self.height - sh - 4.0).max(4.0) - 4.0
+                        out.push(ui.menu("popup", &list, p.cursor, Option.None).at(x - MENU_ROOM, y - MENU_ROOM))
+                        out.push(ui.menu("submenu", &m.sub, p.sub, Option.Some(at)).at(sx - MENU_ROOM, sy - MENU_ROOM))
+                    }
+                } else {
+                    out.push(ui.menu("popup", &list, p.cursor, Option.None).at(x - MENU_ROOM, y - MENU_ROOM))
+                }
+            }
+            Shown.Panel(body, width) => {
+                let inner = ui.s(width)
+                let pad = ui.s(12.0)
+                ui.begin_panel()
+                let content = (body.get().draw)(self, inner)
+                ui.end_panel(p.slip)
+                let (w, h) = (inner + 2.0 * pad, tall(&content) + 2.0 * pad)
+                let (x, y) = self.place(p, w, h, drop)
+                let paint_ui = (*ui).clone()
+                out.push(
+                    leaf(w + 32.0, h + 32.0, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                        paint_ui.popup_surface(
+                            f,
+                            Rect.new(r.x + 16.0, r.y + 16.0, r.width - 32.0, r.height - 32.0),
+                            6.0,
+                        )
+                    }).at(x - 16.0, y - 16.0),
+                )
+                out.push(content.width(inner).at(x + pad, y + pad))
+            }
+        }
+        out
+    }
+
+    /// Where a popup of a size goes: under its control, kept inside the window.
+    priv fn place(&self, p: &Popup, w: f64, h: f64, drop: f64): (f64, f64) {
+        let ui = &self.ui
+        let x = if p.end { p.area.x + p.area.width - w } else { p.area.x }
+        let y = p.area.y + p.area.height + drop
+        let to_x = x.min(self.width - w - POPUP_MARGIN).max(POPUP_MARGIN)
+        let to_y = y.min(self.height - h - POPUP_MARGIN).max(POPUP_MARGIN)
+        if p.area.width == 0.0 && p.area.height == 0.0 {
+            (ui.moved_from(0.0, to_x), ui.moved_from(p.base, to_y))
+        } else {
+            (ui.moved(p.area.x, to_x), ui.moved(p.area.y, to_y))
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Notices
+    // ------------------------------------------------------------------
+
+    fn notify(&mut self, tone: Tone, title: str, text: str) {
+        self.push_notice(tone, title, text, Option.None)
+    }
+
+    /// A message with a button; pressing it also dismisses the message.
+    fn notify_with(&mut self, tone: Tone, title: str, text: str, label: String, msg: Msg) {
+        self.push_notice(tone, title, text, Option.Some((label, msg)))
+    }
+
+    priv fn push_notice(&mut self, tone: Tone, title: str, text: str, action: Option<(String, Msg)>) {
+        let id = self.fresh_id()
+        if self.notices.len() >= 10 {
+            self.notices.remove(0)
+        }
+        let life = NOTICE_MS + if self.reduce_motion { 0 } else { NOTICE_IN_MS }
+        let ends = if action.is_some() { Option<u64>.None } else { Option.Some(clock() + life) }
+        self.notices.push(Notice {
+            id,
+            tone,
+            title: title.to_string(),
+            text: text.to_string(),
+            action,
+            born: clock(),
+            ends,
+            gone: Option.None,
+        })
+        if ends.is_some() {
+            self.run(Effect<Msg>.after(life, act(|app: &mut FastDir| app.expire_notice(id))))
+        }
+    }
+
+    /// A message without an icon.
+    fn say(&mut self, text: str) {
+        self.notify(Tone.Plain, "", text)
+    }
+
+    fn notify_info(&mut self, title: str, text: str) {
+        self.notify(Tone.Info, title, text)
+    }
+
+    fn notify_success(&mut self, title: str, text: str) {
+        self.notify(Tone.Success, title, text)
+    }
+
+    fn notify_warning(&mut self, title: str, text: str) {
+        self.notify(Tone.Warning, title, text)
+    }
+
+    fn notify_error(&mut self, title: str, text: str) {
+        self.notify(Tone.Error, title, text)
+    }
+
+    /// Hide a notice whose time is up.
+    priv fn expire_notice(&mut self, id: u64) {
+        // Leaving the notices starts the timers again.
+        if self.notice_over.is_some() {
+            return
+        }
+        let mut ends: Option<u64> = Option.None
+        for n in self.notices.iter() {
+            if n.id == id && n.gone.is_none() {
+                ends = n.ends
+            }
+        }
+        let at = ends orelse return
+        let now = clock()
+        if at > now + 20 {
+            self.run(Effect<Msg>.after(at - now, act(|app: &mut FastDir| app.expire_notice(id))))
+        } else {
+            self.dismiss_notice(id)
+        }
+    }
+
+    /// The pointer entered or left a notice. Their time stands still while it is over one.
+    priv fn hover_notices(&mut self, over: Option<u64>) {
+        let now = clock()
+        if self.notice_over.is_none() && over.is_some() {
+            self.notice_since = now
+        }
+        if self.notice_over.is_some() && over.is_none() {
+            let rest = now.saturating_sub(self.notice_since)
+            for i in 0..self.notices.len() {
+                let ends = self.notices[i].ends orelse continue
+                let id = self.notices[i].id
+                self.notices[i].ends = Option.Some(ends + rest)
+                let left = (ends + rest).saturating_sub(now)
+                self.run(Effect<Msg>.after(left, act(|app: &mut FastDir| app.expire_notice(id))))
+            }
+        }
+        self.notice_over = over
+    }
+
+    priv fn dismiss_notice(&mut self, id: u64) {
+        let now = clock()
+        for i in 0..self.notices.len() {
+            if self.notices[i].id == id && self.notices[i].gone.is_none() {
+                self.notices[i].gone = Option.Some(now)
+            }
+        }
+        let wait: u64 = if self.reduce_motion { 1 } else { NOTICE_OUT_MS }
+        self.run(Effect<Msg>.after(wait, act(|app: &mut FastDir| {
+                    app.notices.retain(|n| n.id != id)
+                    if app.notices.is_empty() || app.notice_over == Option.Some(id) {
+                        app.hover_notices(Option.None)
+                    }
+                })))
+    }
+
+    priv fn notice_layer(&self): List<Element<Msg>> {
+        let ui = &self.ui
+        let now = clock()
+        let mut out = List<Element<Msg>>.new()
+        let count = self.notices.len()
+        let open = self.notice_over.is_some()
+        let mut cards = List<(Element<Msg>, f64)>.new()
+        let mut top = 0.0
+        // Newest first: it is in front, at the top of the stack.
+        for rank in 0..count {
+            let n = &self.notices[count - 1 - rank]
+            if !open && rank >= 3 {
+                break
+            }
+            let inset = if open { 0.0 } else { ui.px(NOTICE_W * 0.05 * (rank.min(2) as f64) / 2.0) }
+            let mut slide = 0.0
+            if !self.reduce_motion {
+                if let Option.Some(at) = n.gone {
+                    slide = -45.0 * ease((now.saturating_sub(at) as f64 / NOTICE_OUT_MS as f64).min(1.0))
+                    ui.animate(16)
+                } else if now.saturating_sub(n.born) < NOTICE_IN_MS {
+                    slide = -45.0 * (1.0 - ease(now.saturating_sub(n.born) as f64 / NOTICE_IN_MS as f64))
+                    ui.animate(16)
+                }
+            }
+            let width = ui.px(NOTICE_W) - 2.0 * inset
+            let (card, h) = self.notice_card(n, width)
+            let y = if open { top } else { rank as f64 * NOTICE_STEP }
+            top += h + NOTICE_STEP
+            let x = self.width - 16.0 - NOTICE_W + inset
+            cards.push((card.at(x - 32.0, self.ui.px(TITLE_BAR_H) + 16.0 + y + slide - 32.0), h))
+        }
+        while let Option.Some((card, _)) = cards.pop() {
+            out.push(card)
+        }
+        out
+    }
+
+    priv fn notice_card(&self, n: &Notice, width: f64): (Element<Msg>, f64) {
+        let ui = &self.ui
+        let c = &ui.c
+        let edge = ui.hair()
+        let (icon, ink) = match n.tone {
+            Tone.Plain => (Option<Icon>.None, c.popover_fg),
+            Tone.Info => (Option.Some(Icon.Info), c.info),
+            Tone.Success => (Option.Some(Icon.CircleCheck), c.success),
+            Tone.Warning => (Option.Some(Icon.TriangleAlert), c.warning),
+            Tone.Error => (Option.Some(Icon.CircleX), c.danger),
+        }
+        let left = edge + ui.s(16.0) + if icon.is_some() { ui.s(24.0) } else { 0.0 }
+        let mut inner = width - left - ui.s(16.0) - edge
+        let mut button: Option<Element<Msg>> = Option.None
+        if let Option.Some((label, msg)) = n.action.clone() {
+            let id = n.id
+            let el = ui
+                .button("notice-action-{id}")
+                .size(Size.Small)
+                .look(Look.Primary)
+                .label(label)
+                .over(c.popover)
+                .on(act(|app: &mut FastDir| {
+                        app.dismiss_notice(id)
+                        app.act_on(Option.Some(msg.clone()))
+                    }))
+                .build()
+            inner -= el.preferred_width + ui.s(12.0) + ui.s(14.0)
+            button = Option.Some(el)
+        }
+        let bold = ui.style(14.0, c.foreground, c.popover, SEMIBOLD)
+        let plain = ui.style(14.0, c.foreground, c.popover)
+        let titles = if n.title.is_empty() { List<String>.new() } else { ui.wrap_lines(n.title, &bold, inner) }
+        let lines = if n.text.is_empty() { List<String>.new() } else { ui.wrap_lines(n.text, &plain, inner) }
+        let each = ui.line_height(plain.size)
+        let height = 2.0 * (edge + ui.s(14.0)) + each * ((titles.len() + lines.len()) as f64)
+        let paint_ui = (*ui).clone()
+        let pad = 32.0
+        let paint: Painter = |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+            let ui = &paint_ui
+            let box = Rect.new(r.x + pad, r.y + pad, r.width - 2.0 * pad, r.height - 2.0 * pad)
+            ui.shadow(f, box, 8.0, 10.0, 7.5, -3.0, 0x0000001a)
+            ui.shadow(f, box, 8.0, 4.0, 3.0, -4.0, 0x0000001a)
+            ui.boxed(f, box, 8.0, ui.c.popover, ui.c.border, ui.c.background)
+            if let Option.Some(face) = icon {
+                ui.icon(f, face, box.x + edge + ui.s(16.0), box.y + edge + 18.0, ui.s(16.0), ink)
+            }
+            let mut y = box.y + edge + ui.s(14.0)
+            for line in titles.iter() {
+                let _ = ui.text(f, Rect.new(box.x + left, y, inner + 1.0, each), line, &bold)
+                y += each
+            }
+            for line in lines.iter() {
+                let _ = ui.text(f, Rect.new(box.x + left, y, inner + 1.0, each), line, &plain)
+                y += each
+            }
+        }
+        let id = n.id
+        let mut back = leaf(width + 2.0 * pad, height + 2.0 * pad, paint).at(0.0, 0.0)
+        back.skip_self_hit = true
+        let mut stack = Element<Msg>.new(Kind.Stack)
+        stack.children.push(back)
+        // The card without its shadow takes the pointer.
+        let mut hit = gap(width, height).key("notice-{id}").at(pad, pad)
+        hit.event_handler = Option.Some(EventHandler.Bounds(hover_notice(id)))
+        let mut words = n.title.clone()
+        words.push_str(" ")
+        words.push_str(n.text)
+        stack.children.push(hit.named(words))
+        if let Option.Some(el) = button {
+            let x = pad + width - edge - ui.s(16.0) - ui.s(14.0) - el.preferred_width
+            let y = pad + ui.px((height - tall(&el)) / 2.0)
+            stack.children.push(keep_open(el, id).at(x, y))
+        }
+        if self.notice_over == Option.Some(id) {
+            let close = ui
+                .button("notice-close-{id}")
+                .called(self.tr("action.close"))
+                .look(Look.Ghost)
+                .size(Size.XSmall)
+                .icon(Icon.Close)
+                .over(c.popover)
+                .on(act(|app: &mut FastDir| app.dismiss_notice(id)))
+            stack.children.push(
+                keep_open(close.build(), id).at(pad + width - edge - ui.s(4.0) - ui.s(20.0), pad + edge + ui.s(4.0)),
+            )
+        }
+        let mut card = stack.width(width + 2.0 * pad).height(height + 2.0 * pad)
+        card.skip_self_hit = true
+        (card, height)
+    }
+
+    // ------------------------------------------------------------------
+    // Everything above the window, back to front
+    // ------------------------------------------------------------------
+
+    fn overlays(&self): List<Element<Msg>> {
+        // GPUI defers dialogs and popups, so they cover the notices.
+        let mut out = self.notice_layer()
+        for i in 0..self.dialogs.len() {
+            let d = &self.dialogs[i]
+            out.push(self.backdrop(true, d.closable && !d.alert))
+            out.push(self.dialog_panel(d, i))
+        }
+        if let Option.Some(p) = self.popup {
+            for el in self.popup_layer(&p).into_iter() {
+                out.push(el)
+            }
+        }
+        if let Option.Some(tip) = self.tip {
+            if tip.since > 0 {
+                out.push(self.ui.tip_box(&tip, self.width, self.height))
+            }
+        }
+        out
+    }
+}
+
+/// A button on a notice, which keeps the notice open while the pointer is on it.
+priv fn keep_open(button: Element<Msg>, id: u64): Element<Msg> {
+    let mut button = button
+    let press = button.event_handler.take()
+    let hover = hover_notice(id)
+    let both: Fn(Input, Rect): Option<Msg> = |input: Input, r: Rect|: Option<Msg> {
+        let mine = hover(input.clone(), r)
+        if mine.is_some() {
+            return mine
+        }
+        match peek(&press) {
+            Option.Some(p) => p.invoke(input, r),
+            Option.None => Option.None,
+        }
+    }
+    button.event_handler = Option.Some(EventHandler.Bounds(both))
+    button
+}
+
+priv fn hover_notice(id: u64): Fn(Input, Rect): Option<Msg> {
+    |input: Input, _r: Rect|: Option<Msg> {
+        match input {
+            Input.Enter => Option.Some(act(|app: &mut FastDir| app.hover_notices(Option.Some(id)))),
+            Input.Leave => Option.Some(act(|app: &mut FastDir| {
+                    if app.notice_over == Option.Some(id) {
+                        app.hover_notices(Option.None)
+                    }
+                })),
+            _ => Option.None,
+        }
+    }
+}
+
+/// The next row the keyboard can highlight, wrapping around.
+priv fn next_row(rows: &List<Entry>, from: Option<usize>, back: bool): Option<usize> {
+    let n = rows.len()
+    if n == 0 {
+        return Option.None
+    }
+    let mut at = from orelse (if back { 0 } else { n - 1 })
+    for _ in 0..n {
+        at = if back { (at + n - 1) % n } else { (at + 1) % n }
+        if let Option.Some(m) = rows[at].item() {
+            if !m.off {
+                return Option.Some(at)
+            }
+        }
+    }
+    from
+}

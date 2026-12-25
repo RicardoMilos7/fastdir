@@ -1,0 +1,888 @@
+/// Drawing in GPUI's look on top of Radish display lists.
+///
+/// Text is shaped with DirectWrite and drawn as one cached picture per run. Because every run knows
+/// the colour behind it, ClearType coverage is composited ahead of time and the picture holds final
+/// pixels; Radish then only copies them. Off Windows the runs use the embedded Carrot Sans face.
+
+use fonts
+use fonts.SansWeight
+use graphics
+use images.{ColorType, Image}
+use radish.{DisplayList, Rect}
+
+use colors.{Colors, fade, over}
+use dwrite.{DirectWrite, GlyphMask, LineShape, PlacedGlyph, filled}
+use fields.Field
+use grip.Grip
+use icon.Icon
+use scroll.Scroller
+
+const REGULAR: i32 = 400
+const MEDIUM: i32 = 500
+const SEMIBOLD: i32 = 600
+const BOLD: i32 = 700
+
+/// Horizontal placement inside a box.
+enum At : Copy, Clone, Eq, Debug {
+    Left,
+    Center,
+    Right,
+    /// Centred as a box of its own, whose width is a whole number of pixels.
+    Middle,
+    /// At the right as a box of its own.
+    End,
+    /// Centred letters in a box that is only as wide as they need and centred itself.
+    Snug,
+}
+
+/// Size, weight and colours of a run. `bg` is the opaque colour behind the text.
+struct TextStyle : Copy, Clone, Debug {
+    size: f64,
+    weight: i32,
+    color: u32,
+    bg: u32,
+}
+
+priv struct GlyphKey : Copy, Clone, Eq, Hash {
+    face: usize,
+    id: u32,
+    size: u32,
+    phase: u32,
+}
+
+/// A run's final pixels, placed relative to its pen origin on the baseline, in device pixels.
+priv struct RunPicture : Clone {
+    image: Option<Shared<Image>>,
+    left: i32,
+    top: i32,
+    used: u64,
+}
+
+priv struct ShapeEntry : Clone {
+    line: Shared<LineShape>,
+    used: u64,
+}
+
+/// Fonts, shaped lines and rendered pictures shared by every widget.
+struct Engine {
+    priv dw: Option<DirectWrite>,
+    priv ratios: (f64, f64, f64, f64),
+    priv contrast: f64,
+    // Windows has a separate contrast for shapes without subpixel colors, such as icons.
+    priv gray_contrast: f64,
+    priv shapes: Map<u64, ShapeEntry>,
+    priv masks: Map<GlyphKey, Shared<GlyphMask>>,
+    priv runs: Map<u64, RunPicture>,
+    priv icons: Map<u64, Shared<Image>>,
+    priv images: Map<u64, Shared<Image>>,
+    priv shadows: Map<u64, Shared<Image>>,
+    priv tick: u64,
+}
+
+const MAX_SHAPES: usize = 6000
+const MAX_RUNS: usize = 3000
+
+priv const GAMMA_ROWS: [(f64, f64, f64, f64); 13] = [
+    (0.0, 0.0, 0.0, 0.0),
+    (0.0166, -0.0807, 0.2227, -0.0751),
+    (0.0350, -0.1760, 0.4325, -0.1370),
+    (0.0543, -0.2821, 0.6302, -0.1876),
+    (0.0739, -0.3963, 0.8167, -0.2287),
+    (0.0933, -0.5161, 0.9926, -0.2616),
+    (0.1121, -0.6395, 1.1588, -0.2877),
+    (0.1300, -0.7649, 1.3159, -0.3080),
+    (0.1469, -0.8911, 1.4644, -0.3234),
+    (0.1627, -1.0170, 1.6051, -0.3347),
+    (0.1773, -1.1420, 1.7385, -0.3426),
+    (0.1908, -1.2652, 1.8650, -0.3476),
+    (0.2031, -1.3864, 1.9851, -0.3501),
+]
+
+priv fn fold(state: u64, value: u64): u64 {
+    (state ^ value).wrapping_mul(0x100000001b3) ^ (state >> 29)
+}
+
+priv fn fold_text(state: u64, text: str): u64 {
+    let mut h = state
+    for b in text.bytes() {
+        h = (h ^ (b as u64)).wrapping_mul(0x100000001b3)
+    }
+    fold(h, text.len() as u64)
+}
+
+priv const SEED: u64 = 0xcbf29ce484222325
+
+// Half values go towards zero, as in GPUI's glyph placement. At a scale such as 125% a device pixel
+// is no exact number of logical ones, so a half may arrive a hair off.
+priv fn round_down_half(v: f64): f64 {
+    let whole = v.floor()
+    let part = v - whole
+    if part > 0.500001 || (part > 0.499999 && v < 0.0) {
+        whole + 1.0
+    } else {
+        whole
+    }
+}
+
+Engine {
+    fn new(): Engine {
+        let mut contrast = 0.5
+        let mut gray_contrast = 1.0
+        let mut gamma = 1.8
+        let mut dw: Option<DirectWrite> = Option.None
+        if let Option.Some(open) = DirectWrite.open() {
+            let found = open.contrast_and_gamma()
+            contrast = found.0
+            gray_contrast = found.2
+            gamma = found.1
+            dw = Option.Some(open)
+        }
+        let row = ((gamma * 10.0).round().clamp(10.0, 22.0) as usize) - 10
+        let r = GAMMA_ROWS[row]
+        let n13 = 65536.0 / 65025.0
+        let n24 = 256.0 / 255.0
+        Engine {
+            dw,
+            ratios: (r.0 * n13, r.1 * n24, r.2 * n13, r.3 * n24),
+            contrast,
+            gray_contrast,
+            shapes: Map<u64, ShapeEntry>.new(),
+            masks: Map<GlyphKey, Shared<GlyphMask>>.new(),
+            runs: Map<u64, RunPicture>.new(),
+            icons: Map<u64, Shared<Image>>.new(),
+            images: Map<u64, Shared<Image>>.new(),
+            shadows: Map<u64, Shared<Image>>.new(),
+            tick: 0,
+        }
+    }
+
+    // Coverage corrected for one channel of the text colour (GPUI's alpha_correction.hlsl).
+    priv fn correction(&self, color: u32, channel: u32): [u8; 256] {
+        let r = ((color >> 24) & 255) as f64 / 255.0
+        let g = ((color >> 16) & 255) as f64 / 255.0
+        let b = ((color >> 8) & 255) as f64 / 255.0
+        let luma = 0.30 * r + 0.59 * g + 0.11 * b
+        let k = (if channel < 3 { self.contrast } else { self.gray_contrast }) * (4.0 * (0.75 - luma)).clamp(0.0, 1.0)
+        let level = if channel == 0 { r } else if channel == 1 { g } else if channel == 2 { b } else { luma }
+        let mut out: [u8; 256] = [0; 256]
+        let q = self.ratios
+        for i in 0..256 {
+            let raw = i as f64 / 255.0
+            let a = raw * (k + 1.0) / (raw * k + 1.0)
+            let bend = (q.0 * level + q.1) * a + (q.2 * level + q.3)
+            let done = a + a * (1.0 - a) * bend
+            out[i as usize] = (done * 255.0).round().clamp(0.0, 255.0) as u8
+        }
+        out
+    }
+
+    priv fn fallback_shape(text: str, size: f64, weight: i32): LineShape {
+        let face = fallback_font(size, weight)
+        let run = face.shape(text)
+        let mut glyphs = List<PlacedGlyph>.with_capacity(run.glyphs.len())
+        for g in run.glyphs.iter() {
+            glyphs.push(PlacedGlyph {
+                face: weight as usize,
+                id: g.id,
+                size: size as f32,
+                x: g.x as f32,
+                y: g.y as f32,
+                advance: g.advance as f32,
+            })
+        }
+        LineShape { glyphs, width: run.width, ascent: run.ascent, descent: run.descent }
+    }
+
+    /// Shape one line, reusing earlier results.
+    fn line(&mut self, text: str, size: f64, weight: i32): Shared<LineShape> {
+        let key = fold(fold_text(SEED, text), ((size * 64.0).round() as u64) << 16 | (weight as u64))
+        self.tick += 1
+        let now = self.tick
+        if let Option.Some(entry) = self.shapes.get_mut(&key) {
+            entry.used = now
+            return entry.line.clone()
+        }
+        let mut shaped: Option<LineShape> = Option.None
+        if let Option.Some(mut dw) = self.dw {
+            shaped = dw.shape(text, size, weight)
+        }
+        let line = Shared.new(
+            match shaped {
+                Option.Some(l) => l,
+                Option.None => Engine.fallback_shape(text, size, weight),
+            },
+        )
+        if self.shapes.len() >= MAX_SHAPES {
+            let floor = now.saturating_sub(MAX_SHAPES as u64)
+            self.shapes.retain(|_k: &u64, v: &ShapeEntry| v.used > floor)
+            if self.shapes.len() >= MAX_SHAPES {
+                self.shapes.clear()
+            }
+        }
+        self.shapes.insert(key, ShapeEntry { line: line.clone(), used: now })
+        line
+    }
+
+    /// The width of a line in logical pixels.
+    fn measure(&mut self, text: str, size: f64, weight: i32): f64 {
+        self.line(text, size, weight).get().width
+    }
+
+    priv fn mask(&mut self, g: &PlacedGlyph, dpi: f64, phase: u32): Shared<GlyphMask> {
+        let key = GlyphKey {
+            face: g.face,
+            id: g.id,
+            size: ((g.size as f64) * dpi * 64.0).round() as u32,
+            phase,
+        }
+        if let Option.Some(found) = self.masks.get(&key) {
+            return (*found).clone()
+        }
+        let empty = GlyphMask { left: 0, top: 0, width: 0, height: 0, coverage: List<u8>.new() }
+        let made = match self.dw {
+            Option.Some(dw) => dw.rasterize(g.face, g.id, g.size as f64, dpi, phase) orelse empty,
+            Option.None => {
+                let bits = fallback_font(g.size as f64 * dpi, g.face as i32).rasterize(g.id)
+                let mut coverage = List<u8>.with_capacity(bits.coverage.len() * 3)
+                for c in bits.coverage.iter() {
+                    coverage.push(c)
+                    coverage.push(c)
+                    coverage.push(c)
+                }
+                GlyphMask {
+                    left: bits.left,
+                    top: -bits.top,
+                    width: bits.width as i32,
+                    height: bits.height as i32,
+                    coverage,
+                }
+            }
+        }
+        let shared = Shared.new(made)
+        if self.masks.len() > 8000 {
+            self.masks.clear()
+        }
+        self.masks.insert(key, shared.clone())
+        shared
+    }
+
+    // Composite the first `count` glyphs, and an ellipsis when it is shorter than the line.
+    priv fn render(
+        &mut self,
+        line: &LineShape,
+        count: usize,
+        dots: &List<PlacedGlyph>,
+        style: &TextStyle,
+        dpi: f64,
+        phase: u32,
+    ): RunPicture {
+        let start = phase as f64 / 64.0
+        let mut placed = List<(Shared<GlyphMask>, i32, i32)>.with_capacity(count + 1)
+        let mut left: i32 = 1000000
+        let mut top: i32 = 1000000
+        let mut right: i32 = -1000000
+        let mut bottom: i32 = -1000000
+        let mut pen = 0.0
+        let total: usize = count + dots.len()
+        let mut next: usize = 0
+        while next < total {
+            let i = next
+            next += 1
+            let g = if i < count { line.glyphs[i] } else { dots[i - count] }
+            let shift = if i < count { 0.0 } else { pen }
+            if i < count {
+                pen = pen.max(g.x as f64 + g.advance as f64)
+            }
+            let x = start + (g.x as f64 + shift) * dpi
+            let quarter = round_down_half(x * 4.0) / 4.0
+            let whole = quarter.floor()
+            let mask = self.mask(&g, dpi, ((quarter - whole) * 4.0) as u32)
+            let (mw, mh, ml, mt) = (mask.get().width, mask.get().height, mask.get().left, mask.get().top)
+            if mw <= 0 || mh <= 0 {
+                continue
+            }
+            let gx = whole as i32 + ml
+            let gy = round_down_half(g.y as f64 * dpi) as i32 + mt
+            left = left.min(gx)
+            top = top.min(gy)
+            right = right.max(gx + mw)
+            bottom = bottom.max(gy + mh)
+            placed.push((mask, gx, gy))
+        }
+        if placed.is_empty() || right - left > 16000 {
+            return RunPicture { image: Option.None, left: 0, top: 0, used: self.tick }
+        }
+        let width = (right - left) as usize
+        let height = (bottom - top) as usize
+        let mut cover = filled<u8>(width * height * 3, 0)
+        for p in placed.iter() {
+            let mask = p.0.get()
+            let row = mask.width as usize * 3
+            for y in 0..mask.height as usize {
+                let mut to = ((p.2 - top) as usize + y) * width * 3 + (p.1 - left) as usize * 3
+                let mut from = y * row
+                let end = from + row
+                while from < end {
+                    let c = mask.coverage[from]
+                    if c != 0 {
+                        let had = cover[to]
+                        cover[to] = if had == 0 {
+                            c
+                        } else {
+                            (had as u32 + (c as u32) * (255 - had as u32) / 255) as u8
+                        }
+                    }
+                    from += 1
+                    to += 1
+                }
+            }
+        }
+        let color = style.color
+        let bg = style.bg
+        let alpha = color & 255
+        let mut data = filled<u8>(width * height * 4, 0)
+        let count_px = width * height
+        if (bg & 255) == 255 {
+            let red = self.correction(color, 0)
+            let green = self.correction(color, 1)
+            let blue = self.correction(color, 2)
+            let f = [(color >> 24) & 255, (color >> 16) & 255, (color >> 8) & 255]
+            let b = [(bg >> 24) & 255, (bg >> 16) & 255, (bg >> 8) & 255]
+            for i in 0..count_px {
+                let s = i * 3
+                if cover[s] == 0 && cover[s + 1] == 0 && cover[s + 2] == 0 {
+                    continue
+                }
+                let d = i * 4
+                let ar = red[cover[s] as usize] as u32 * alpha / 255
+                let ag = green[cover[s + 1] as usize] as u32 * alpha / 255
+                let ab = blue[cover[s + 2] as usize] as u32 * alpha / 255
+                data[d] = ((f[0] * ar + b[0] * (255 - ar) + 127) / 255) as u8
+                data[d + 1] = ((f[1] * ag + b[1] * (255 - ag) + 127) / 255) as u8
+                data[d + 2] = ((f[2] * ab + b[2] * (255 - ab) + 127) / 255) as u8
+                data[d + 3] = 255
+            }
+        } else {
+            let table = self.correction(color, 3)
+            for i in 0..count_px {
+                let s = i * 3
+                let sum = cover[s] as u32 + cover[s + 1] as u32 + cover[s + 2] as u32
+                if sum == 0 {
+                    continue
+                }
+                let d = i * 4
+                data[d] = ((color >> 24) & 255) as u8
+                data[d + 1] = ((color >> 16) & 255) as u8
+                data[d + 2] = ((color >> 8) & 255) as u8
+                data[d + 3] = (table[(sum / 3) as usize] as u32 * alpha / 255) as u8
+            }
+        }
+        let image = Image { width: width as u32, height: height as u32, color_type: ColorType.Rgba8, data }
+        RunPicture { image: Option.Some(Shared.new(image)), left, top, used: self.tick }
+    }
+
+    priv fn run(&mut self, text: str, style: &TextStyle, dpi: f64, phase: u32, fit: Option<f64>): (RunPicture, f64) {
+        let line = self.line(text, style.size, style.weight)
+        let mut count = line.get().glyphs.len()
+        let mut width = line.get().width
+        let mut dots = List<PlacedGlyph>.new()
+        if let Option.Some(room) = fit {
+            if width > room + 0.01 {
+                let mark = self.line("…", style.size, style.weight)
+                let limit = room - mark.get().width
+                let mut pen = 0.0
+                let mut kept: usize = 0
+                for g in line.get().glyphs.iter() {
+                    let next = g.x as f64 + g.advance as f64
+                    if next > limit {
+                        break
+                    }
+                    pen = next
+                    kept += 1
+                }
+                count = kept
+                width = pen + mark.get().width
+                dots = mark.get().glyphs.clone()
+            }
+        }
+        let mut key = fold(fold_text(SEED, text), ((style.size * 64.0).round() as u64) << 16 | (style.weight as u64))
+        key = fold(key, (style.color as u64) << 32 | (style.bg as u64))
+        key = fold(
+            key,
+            (count as u64) << 40 |
+                ((dpi * 1000.0).round() as u64) << 8 |
+                (phase as u64) << 1 |
+                (if dots.is_empty() { 0 } else { 1 }),
+        )
+        let now = self.tick
+        if let Option.Some(found) = self.runs.get_mut(&key) {
+            found.used = now
+            return ((*found).clone(), width)
+        }
+        let made = self.render(line.get(), count, &dots, style, dpi, phase)
+        if self.runs.len() >= MAX_RUNS {
+            let floor = now.saturating_sub(MAX_RUNS as u64)
+            self.runs.retain(|_k: &u64, v: &RunPicture| v.used > floor)
+            if self.runs.len() >= MAX_RUNS {
+                self.runs.clear()
+            }
+        }
+        self.runs.insert(key, made.clone())
+        (made, width)
+    }
+
+    priv fn icon_picture(&mut self, icon: Icon, side: u32, color: u32): Shared<Image> {
+        let key = fold(fold(SEED, icon.hash()), (side as u64) << 32 | (color as u64))
+        if let Option.Some(found) = self.icons.get(&key) {
+            return (*found).clone()
+        }
+        // Only the coverage matters here. Twice the size and averaged, like GPUI's smooth SVG masks.
+        let double = graphics.render_svg_with_size(icon.svg(), side * 2, side * 2).unwrap().to_rgba8()
+        let table = self.correction(color, 3)
+        let n = side as usize
+        let mut data = filled<u8>(n * n * 4, 0)
+        for y in 0..n {
+            for x in 0..n {
+                let mut sum: u32 = 0
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        sum += double.data[((y * 2 + dy as usize) * n * 2 + x * 2 + dx as usize) * 4 + 3] as u32
+                    }
+                }
+                let d = (y * n + x) * 4
+                data[d] = (color >> 24) as u8
+                data[d + 1] = ((color >> 16) & 255) as u8
+                data[d + 2] = ((color >> 8) & 255) as u8
+                data[d + 3] = (table[((sum + 2) / 4) as usize] as u32 * (color & 255) / 255) as u8
+            }
+        }
+        let image = Shared.new(Image { width: side, height: side, color_type: ColorType.Rgba8, data })
+        if self.icons.len() > 1000 {
+            self.icons.clear()
+        }
+        self.icons.insert(key, image.clone())
+        image
+    }
+
+    /// A picture that only depends on its size. `draw` runs once for each size.
+    fn cached_image(&mut self, side: u32, draw: Fn(u32): Image): Shared<Image> {
+        let key = fold(fold_text(SEED, "picture"), side as u64)
+        if let Option.Some(found) = self.icons.get(&key) {
+            return (*found).clone()
+        }
+        let image = Shared.new(draw(side))
+        self.icons.insert(key, image.clone())
+        image
+    }
+
+    // A quarter-symmetric nine-patch would be smaller; popups are few, so keep whole shadows.
+    priv fn shadow_picture(&mut self, w: u32, h: u32, radius: f64, sigma: f64): (Shared<Image>, i32) {
+        let pad = (sigma * 3.0).ceil() as i32 + 1
+        let key = fold(fold(SEED, (w as u64) << 32 | h as u64), ((radius * 16.0) as u64) << 32 | (sigma * 64.0) as u64)
+        if let Option.Some(found) = self.shadows.get(&key) {
+            return ((*found).clone(), pad)
+        }
+        let fw = w as usize + pad as usize * 2
+        let fh = h as usize + pad as usize * 2
+        // Separable: the blurred box, with the corners rounded off by the radius distance.
+        let across = blurred_edge(fw, pad as f64, w as f64, sigma)
+        let down = blurred_edge(fh, pad as f64, h as f64, sigma)
+        let mut data = filled<u8>(fw * fh * 4, 0)
+        for y in 0..fh {
+            for x in 0..fw {
+                let v = across[x] * down[y]
+                data[(y * fw + x) * 4 + 3] = (v * 255.0).round() as u8
+            }
+        }
+        let image = Shared.new(Image { width: fw as u32, height: fh as u32, color_type: ColorType.Rgba8, data })
+        if self.shadows.len() > 24 {
+            self.shadows.clear()
+        }
+        self.shadows.insert(key, image.clone())
+        (image, pad)
+    }
+}
+
+priv fn fallback_font(size: f64, weight: i32): fonts.Font {
+    fonts.Font.sans(
+        size,
+        if weight >= SEMIBOLD {
+            SansWeight.SemiBold
+        } else if weight >= MEDIUM {
+            SansWeight.Medium
+        } else {
+            SansWeight.Regular
+        },
+    )
+}
+
+// The error function's usual rational approximation.
+priv fn erf(x: f64): f64 {
+    let s = if x < 0.0 { -1.0 } else { 1.0 }
+    let a = x.abs()
+    let r = 1.0 + (0.278393 + (0.230389 + (0.000972 + 0.078108 * a) * a) * a) * a
+    let r2 = r * r
+    s * (1.0 - 1.0 / (r2 * r2))
+}
+
+priv fn blurred_edge(n: usize, start: f64, size: f64, sigma: f64): List<f64> {
+    let mut out = List<f64>.with_capacity(n)
+    let k = 0.70710678 / sigma.max(0.01)
+    for i in 0..n {
+        let p = i as f64 + 0.5 - start
+        out.push((0.5 * (erf(p * k) - erf((p - size) * k))).clamp(0.0, 1.0))
+    }
+    out
+}
+
+struct Pulse {
+    /// The control that shows the focus ring, which needs room around its box.
+    rung: Option<String>,
+    ring: bool,
+    due: Option<u64>,
+    /// The pointer is on the small arrow of the row it hovers.
+    mark: bool,
+    /// The dialog being built, whose place is only known once its height is.
+    panel: Option<Shared<Mutex<Slip>>>,
+}
+
+/// The parts of a pixel the box of a dialog lost when it was centred.
+struct Slip : Copy, Clone {
+    dx: f64,
+    dy: f64,
+}
+
+/// Everything a view helper needs to draw: the palette, the shared engine and the interface scale.
+struct Ui {
+    c: Colors,
+    engine: Shared<Mutex<Engine>>,
+    /// Scroll positions, which event handlers change between frames.
+    scrolls: Shared<Mutex<Map<String, Scroller>>>,
+    /// The grips of the dividers.
+    grips: Shared<Mutex<Map<String, Grip>>>,
+    /// Text fields by name.
+    fields: Shared<Mutex<Map<String, Field>>>,
+    /// The focus ring and the next animation frame.
+    pulse: Shared<Mutex<Pulse>>,
+    /// Interface scale: one rem is 16 pixels at 1.
+    scale: f64,
+    /// Device pixels per logical pixel.
+    dpi: f64,
+    /// The part of a pixel that Radish rounded away when it placed the element being painted.
+    dx: f64,
+    dy: f64,
+    /// The dialog or menu it is in.
+    panel: Option<Shared<Mutex<Slip>>>,
+}
+
+Ui : Clone {
+    /// A copy for an element or its painter remembers the dialog being built.
+    fn clone(&self): Ui {
+        Ui {
+            c: self.c,
+            engine: self.engine.clone(),
+            scrolls: self.scrolls.clone(),
+            grips: self.grips.clone(),
+            fields: self.fields.clone(),
+            pulse: self.pulse.clone(),
+            scale: self.scale,
+            dpi: self.dpi,
+            dx: self.dx,
+            dy: self.dy,
+            panel: if self.panel.is_some() { self.panel.clone() } else { self.pulse.get().lock(|p| p.panel.clone()) },
+        }
+    }
+}
+
+Ui {
+    fn new(colors: Colors, scale: f64): Ui {
+        Ui {
+            c: colors,
+            engine: Shared.new(Mutex.new(Engine.new())),
+            scrolls: Shared.new(Mutex.new(Map<String, Scroller>.new())),
+            grips: Shared.new(Mutex.new(Map<String, Grip>.new())),
+            fields: Shared.new(Mutex.new(Map<String, Field>.new())),
+            pulse: Shared.new(
+                Mutex.new(Pulse { rung: Option.None, ring: false, due: Option.None, mark: false, panel: Option.None }),
+            ),
+            scale,
+            dpi: 1.0,
+            dx: 0.0,
+            dy: 0.0,
+            panel: Option.None,
+        }
+    }
+
+    /// Everything built from here to `end_panel` belongs to one dialog.
+    fn begin_panel(&self) {
+        self.pulse.get().lock(|p| { p.panel = Option.Some(Shared.new(Mutex.new(Slip { dx: 0.0, dy: 0.0 }))) })
+    }
+
+    fn end_panel(&self, slip: Slip) {
+        if let Option.Some(panel) = self.pulse.get().lock(|p| p.panel.take()) {
+            panel.get().lock(|s| { *s = slip })
+        }
+    }
+
+    /// The same helpers for a popup that lost `slip`.
+    fn within(&self, slip: Slip): Ui {
+        let mut ui = (*self).clone()
+        ui.panel = Option.Some(Shared.new(Mutex.new(slip)))
+        ui
+    }
+
+    priv fn slip(&self): Slip {
+        match self.panel {
+            Option.Some(p) => p.get().lock(|s| *s),
+            Option.None => Slip { dx: 0.0, dy: 0.0 },
+        }
+    }
+
+    /// Where GPUI puts a popup that its layout has at `from` and that belongs at `to`: moved by
+    /// whole units, which then go to device pixels.
+    fn moved(&self, from: f64, to: f64): f64 {
+        from + self.px((to - from).round())
+    }
+
+    /// The same for a menu at the pointer, whose place is measured from a layer that GPUI first
+    /// moves from `base` to the top of the window. It does so in single precision.
+    fn moved_from(&self, base: f64, to: f64): f64 {
+        let base = base as f32
+        let rest = base - base.round()
+        let seen = self.px(rest as f64) as f32
+        self.px((rest + (to as f32 - seen).round()) as f64)
+    }
+
+    /// The same helpers for an element that belongs a part of a pixel further on. GPUI carries
+    /// such parts down to texts and icons, while Radish puts every element on whole pixels.
+    fn carrying(&self, dx: f64, dy: f64): Ui {
+        let mut ui = (*self).clone()
+        ui.dx = dx
+        ui.dy = dy
+        ui
+    }
+
+    /// Scale a rem-based length. Like GPUI, every authored length lands on whole device pixels.
+    fn s(&self, v: f64): f64 {
+        self.px(v * self.scale)
+    }
+
+    /// Put a length on whole device pixels.
+    fn px(&self, v: f64): f64 {
+        round_down_half(v * self.dpi) / self.dpi
+    }
+
+    /// The width of a one-pixel border.
+    fn hair(&self): f64 {
+        round_down_half(self.dpi).max(1.0) / self.dpi
+    }
+
+    /// GPUI's default line height for an already scaled font size.
+    fn line_height(&self, size: f64): f64 {
+        self.px(size * 1.618034)
+    }
+
+    /// The width GPUI gives a line of text.
+    fn text_w(&self, text: str, style: &TextStyle): f64 {
+        self.whole(self.measure(text, style))
+    }
+
+    priv fn whole(&self, width: f64): f64 {
+        (width.ceil() * self.dpi).ceil() / self.dpi
+    }
+
+    fn style(&self, size: f64, color: u32, bg: u32, weight: i32 = REGULAR): TextStyle {
+        TextStyle { size: size * self.scale, weight, color, bg }
+    }
+
+    fn measure(&self, text: str, style: &TextStyle): f64 {
+        if text.is_empty() {
+            return 0.0
+        }
+        let (size, weight) = (style.size, style.weight)
+        self.engine.get().lock(|e| e.measure(text, size, weight))
+    }
+
+    /// Draw one line in a box, vertically centred. Text wider than the box ends in an ellipsis.
+    /// Returns the drawn width.
+    fn text(&self, frame: &mut DisplayList, area: Rect, text: str, style: &TextStyle, at: At = At.Left): f64 {
+        if text.is_empty() || area.width <= 0.0 {
+            return 0.0
+        }
+        let dpi = frame.device_scale()
+        let slip = self.slip()
+        let (dx, dy) = (self.dx + slip.dx, self.dy + slip.dy)
+        let (size, weight) = (style.size, style.weight)
+        let line = self.engine.get().lock(|e| e.line(text, size, weight))
+        let width = line.get().width
+        let shown = width.min(area.width)
+        // Boxes land on whole pixels; only text aligned inside its box starts between them.
+        let area = Rect.new(
+            self.px(area.x + dx),
+            area.y,
+            self.px(area.x + dx + area.width) - self.px(area.x + dx),
+            area.height,
+        )
+        let x = match at {
+            At.Left => area.x,
+            At.Center => area.x + (area.width - shown) / 2.0,
+            At.Right => area.x + area.width - shown,
+            At.Middle => self.px(area.x + (area.width - self.whole(width).min(area.width)) / 2.0),
+            At.Snug => {
+                let box = self.whole(width).min(area.width)
+                self.px(area.x + (area.width - box) / 2.0) + (box - shown) / 2.0
+            }
+            At.End => area.x + area.width - self.whole(width).min(area.width),
+        }
+        // The line box lands on whole pixels first, and the letters are centred inside it.
+        let tall = self.line_height(size).min(area.height)
+        let top = self.px(area.y + dy + (area.height - tall) / 2.0)
+        let base = top + (tall - line.get().ascent - line.get().descent) / 2.0 + line.get().ascent
+        self.pen(frame, x, base, text, style, Option.Some(area.width), dpi)
+    }
+
+    /// Draw a line with its pen at `x` on `baseline`.
+    fn pen(
+        &self,
+        frame: &mut DisplayList,
+        x: f64,
+        baseline: f64,
+        text: str,
+        style: &TextStyle,
+        fit: Option<f64>,
+        dpi: f64,
+    ): f64 {
+        // Each letter goes to its own quarter pixel, so the start needs a finer step.
+        let fine = (x * dpi * 64.0).round() / 64.0
+        let whole = fine.floor()
+        let phase = ((fine - whole) * 64.0) as u32
+        let (picture, width) = self.engine.get().lock(|e| e.run(text, style, dpi, phase, fit))
+        if let Option.Some(image) = picture.image {
+            let left = whole + picture.left as f64
+            let top = round_down_half(baseline * dpi) + picture.top as f64
+            let (w, h) = (image.get().width as f64, image.get().height as f64)
+            frame.image(image, left / dpi, top / dpi, w / dpi, h / dpi)
+        }
+        width
+    }
+
+    /// Draw an icon whose box starts at a point.
+    fn icon(&self, frame: &mut DisplayList, icon: Icon, x: f64, y: f64, side: f64, color: u32) {
+        let dpi = frame.device_scale()
+        let slip = self.slip()
+        let (x, y) = (x + self.dx + slip.dx, y + self.dy + slip.dy)
+        let left = round_down_half(x * dpi)
+        let top = round_down_half(y * dpi)
+        let px = (round_down_half((x + side) * dpi) - left).max(1.0)
+        let image = self.engine.get().lock(|e| e.icon_picture(icon, px as u32, color))
+        frame.image(image, left / dpi, top / dpi, px / dpi, px / dpi)
+    }
+
+    /// Draw an icon centred in a box.
+    fn icon_in(&self, frame: &mut DisplayList, icon: Icon, area: Rect, side: f64, color: u32) {
+        self.icon(frame, icon, area.x + (area.width - side) / 2.0, area.y + (area.height - side) / 2.0, side, color)
+    }
+
+    /// Fill a rounded box on device pixels.
+    fn fill(&self, frame: &mut DisplayList, area: Rect, radius: f64, color: u32) {
+        if (color & 255) != 0 && area.width > 0.0 && area.height > 0.0 {
+            let r = snap(area, frame.device_scale())
+            frame.rect(r.x, r.y, r.width, r.height, radius, color)
+        }
+    }
+
+    /// A filled box with a hairline border. Both colours are composited over `below` first.
+    fn boxed(&self, frame: &mut DisplayList, area: Rect, radius: f64, color: u32, border: u32, below: u32) {
+        let dpi = frame.device_scale()
+        let r = snap(area, dpi)
+        // GPUI rounds a border to whole device pixels, but never to nothing.
+        let edge = round_down_half(dpi).max(1.0) / dpi
+        let inside = over(color, below)
+        frame.rect(r.x, r.y, r.width, r.height, radius, over(border, inside))
+        // One shape has a cleaner edge than two of the same color.
+        if over(border, inside) == inside {
+            return
+        }
+        frame.rect(
+            r.x + edge,
+            r.y + edge,
+            r.width - 2.0 * edge,
+            r.height - 2.0 * edge,
+            (radius - edge).max(0.0),
+            inside,
+        )
+    }
+
+    /// A horizontal hairline.
+    fn rule(&self, frame: &mut DisplayList, x: f64, y: f64, width: f64, color: u32) {
+        let dpi = frame.device_scale()
+        let edge = round_down_half(dpi).max(1.0) / dpi
+        let top = round_down_half(y * dpi) / dpi
+        frame.rect(x, top, width, edge, 0.0, color)
+    }
+
+    /// The hairline along the bottom edge of a box.
+    fn rule_below(&self, frame: &mut DisplayList, area: Rect, color: u32) {
+        let dpi = frame.device_scale()
+        let edge = round_down_half(dpi).max(1.0) / dpi
+        let bottom = round_down_half((area.y + area.height) * dpi) / dpi
+        frame.rect(area.x, bottom - edge, area.width, edge, 0.0, color)
+    }
+
+    /// A vertical hairline.
+    fn rule_down(&self, frame: &mut DisplayList, x: f64, y: f64, height: f64, color: u32) {
+        let dpi = frame.device_scale()
+        let edge = round_down_half(dpi).max(1.0) / dpi
+        let left = round_down_half(x * dpi) / dpi
+        frame.rect(left, y, edge, height, 0.0, color)
+    }
+
+    /// A CSS-style box shadow. `blur` is GPUI's blur radius (the Gaussian's standard deviation).
+    fn shadow(&self, frame: &mut DisplayList, area: Rect, radius: f64, dy: f64, blur: f64, spread: f64, color: u32) {
+        let dpi = frame.device_scale()
+        let r = Rect.new(area.x - spread, area.y - spread + dy, area.width + 2.0 * spread, area.height + 2.0 * spread)
+        let s = snap(r, dpi)
+        let w = (s.width * dpi).round() as u32
+        let h = (s.height * dpi).round() as u32
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return
+        }
+        let (image, pad) = self.engine.get().lock(|e| e.shadow_picture(w, h, radius * dpi, blur * dpi))
+        let (iw, ih) = (image.get().width as f64, image.get().height as f64)
+        let id = frame.texture(image)
+        let p = pad as f64 / dpi
+        // The mask is black; its tint only sets the strength.
+        frame.sprite(id, 0.0, 0.0, iw, ih, s.x - p, s.y - p, iw / dpi, ih / dpi, 0xffffff00 | (color & 255))
+    }
+}
+
+/// Snap a box to device pixels.
+/// The thickness GPUI gives a line: whole device pixels, but never none.
+fn line_px(v: f64, dpi: f64): f64 {
+    round_down_half(v * dpi).max(1.0) / dpi
+}
+
+fn snap(r: Rect, dpi: f64): Rect {
+    let x = round_down_half(r.x * dpi) / dpi
+    let y = round_down_half(r.y * dpi) / dpi
+    let right = round_down_half((r.x + r.width) * dpi) / dpi
+    let bottom = round_down_half((r.y + r.height) * dpi) / dpi
+    Rect.new(x, y, (right - x).max(0.0), (bottom - y).max(0.0))
+}
+
+test "runs_are_cached_and_ellipsized" {
+    let ui = Ui.new(Colors.dark_theme(), 1.0)
+    let mut frame = DisplayList.new(400, 60, 0x0a0a0aff)
+    let st = ui.style(14.0, ui.c.foreground, ui.c.background)
+    let long = "A label that is much too long for its box"
+    let full = ui.measure(long, &st)
+    let drawn = ui.text(&mut frame, Rect.new(0.0, 0.0, 80.0, 20.0), long, &st)
+    assert(full > 200.0 && drawn <= 80.0 && drawn > 50.0)?
+    let again = ui.text(&mut frame, Rect.new(0.0, 0.0, 80.0, 20.0), long, &st)
+    assert_eq(drawn, again)?
+    assert_eq(ui.engine.get().lock(|e| e.runs.len()), 1)?
+    assert_eq(frame.images.len(), 1)?
+    ui.icon(&mut frame, Icon.Folder, 100.0, 2.0, 14.0, ui.c.foreground)
+    ui.shadow(&mut frame, Rect.new(120.0, 10.0, 60.0, 20.0), 6.0, 4.0, 3.0, -1.0, 0x00000033)
+    assert_eq(frame.len(), 4)?
+}

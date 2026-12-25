@@ -1,0 +1,135 @@
+/// The status bar at the bottom of the window.
+
+use ops.total_size
+
+use fastdir_core.format
+use fastdir_core.model.Tree
+use radish.{DisplayList, Element, Rect}
+
+use app.{FastDir, Msg, Phase, is_under}
+use kit.leaf
+use paint.At
+use voice.plain
+
+FastDir {
+    fn status_bar(&self, width: f64): Element<Msg> {
+        let ui = self.ui.clone()
+        let left = self.status_left()
+        let right = self.status_right()
+        let named = "{left}  {right}"
+        let pad = ui.s(12.0)
+        plain(leaf(width, ui.s(26.0), |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                let edge = ui.hair()
+                ui.rule(f, r.x, r.y, r.width, ui.c.border)
+                let style = ui.style(12.0, ui.c.muted_fg, ui.c.background)
+                let inner = r.width - 2.0 * pad
+                let line = Rect.new(r.x + pad, r.y + edge, inner, r.height - edge)
+                let far = ui.text_w(right, &style).min(inner * 0.6)
+                let _ = ui.text(f, Rect.new(line.x + inner - far, line.y, far, line.height), right, &style)
+                let room = (inner - far - ui.s(16.0)).max(0.0)
+                let _ = ui.text(f, Rect.new(line.x, line.y, room, line.height), left, &style)
+            }).key("status-bar").named(named))
+    }
+
+    priv fn status_left(&self): String {
+        match self.phase {
+            Phase.Home => self.tr_fmt("status.drives", [("n", self.count(self.drives.len() as u64))]),
+            Phase.Scanning(s) => {
+                let p = s.pace()
+                let (rate, elapsed) = (self.count(p.rate), format.duration(p.elapsed))
+                match p.percent {
+                    Option.Some(v) => self.tr_fmt(
+                        "status.scanning_pct",
+                        [("pct", "{v:.0}"), ("rate", rate), ("elapsed", elapsed)],
+                    ),
+                    Option.None => self.tr_fmt("status.scanning", [("rate", rate), ("elapsed", elapsed)]),
+                }
+            }
+            Phase.Ready => {
+                if self.is_multi() {
+                    // Folders inside a selected folder are not counted twice.
+                    let size = total_size(&self.targets())
+                    return self.tr_fmt(
+                        "status.selected",
+                        [("n", self.count(self.marked.len() as u64)), ("size", self.bytes(size))],
+                    )
+                }
+                let (at, fs, _) = self.selected_fs_path() orelse return String.new()
+                let tree = self.tree.clone() orelse return String.new()
+                let size = tree.get().read(|t: &Tree| match t.get(at.as_slice()) {
+                        Option.Some(n) => n.size,
+                        Option.None => 0,
+                    })
+                "{self.display_fs_path(fs)}  ·  {self.bytes(size)}"
+            }
+        }
+    }
+
+    priv fn status_right(&self): String {
+        if let Phase.Scanning(s) = self.phase {
+            return s.progress.get().current.lock(|c: &mut String|: String { (*c).clone() })
+        }
+        let tree = self.tree.clone() orelse return String.new()
+        if !self.is_ready() {
+            return String.new()
+        }
+        if let Option.Some(d) = self.compare_diff() {
+            let totals = *d.get().totals()
+            let pct = if totals.old_size > 0 {
+                self.signed_percent(totals.net(), totals.old_size)
+            } else {
+                "—".to_string()
+            }
+            let mut text = self.tr_fmt("status.compare", [("delta", self.signed_bytes(totals.net())), ("pct", pct)])
+            if let Option.Some(free) = totals.free_delta {
+                text.push_str(self.tr_fmt("status.compare_free", [("free", self.signed_bytes(free))]))
+            }
+            return text
+        }
+        if let Option.Some(saved) = self.saved {
+            let when = if saved.scanned_at > 0 { self.date(saved.scanned_at) } else { "—".to_string() }
+            return self.tr_fmt("saved.status", [("when", when)])
+        }
+        let mut text = tree.get().read(|t: &Tree| self.scan_summary(t))
+        let (mut lasted, mut suffix) = (format.duration(std.time.Duration.from_secs(0)), String.new())
+        if let Option.Some((elapsed, cancelled)) = self.last_scan {
+            lasted = format.duration(elapsed)
+            if cancelled {
+                suffix = self.tr("status.incomplete")
+            }
+        }
+        text.push_str(self.tr_fmt("status.scanned_in", [("dur", lasted), ("suffix", suffix)]))
+        text
+    }
+
+    priv fn scan_summary(&self, t: &Tree): String {
+        let files = self.count(t.root().files as u64)
+        let folders = self.count(t.root().dirs as u64)
+        if t.is_drive_scan() {
+            let unknown = t.unknown_bytes() orelse 0
+            return self.tr_fmt(if unknown > 0 { "status.drive_full" } else { "status.drive" }, [
+                ("files", files),
+                ("folders", folders),
+                ("scanned", self.bytes(t.scanned_bytes())),
+                ("used", self.bytes(t.used_bytes())),
+                ("disk", self.bytes(t.scanned_disk_bytes())),
+                ("free", self.bytes(t.free_bytes() orelse 0)),
+                ("unknown", self.bytes(unknown)),
+            ])
+        }
+        let mut suffix = String.new()
+        for d in self.drives.iter() {
+            if is_under(t.root_path.as_str(), d.path) {
+                suffix = self.tr_fmt("status.free_suffix", [("free", self.bytes(d.free))])
+                break
+            }
+        }
+        self.tr_fmt("status.dir", [
+            ("files", files),
+            ("folders", folders),
+            ("size", self.bytes(t.root().size)),
+            ("disk", self.bytes(t.root().disk_size)),
+            ("suffix", suffix),
+        ])
+    }
+}

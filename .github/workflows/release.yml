@@ -11,7 +11,9 @@ permissions:
   contents: write
 
 env:
-  CARGO_TERM_COLOR: always
+  # The Carrot release to build with; empty means the latest stable one. It has
+  # to be newer than 0.12.1. Pin it here once such a release is out.
+  CARROT_VERSION: ""
 
 jobs:
   windows:
@@ -20,17 +22,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          # Shared with warm-cache.yml, which keeps the main cache this
-          # restores. A tag run can only read caches from its own tag or
-          # main, so saving one here would never be used again.
-          shared-key: release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install Carrot
+        shell: pwsh
+        run: |
+          irm https://raw.githubusercontent.com/RicardoMilos7/carrot/main/install.ps1 | iex
+          "$env:LOCALAPPDATA\Programs\carrot\bin" >> $env:GITHUB_PATH
 
       - name: Determine version
         id: version
@@ -40,14 +36,17 @@ jobs:
             $version = $env:GITHUB_REF_NAME.TrimStart("v")
           } else {
             # The workspace keeps a single version in [workspace.package].
-            $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
-            $version = ($meta.packages | Where-Object { $_.name -eq "fastdir" }).version
+            $version = (Select-String -Path carrot.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           }
           "version=$version" >> $env:GITHUB_OUTPUT
           Write-Host "Version: $version"
 
       - name: Build
-        run: cargo build --release --locked
+        run: carrot build --release --locked
+
+      - name: Fetch AccessKit (screen readers)
+        shell: bash
+        run: packaging/accesskit.sh windows
 
       - name: Install Inno Setup
         shell: pwsh
@@ -60,14 +59,13 @@ jobs:
         shell: pwsh
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          # build.rs renders assets/logo.svg into this icon.
-          $ico = Get-ChildItem target -Recurse -Filter fastdir.ico | Select-Object -First 1
-          if (-not $ico) { throw "fastdir.ico not found" }
+          $bin = "$pwd\target\carrot\release\bin"
           & $iscc /Qp `
             "/DAppVersion=${{ steps.version.outputs.version }}" `
-            "/DSourceExe=$pwd\target\release\fastdir.exe" `
-            "/DSourceCliExe=$pwd\target\release\fastdir-cli.exe" `
-            "/DIconFile=$($ico.FullName)" `
+            "/DSourceExe=$bin\fastdir.exe" `
+            "/DSourceCliExe=$bin\fastdir_cli.exe" `
+            "/DSpeechDir=$pwd\target\accesskit" `
+            "/DIconFile=$pwd\assets\fastdir.ico" `
             "/DOutputDir=$pwd\dist" `
             installer\fastdir.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -77,8 +75,9 @@ jobs:
         run: |
           $v = "${{ steps.version.outputs.version }}"
           New-Item -ItemType Directory -Force staging | Out-Null
-          Copy-Item target\release\fastdir.exe staging\FastDir.exe
-          Copy-Item target\release\fastdir-cli.exe staging\fastdir-cli.exe
+          Copy-Item target\carrot\release\bin\fastdir.exe staging\FastDir.exe
+          Copy-Item target\carrot\release\bin\fastdir_cli.exe staging\fastdir-cli.exe
+          Copy-Item target\accesskit\* staging\
           Copy-Item README.md staging\
           Compress-Archive -Path staging\* -DestinationPath "dist\FastDir-$v-portable-x64.zip" -Force
 
@@ -91,40 +90,18 @@ jobs:
   linux:
     name: Linux x64
     runs-on: ubuntu-24.04
-    # Built against glibc 2.35 (Ubuntu 22.04), so the binaries, the .deb and
-    # the AppImage also run on Debian 12 and other distros older than the
-    # runner. Bump only together with the oldest distro you want to support.
-    container: ubuntu:22.04
+    # The released Carrot compiler needs glibc 2.39 (Ubuntu 24.04), and what it
+    # links here needs the runner's glibc too, so older distros (Debian 12,
+    # Ubuntu 22.04) are not supported.
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - name: Prepare container
-        run: |
-          apt-get update
-          apt-get install -y sudo curl git ca-certificates jq xz-utils file
-
       - uses: actions/checkout@v4
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          # Shared with warm-cache.yml, which keeps the main cache this
-          # restores. A tag run can only read caches from its own tag or
-          # main, so saving one here would never be used again.
-          shared-key: release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Install system dependencies
+      - name: Install Carrot
         run: |
-          # Verified GPUI build inputs (gpui-kit install guide);
-          # libasound2-dev is only needed by the `speech` feature.
-          sudo apt-get install -y gcc g++ clang pkg-config libfontconfig-dev \
-            libwayland-dev libwebkit2gtk-4.1-dev libxkbcommon-x11-dev \
-            libx11-xcb-dev libssl-dev libzstd-dev libasound2-dev \
-            vulkan-validationlayers libvulkan1
+          curl -fsSL https://raw.githubusercontent.com/RicardoMilos7/carrot/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Determine version
         id: version
@@ -134,29 +111,31 @@ jobs:
             version="${GITHUB_REF_NAME#v}"
           else
             # The workspace keeps a single version in [workspace.package].
-            version=$(cargo metadata --no-deps --format-version 1 \
-              | jq -r '.packages[] | select(.name == "fastdir") | .version')
+            version=$(sed -n 's/^version = "\(.*\)"$/\1/p' carrot.toml | head -n 1)
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Version: $version"
 
       - name: Build
-        run: cargo build --release --locked
+        run: carrot build --release --locked
+
+      - name: Fetch AccessKit (screen readers)
+        shell: bash
+        run: packaging/accesskit.sh linux
 
       - name: Package tarball
         shell: bash
         run: |
           v="${{ steps.version.outputs.version }}"
           mkdir -p staging dist
-          cp target/release/fastdir staging/FastDir
-          cp target/release/fastdir-cli staging/fastdir-cli
-          cp README.md LICENSE staging/
+          cp target/carrot/release/bin/fastdir staging/FastDir
+          cp target/carrot/release/bin/fastdir_cli staging/fastdir-cli
+          cp target/accesskit/* README.md LICENSE staging/
           tar -czf "dist/FastDir-$v-linux-x64.tar.gz" -C staging .
 
       - name: Install packaging tools
         run: |
-          # No `appstream` here: 22.04's validator predates tags the
-          # metainfo uses (the `metadata` job validates with a current one).
+          sudo apt-get update
           sudo apt-get install -y dpkg-dev binutils librsvg2-bin desktop-file-utils
           curl -fsSLo nfpm.deb \
             "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_amd64.deb"
@@ -169,7 +148,7 @@ jobs:
           LINUXDEPLOY_VERSION: 1-alpha-20251107-1
 
       - name: Build .deb, .rpm and AppImage
-        run: packaging/linux/package.sh "${{ steps.version.outputs.version }}" target/release dist
+        run: packaging/linux/package.sh "${{ steps.version.outputs.version }}" target/carrot/release/bin dist
         env:
           # GitHub runners have no FUSE for the linuxdeploy AppImage itself.
           APPIMAGE_EXTRACT_AND_RUN: "1"
@@ -202,17 +181,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          # Shared with warm-cache.yml, which keeps the main cache this
-          # restores. A tag run can only read caches from its own tag or
-          # main, so saving one here would never be used again.
-          shared-key: release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install Carrot
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/RicardoMilos7/carrot/main/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Determine version
         id: version
@@ -222,27 +194,30 @@ jobs:
             version="${GITHUB_REF_NAME#v}"
           else
             # The workspace keeps a single version in [workspace.package].
-            version=$(cargo metadata --no-deps --format-version 1 \
-              | jq -r '.packages[] | select(.name == "fastdir") | .version')
+            version=$(sed -n 's/^version = "\(.*\)"$/\1/p' carrot.toml | head -n 1)
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Version: $version"
 
       - name: Build
-        run: cargo build --release --locked
+        run: carrot build --release --locked
+
+      - name: Fetch AccessKit (screen readers)
+        shell: bash
+        run: packaging/accesskit.sh macos
 
       - name: Package tarball and dmg
         shell: bash
         run: |
           v="${{ steps.version.outputs.version }}"
           mkdir -p staging dist dmg-root
-          cp target/release/fastdir staging/FastDir
-          cp target/release/fastdir-cli staging/fastdir-cli
-          cp README.md staging/
+          cp target/carrot/release/bin/fastdir staging/FastDir
+          cp target/carrot/release/bin/fastdir_cli staging/fastdir-cli
+          cp target/accesskit/* README.md staging/
           tar -czf "dist/FastDir-$v-macos-arm64.tar.gz" -C staging .
           cp staging/FastDir dmg-root/FastDir
           cp staging/fastdir-cli dmg-root/fastdir-cli
-          cp README.md dmg-root/
+          cp target/accesskit/* README.md dmg-root/
           hdiutil create -volname "FastDir $v" -srcfolder dmg-root \
             -ov -format UDZO "dist/FastDir-$v-macos-arm64.dmg"
 
@@ -262,10 +237,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { image: "debian:12", format: deb }
+          - { image: "debian:13", format: deb }
           - { image: "ubuntu:24.04", format: deb }
           - { image: "fedora:latest", format: rpm }
-          - { image: "debian:12", format: AppImage }
+          - { image: "debian:13", format: AppImage }
     container: ${{ matrix.image }}
     steps:
       - uses: actions/download-artifact@v4
@@ -288,8 +263,9 @@ jobs:
             AppImage)
               apt-get update
               # What a desktop already has; the AppImage brings the rest.
-              apt-get install -y libfontconfig1 libvulkan1 libwayland-client0 \
-                libxkbcommon0 libxkbcommon-x11-0
+              apt-get install -y libfontconfig1 libfreetype6 libharfbuzz0b \
+                libwayland-client0 libwayland-cursor0 libxkbcommon0 \
+                libx11-6 libxi6 libxcursor1
               chmod +x dist/*.AppImage
               export APPIMAGE_EXTRACT_AND_RUN=1
               fastdir=$(ls "$PWD"/dist/*.AppImage)
@@ -299,6 +275,7 @@ jobs:
             # Every shared library resolves, the files are where the desktop
             # and software centers look for them.
             ! ldd /usr/bin/fastdir /usr/bin/fastdir-cli | grep 'not found'
+            test -f /usr/lib/fastdir/libaccesskit-*.so
             test -f /usr/share/applications/io.github.enekocm7.FastDir.desktop
             test -f /usr/share/metainfo/io.github.enekocm7.FastDir.metainfo.xml
             test -f /usr/share/icons/hicolor/256x256/apps/io.github.enekocm7.FastDir.png

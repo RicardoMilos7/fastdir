@@ -1,0 +1,91 @@
+//! Measure how much memory a scanned tree keeps.
+//!
+//! ```text
+//! carrot build packages/fastdir_core --release --example scan_memory
+//! target/carrot/release/examples/scan_memory C:\
+//! ```
+//!
+//! Prints the memory the process gained by the scan (the tree, plus what the
+//! heap has not given back yet), the peak during the scan, and bytes per item.
+
+use std.env
+use std.fs
+use std.io
+use std.path
+
+use fastdir_core.scanner.{Progress, ScanOptions, scan}
+
+struct MemoryCounters : C, Copy, Clone {
+    size: u32,
+    page_faults: u32,
+    peak_working_set: usize,
+    working_set: usize,
+    quota_peak_paged: usize,
+    quota_paged: usize,
+    quota_peak_nonpaged: usize,
+    quota_nonpaged: usize,
+    pagefile: usize,
+    peak_pagefile: usize,
+}
+
+c {
+    fn GetCurrentProcess(): usize
+    fn K32GetProcessMemoryInfo(process: usize, counters: CPtr<MemoryCounters>, size: u32): i32
+}
+
+/// Bytes the process uses now, and the most it ever used.
+fn used(): (usize, usize) {
+    if target.os == target.Os.Windows {
+        let mut m = MemoryCounters {
+            size: MemoryCounters.size() as u32,
+            page_faults: 0,
+            peak_working_set: 0,
+            working_set: 0,
+            quota_peak_paged: 0,
+            quota_paged: 0,
+            quota_peak_nonpaged: 0,
+            quota_nonpaged: 0,
+            pagefile: 0,
+            peak_pagefile: 0,
+        }
+        let _ = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m as CPtr<MemoryCounters>, m.size) }
+        (m.pagefile, m.peak_pagefile)
+    } else {
+        let status = io.read_to_string("/proc/self/status") orelse String.new()
+        (status_field(status, "VmRSS:"), status_field(status, "VmHWM:"))
+    }
+}
+
+fn status_field(status: str, name: str): usize {
+    for line in status.lines() {
+        if line.starts_with(name) {
+            let kib: usize = match line[name.len()..line.len()].split_whitespace().next() {
+                Option.Some(number) => usize.parse(number) orelse 0,
+                Option.None => 0,
+            }
+            return kib * 1024
+        }
+    }
+    0
+}
+
+fn mib(bytes: usize): f64 {
+    (bytes as f64) / (1024.0 * 1024.0)
+}
+
+fn main() {
+    let args = env.args()
+    let root = path.Path.new(if args.len() > 1 { args[1].clone() } else { String.from(".") })
+    let progress = Shared.new(Progress.new())
+    let (before, _) = used()
+    let result = scan(root.clone(), progress.clone(), &ScanOptions.new())
+    let (now, peak) = used()
+    let kept = if now > before { now - before } else { 0 }
+    let items = progress.get().files.load() + progress.get().dirs.load() + 1
+    let per_item = (kept as f64) / (items as f64)
+    println("root:     {root}")
+    println("items:    {items}")
+    println("elapsed:  {result.elapsed.as_secs_f64():.2}s")
+    println("tree:     {mib(kept):.1} MiB ({per_item:.1} bytes/item)")
+    println("peak:     {mib(peak - before):.1} MiB")
+}

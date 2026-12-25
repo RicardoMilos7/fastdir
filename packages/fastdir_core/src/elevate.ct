@@ -1,0 +1,110 @@
+/// Elevation helpers: detect whether the process runs as administrator and
+/// relaunch itself elevated.
+///
+/// Scanning `C:\` without elevation skips protected folders (access denied),
+/// so those bytes are missing from the totals. The UI offers a
+/// "Restart as administrator" button that relaunches through `ShellExecuteW`
+/// with the `runas` verb, passing the current path so the elevated instance
+/// can resume the same scan. A future MFT scanner needs the same helper.
+
+use fastdir_locale.wide.{encode_utf16_z}
+
+c {
+    fn IsUserAnAdmin(): i32
+    fn ShellExecuteW(
+        hwnd: CPtr<CVoid>,
+        operation: CPtr<u16>,
+        file: CPtr<u16>,
+        parameters: CPtr<u16>,
+        directory: CPtr<u16>,
+        show_cmd: i32,
+    ): CPtr<CVoid>
+    fn GetLastError(): u32
+}
+
+/// Whether the current process runs elevated.
+///
+/// On Windows this checks `IsUserAnAdmin`. Any failure to query is treated
+/// as "not elevated" so the UI offers the restart button. On other platforms
+/// there is no UAC concept, so this returns `true` to hide the button.
+fn is_elevated(): bool {
+    if target.os == target.Os.Windows {
+        unsafe { IsUserAnAdmin() != 0 }
+    } else {
+        true
+    }
+}
+
+/// Command-line argument forwarded to the elevated instance.
+///
+/// `Option.None` when no path should be passed (drive overview). Otherwise the
+/// path is quoted so `C:\Program Files\...` survives as a single argument; the
+/// existing startup parsing in `fastdir_ui` already strips one layer of quotes
+/// and accepts a bare `C:` drive form.
+fn relaunch_args(path: Option<str>): Option<String> {
+    match path {
+        Option.Some(p) => Option.Some("\"{p}\""),
+        Option.None => Option.None,
+    }
+}
+
+/// Relaunch the current executable elevated via `ShellExecuteW` + `runas`.
+///
+/// On success the new elevated process is starting; the caller should exit
+/// so only one instance keeps scanning.
+fn restart_as_admin(path: Option<str>): Result<(), String> {
+    if target.os == target.Os.Windows {
+        let sw_shownormal: i32 = 1
+        let error_cancelled: u32 = 1223
+        let exe = env.current_exe().map_err(|e| "Could not determine executable path ({e})")?
+        let args = relaunch_args(path)
+        let verb = encode_utf16_z("runas")
+        let file = encode_utf16_z(exe)
+        let params_buf: List<u16> = match args {
+            Option.Some(a) => encode_utf16_z(a),
+            Option.None => List<u16>.new(),
+        }
+        let has_params = !params_buf.is_empty()
+        let ok = unsafe {
+            let params_ptr = if has_params { &params_buf[0] as CPtr<u16> } else { 0 as CPtr<u16> }
+            let null_hwnd = 0 as CPtr<CVoid>
+            let null_dir = 0 as CPtr<u16>
+            let rc = ShellExecuteW(
+                null_hwnd,
+                &verb[0] as CPtr<u16>,
+                &file[0] as CPtr<u16>,
+                params_ptr,
+                null_dir,
+                sw_shownormal,
+            )
+            (rc as isize) > 32
+        }
+        // `ShellExecuteW` returns a value > 32 on success.
+        if ok {
+            return Result.Ok(())
+        }
+        let code = unsafe { GetLastError() }
+        if code == error_cancelled {
+            return Result.Err(String.from("Elevation was cancelled"))
+        }
+        Result.Err("Could not restart as administrator (error {code})")
+    } else {
+        Result.Err(String.from("Restart as administrator is only supported on Windows"))
+    }
+}
+
+test "relaunch_args_quotes_the_path" {
+    assert_eq(relaunch_args(Option.None), Option.None)?
+    let p = r#"C:\Program Files\FastDir"#
+    assert_eq(relaunch_args(Option.Some(p)), Option.Some(String.from(r#""C:\Program Files\FastDir""#)))?
+}
+
+test "is_elevated_does_not_panic" {
+    let _ = is_elevated()
+}
+
+test "restart_is_unsupported_off_windows" {
+    if target.os != target.Os.Windows {
+        assert(restart_as_admin(Option.None).is_err())?
+    }
+}

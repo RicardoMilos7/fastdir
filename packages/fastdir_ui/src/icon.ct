@@ -1,0 +1,181 @@
+/// The Lucide icons used by the interface, embedded as SVG (see `icons/LICENSE-LUCIDE`).
+
+enum Icon : Copy, Clone, Eq, Hash, Debug {
+    ArrowDown,
+    ArrowUp,
+    Ban,
+    Calendar,
+    Camera,
+    ChartColumnIncreasing,
+    ChartPie,
+    Check,
+    ChevronDown,
+    ChevronLeft,
+    ChevronRight,
+    ChevronsUpDown,
+    CircleCheck,
+    CircleStop,
+    CircleX,
+    Close,
+    Copy,
+    Delete,
+    Download,
+    Ellipsis,
+    ExternalLink,
+    File,
+    FileText,
+    Folder,
+    FolderInput,
+    FolderOpen,
+    FolderSearch,
+    Funnel,
+    HardDrive,
+    House,
+    Inbox,
+    Info,
+    Loader,
+    LoaderCircle,
+    Minus,
+    Moon,
+    Pencil,
+    Play,
+    Plus,
+    Recycle,
+    Redo,
+    RefreshCw,
+    RotateCw,
+    Search,
+    Settings,
+    Shield,
+    Sun,
+    Trash,
+    TriangleAlert,
+    WindowClose,
+    WindowMaximize,
+    WindowMinimize,
+    WindowRestore,
+    X,
+    ZoomIn,
+    ZoomOut,
+}
+
+priv const ARROW_DOWN: str = embed("icons/arrow-down.svg")
+priv const ARROW_UP: str = embed("icons/arrow-up.svg")
+priv const BAN: str = embed("icons/ban.svg")
+priv const CALENDAR: str = embed("icons/calendar.svg")
+priv const CAMERA: str = embed("icons/camera.svg")
+priv const CHART_COLUMN_INCREASING: str = embed("icons/chart-column-increasing.svg")
+priv const CHART_PIE: str = embed("icons/chart-pie.svg")
+priv const CHECK: str = embed("icons/check.svg")
+priv const CHEVRON_DOWN: str = embed("icons/chevron-down.svg")
+priv const CHEVRON_LEFT: str = embed("icons/chevron-left.svg")
+priv const CHEVRON_RIGHT: str = embed("icons/chevron-right.svg")
+priv const CHEVRONS_UP_DOWN: str = embed("icons/chevrons-up-down.svg")
+priv const CIRCLE_CHECK: str = embed("icons/circle-check.svg")
+priv const CIRCLE_STOP: str = embed("icons/circle-stop.svg")
+priv const CIRCLE_X: str = embed("icons/circle-x.svg")
+priv const CLOSE: str = embed("icons/close.svg")
+priv const COPY: str = embed("icons/copy.svg")
+priv const DELETE: str = embed("icons/delete.svg")
+priv const DOWNLOAD: str = embed("icons/download.svg")
+priv const ELLIPSIS: str = embed("icons/ellipsis.svg")
+priv const EXTERNAL_LINK: str = embed("icons/external-link.svg")
+priv const FILE: str = embed("icons/file.svg")
+priv const FILE_TEXT: str = embed("icons/file-text.svg")
+priv const FOLDER: str = embed("icons/folder.svg")
+priv const FOLDER_INPUT: str = embed("icons/folder-input.svg")
+priv const FOLDER_OPEN: str = embed("icons/folder-open.svg")
+priv const FOLDER_SEARCH: str = embed("icons/folder-search.svg")
+priv const FUNNEL: str = embed("icons/funnel.svg")
+priv const HARD_DRIVE: str = embed("icons/hard-drive.svg")
+priv const HOUSE: str = embed("icons/house.svg")
+priv const INBOX: str = embed("icons/inbox.svg")
+priv const INFO: str = embed("icons/info.svg")
+priv const LOADER: str = embed("icons/loader.svg")
+priv const LOADER_CIRCLE: str = embed("icons/loader-circle.svg")
+priv const MINUS: str = embed("icons/minus.svg")
+priv const MOON: str = embed("icons/moon.svg")
+priv const PENCIL: str = embed("icons/pencil.svg")
+priv const PLAY: str = embed("icons/play.svg")
+priv const PLUS: str = embed("icons/plus.svg")
+priv const RECYCLE: str = embed("icons/recycle.svg")
+priv const REDO: str = embed("icons/redo.svg")
+priv const REFRESH_CW: str = embed("icons/refresh-cw.svg")
+priv const ROTATE_CW: str = embed("icons/rotate-cw.svg")
+priv const SEARCH: str = embed("icons/search.svg")
+priv const SETTINGS: str = embed("icons/settings.svg")
+priv const SHIELD: str = embed("icons/shield.svg")
+priv const SUN: str = embed("icons/sun.svg")
+priv const TRASH: str = embed("icons/trash.svg")
+priv const TRIANGLE_ALERT: str = embed("icons/triangle-alert.svg")
+priv const WINDOW_CLOSE: str = embed("icons/window-close.svg")
+priv const WINDOW_MAXIMIZE: str = embed("icons/window-maximize.svg")
+priv const WINDOW_MINIMIZE: str = embed("icons/window-minimize.svg")
+priv const WINDOW_RESTORE: str = embed("icons/window-restore.svg")
+priv const X: str = embed("icons/x.svg")
+priv const ZOOM_IN: str = embed("icons/zoom-in.svg")
+priv const ZOOM_OUT: str = embed("icons/zoom-out.svg")
+
+Icon {
+    /// The SVG document.
+    fn svg(self): str {
+        match self {
+            Icon.ArrowDown => ARROW_DOWN,
+            Icon.ArrowUp => ARROW_UP,
+            Icon.Ban => BAN,
+            Icon.Calendar => CALENDAR,
+            Icon.Camera => CAMERA,
+            Icon.ChartColumnIncreasing => CHART_COLUMN_INCREASING,
+            Icon.ChartPie => CHART_PIE,
+            Icon.Check => CHECK,
+            Icon.ChevronDown => CHEVRON_DOWN,
+            Icon.ChevronLeft => CHEVRON_LEFT,
+            Icon.ChevronRight => CHEVRON_RIGHT,
+            Icon.ChevronsUpDown => CHEVRONS_UP_DOWN,
+            Icon.CircleCheck => CIRCLE_CHECK,
+            Icon.CircleStop => CIRCLE_STOP,
+            Icon.CircleX => CIRCLE_X,
+            Icon.Close => CLOSE,
+            Icon.Copy => COPY,
+            Icon.Delete => DELETE,
+            Icon.Download => DOWNLOAD,
+            Icon.Ellipsis => ELLIPSIS,
+            Icon.ExternalLink => EXTERNAL_LINK,
+            Icon.File => FILE,
+            Icon.FileText => FILE_TEXT,
+            Icon.Folder => FOLDER,
+            Icon.FolderInput => FOLDER_INPUT,
+            Icon.FolderOpen => FOLDER_OPEN,
+            Icon.FolderSearch => FOLDER_SEARCH,
+            Icon.Funnel => FUNNEL,
+            Icon.HardDrive => HARD_DRIVE,
+            Icon.House => HOUSE,
+            Icon.Inbox => INBOX,
+            Icon.Info => INFO,
+            Icon.Loader => LOADER,
+            Icon.LoaderCircle => LOADER_CIRCLE,
+            Icon.Minus => MINUS,
+            Icon.Moon => MOON,
+            Icon.Pencil => PENCIL,
+            Icon.Play => PLAY,
+            Icon.Plus => PLUS,
+            Icon.Recycle => RECYCLE,
+            Icon.Redo => REDO,
+            Icon.RefreshCw => REFRESH_CW,
+            Icon.RotateCw => ROTATE_CW,
+            Icon.Search => SEARCH,
+            Icon.Settings => SETTINGS,
+            Icon.Shield => SHIELD,
+            Icon.Sun => SUN,
+            Icon.Trash => TRASH,
+            Icon.TriangleAlert => TRIANGLE_ALERT,
+            Icon.WindowClose => WINDOW_CLOSE,
+            Icon.WindowMaximize => WINDOW_MAXIMIZE,
+            Icon.WindowMinimize => WINDOW_MINIMIZE,
+            Icon.WindowRestore => WINDOW_RESTORE,
+            Icon.X => X,
+            Icon.ZoomIn => ZOOM_IN,
+            Icon.ZoomOut => ZOOM_OUT,
+        }
+    }
+}

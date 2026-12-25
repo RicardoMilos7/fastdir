@@ -1,0 +1,273 @@
+/// The deletion basket: files and folders collected while browsing, to be
+/// recycled or deleted together in one confirmed step.
+///
+/// Items are keyed by their file-system path, not by tree position, because
+/// tree positions shift whenever something is removed, rescanned or filtered.
+/// The basket is plain data so it can be tested without a GUI; the UI keeps it
+/// in sync with the current scan.
+
+/// One item in the basket.
+struct BasketItem : Clone, Debug, Eq {
+    path: path.Path,
+    is_dir: bool,
+    /// Size in bytes (a folder's whole subtree), as of the last sync.
+    size: u64,
+    /// Files and folders this item stands for, itself included.
+    items: u64,
+}
+
+/// An ordered collection of paths awaiting a bulk action.
+struct Basket : Clone, Debug, Default {
+    items_list: List<BasketItem>,
+}
+
+/// Whether two paths name the same file. Windows paths ignore case.
+priv fn same(a: &path.Path, b: &path.Path): bool {
+    if target.os == target.Os.Windows {
+        a.as_str().bytes().eq_ignore_ascii_case(b.as_str().bytes())
+    } else {
+        a.as_str() == b.as_str()
+    }
+}
+
+/// Whether `p` is strictly inside `ancestor`.
+priv fn inside(p: &path.Path, ancestor: &path.Path): bool {
+    if same(p, ancestor) {
+        return false
+    }
+    let pc = p.components()
+    let ac = ancestor.components()
+    if ac.len() >= pc.len() {
+        return false
+    }
+    let win = target.os == target.Os.Windows
+    for i in 0..ac.len() {
+        if win {
+            if !pc[i].as_str().bytes().eq_ignore_ascii_case(ac[i].as_str().bytes()) {
+                return false
+            }
+        } else if pc[i] != ac[i] {
+            return false
+        }
+    }
+    true
+}
+
+Basket {
+    fn new(): Basket {
+        Basket {
+            items_list: List<BasketItem>.new(),
+        }
+    }
+
+    /// Number of items collected (nested ones included).
+    fn len(&self): usize {
+        self.items_list.len()
+    }
+
+    fn is_empty(&self): bool {
+        self.items_list.is_empty()
+    }
+
+    fn contains(&self, p: &path.Path): bool {
+        for item in self.items_list.iter() {
+            if same(&item.path, p) {
+                return true
+            }
+        }
+        false
+    }
+
+    /// Add `item`, or refresh it when its path is already in the basket.
+    /// Returns whether it was newly added.
+    fn add(&mut self, item: BasketItem): bool {
+        for i in 0..self.items_list.len() {
+            if same(&self.items_list[i].path, &item.path) {
+                self.items_list[i] = item
+                return false
+            }
+        }
+        self.items_list.push(item)
+        true
+    }
+
+    /// Remove `p`. Returns whether it was there.
+    fn remove(&mut self, p: &path.Path): bool {
+        let before = self.items_list.len()
+        self.items_list.retain(|i: &BasketItem|: bool { !same(&i.path, p) })
+        self.items_list.len() != before
+    }
+
+    fn clear(&mut self) {
+        self.items_list.clear()
+    }
+
+    /// Every item in the order it was added.
+    fn items(&self): [BasketItem] {
+        self.items_list.as_slice()
+    }
+
+    /// Whether `p` sits inside a folder that is also in the basket, so it
+    /// is covered by that folder and must not be counted or deleted twice.
+    fn is_covered(&self, p: &path.Path): bool {
+        for item in self.items_list.iter() {
+            if item.is_dir && inside(p, &item.path) {
+                return true
+            }
+        }
+        false
+    }
+
+    /// The items an action acts on: those not inside another basket folder.
+    fn effective(&self): List<BasketItem> {
+        let mut out = List<BasketItem>.new()
+        for item in self.items_list.iter() {
+            if !self.is_covered(&item.path) {
+                out.push(item.clone())
+            }
+        }
+        out
+    }
+
+    /// Total size of `effective()` in bytes.
+    fn total_size(&self): u64 {
+        let mut sum: u64 = 0
+        for item in self.items_list.iter() {
+            if !self.is_covered(&item.path) {
+                sum += item.size
+            }
+        }
+        sum
+    }
+
+    /// Total files and folders of `effective()`, folder contents included.
+    fn total_items(&self): u64 {
+        let mut sum: u64 = 0
+        for item in self.items_list.iter() {
+            if !self.is_covered(&item.path) {
+                sum += item.items
+            }
+        }
+        sum
+    }
+
+    /// Re-measure every item with `lookup` (`None` means it is gone from the
+    /// scan and is dropped; `Some((size, items))` is its current size).
+    /// Returns how many items were dropped.
+    fn sync<F: FnMut(&path.Path): Option<(u64, u64)>>(&mut self, mut_lookup: F): usize {
+        let mut lookup = mut_lookup
+        let before = self.items_list.len()
+        let mut kept = List<BasketItem>.with_capacity(before)
+        for item in self.items_list.iter() {
+            if let Option.Some((size, items)) = lookup(&item.path) {
+                let mut next = item.clone()
+                next.size = size
+                next.items = items
+                kept.push(next)
+            }
+        }
+        self.items_list = kept
+        before - self.items_list.len()
+    }
+}
+
+priv fn test_item(p: str, is_dir: bool, size: u64): BasketItem {
+    BasketItem {
+        path: path.Path.new(p),
+        is_dir: is_dir,
+        size: size,
+        items: if is_dir { 10 } else { 1 },
+    }
+}
+
+test "add_remove_and_contains" {
+    let mut b = Basket.new()
+    assert(b.is_empty())?
+    assert(b.add(test_item("/a/one.txt", false, 5)))?
+    assert(b.add(test_item("/a/two.txt", false, 7)))?
+    assert_eq(b.len(), 2)?
+    let one = path.Path.new("/a/one.txt")
+    assert(b.contains(&one))?
+    assert(b.remove(&one))?
+    assert(!b.remove(&one))?
+    assert(!b.contains(&one))?
+    b.clear()
+    assert(b.is_empty())?
+}
+
+test "adding_twice_refreshes_instead_of_duplicating" {
+    let mut b = Basket.new()
+    assert(b.add(test_item("/a/one.txt", false, 5)))?
+    assert(!b.add(test_item("/a/one.txt", false, 9)))?
+    assert_eq(b.len(), 1)?
+    assert_eq(b.total_size(), 9)?
+}
+
+test "totals_never_count_nested_items_twice" {
+    let mut b = Basket.new()
+    b.add(test_item("/a/inner/big.bin", false, 100))
+    b.add(test_item("/a/inner", true, 300))
+    b.add(test_item("/b/other.bin", false, 50))
+    assert_eq(b.len(), 3)?
+    assert_eq(b.total_size(), 350)?
+    assert_eq(b.total_items(), 11)?
+    assert_eq(b.effective().len(), 2)?
+    assert(b.is_covered(&path.Path.new("/a/inner/big.bin")))?
+    assert(!b.is_covered(&path.Path.new("/a/inner")))?
+    assert(!b.is_covered(&path.Path.new("/a/inner2/x.bin")))?
+}
+
+test "removing_the_folder_uncovers_its_contents" {
+    let mut b = Basket.new()
+    b.add(test_item("/a/inner/big.bin", false, 100))
+    b.add(test_item("/a/inner", true, 300))
+    b.remove(&path.Path.new("/a/inner"))
+    assert_eq(b.total_size(), 100)?
+}
+
+test "sync_updates_sizes_and_drops_missing_items" {
+    let mut b = Basket.new()
+    b.add(test_item("/a/keep.bin", false, 10))
+    b.add(test_item("/a/gone.bin", false, 20))
+    b.add(test_item("/a/dir", true, 30))
+    let dropped = b.sync(|p: &path.Path|: Option<(u64, u64)> {
+        if let Option.Some(name) = p.file_name() {
+            match name.as_str() {
+                "keep.bin" => Option.Some((11, 1)),
+                "dir" => Option.Some((5, 2)),
+                _ => Option.None,
+            }
+        } else {
+            Option.None
+        }
+    })
+    assert_eq(dropped, 1)?
+    assert_eq(b.len(), 2)?
+    assert_eq(b.total_size(), 16)?
+    assert_eq(b.total_items(), 3)?
+    assert(!b.contains(&path.Path.new("/a/gone.bin")))?
+}
+
+test "order_of_insertion_is_kept" {
+    let mut b = Basket.new()
+    b.add(test_item("/z", false, 1))
+    b.add(test_item("/a", false, 1))
+    let mut names = List<String>.new()
+    for i in b.items() {
+        names.push(i.path.as_str().to_string())
+    }
+    assert_eq(names.len(), 2)?
+    assert_eq(names[0], String.from("/z"))?
+    assert_eq(names[1], String.from("/a"))?
+}
+
+test "windows_paths_ignore_case" {
+    if target.os == target.Os.Windows {
+        let mut b = Basket.new()
+        b.add(test_item(r"C:\Data\Logs", true, 10))
+        assert(b.contains(&path.Path.new(r"c:\data\logs")))?
+        assert(b.is_covered(&path.Path.new(r"C:\DATA\logs\a.log")))?
+        assert(!b.add(test_item(r"c:\data\LOGS", true, 12)))?
+        assert_eq(b.len(), 1)?
+    }
+}

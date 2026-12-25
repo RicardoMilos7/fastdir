@@ -1,0 +1,227 @@
+/// Minimal ordered JSON value builder and RFC 8259 serializer for CLI and MCP
+/// documents. Preserves insertion order of object keys, supports both compact
+/// and pretty output, and streams directly to any `rw.Write`.
+
+use std.rw.Write
+
+use fastdir_core.page.{push_indent, push_json_str}
+
+enum JsonVal : Clone, Debug {
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    Str(String),
+    Arr(List<JsonVal>),
+    Obj(List<(String, JsonVal)>),
+}
+
+JsonVal {
+    fn null(): JsonVal {
+        JsonVal.Null
+    }
+
+    fn bool_val(b: bool): JsonVal {
+        JsonVal.Bool(b)
+    }
+
+    fn int(v: i64): JsonVal {
+        JsonVal.Int(v)
+    }
+
+    fn uint(v: u64): JsonVal {
+        JsonVal.UInt(v)
+    }
+
+    fn float(v: f64): JsonVal {
+        JsonVal.Float(v)
+    }
+
+    fn str_val(s: str): JsonVal {
+        JsonVal.Str(s.to_string())
+    }
+
+    fn string(s: String): JsonVal {
+        JsonVal.Str(s)
+    }
+
+    fn opt_str(s: Option<String>): JsonVal {
+        match s {
+            Option.Some(v) => JsonVal.Str(v),
+            Option.None => JsonVal.Null,
+        }
+    }
+
+    fn opt_u64(v: Option<u64>): JsonVal {
+        match v {
+            Option.Some(n) => JsonVal.UInt(n),
+            Option.None => JsonVal.Null,
+        }
+    }
+
+    fn opt_i64(v: Option<i64>): JsonVal {
+        match v {
+            Option.Some(n) => JsonVal.Int(n),
+            Option.None => JsonVal.Null,
+        }
+    }
+
+    fn opt_usize(v: Option<usize>): JsonVal {
+        match v {
+            Option.Some(n) => JsonVal.UInt(n as u64),
+            Option.None => JsonVal.Null,
+        }
+    }
+
+    fn arr(): JsonVal {
+        JsonVal.Arr(List<JsonVal>.new())
+    }
+
+    fn obj(): JsonVal {
+        JsonVal.Obj(List<(String, JsonVal)>.new())
+    }
+
+    fn str_arr(items: [String]): JsonVal {
+        let mut out = List<JsonVal>.with_capacity(items.len())
+        for s in items {
+            out.push(JsonVal.Str(s.clone()))
+        }
+        JsonVal.Arr(out)
+    }
+
+    fn set(&mut self, key: str, val: JsonVal) {
+        match *self {
+            JsonVal.Obj(mut fields) => {
+                let mut i: usize = 0
+                while i < fields.len() {
+                    if fields[i].0.as_str() == key {
+                        fields[i].1 = val
+                        return
+                    }
+                    i += 1
+                }
+                fields.push((key.to_string(), val))
+            }
+            _ => {}
+        }
+    }
+
+    fn push(&mut self, val: JsonVal) {
+        match *self {
+            JsonVal.Arr(mut items) => items.push(val),
+            _ => {}
+        }
+    }
+
+    fn write_to_string(&self, out: &mut String, pretty: bool, depth: usize) {
+        match *self {
+            JsonVal.Null => out.push_str("null"),
+            JsonVal.Bool(b) => {
+                if b {
+                    out.push_str("true")
+                } else {
+                    out.push_str("false")
+                }
+            }
+            JsonVal.Int(v) => out.push_str("{v}"),
+            JsonVal.UInt(v) => out.push_str("{v}"),
+            JsonVal.Float(v) => {
+                if v.is_nan() || v.is_infinite() {
+                    out.push_str("null")
+                } else {
+                    out.push_str("{v}")
+                    // Whole numbers keep their point, so a reader still sees a fraction type.
+                    if v == v.floor() && v.abs() < 1.0e16 {
+                        out.push_str(".0")
+                    }
+                }
+            }
+            JsonVal.Str(s) => push_json_str(out, s.as_str()),
+            JsonVal.Arr(items) => {
+                if items.is_empty() {
+                    out.push_str("[]")
+                    return
+                }
+                out.push('[')
+                if pretty {
+                    out.push('\n')
+                }
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',')
+                        if pretty {
+                            out.push('\n')
+                        }
+                    }
+                    if pretty {
+                        push_indent(out, depth + 1)
+                    }
+                    item.write_to_string(out, pretty, depth + 1)
+                }
+                if pretty {
+                    out.push('\n')
+                    push_indent(out, depth)
+                }
+                out.push(']')
+            }
+            JsonVal.Obj(fields) => {
+                if fields.is_empty() {
+                    out.push_str("{{}}")
+                    return
+                }
+                out.push('{')
+                if pretty {
+                    out.push('\n')
+                }
+                for (i, pair) in fields.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',')
+                        if pretty {
+                            out.push('\n')
+                        }
+                    }
+                    if pretty {
+                        push_indent(out, depth + 1)
+                    }
+                    push_json_str(out, pair.0.as_str())
+                    if pretty {
+                        out.push_str(": ")
+                    } else {
+                        out.push(':')
+                    }
+                    pair.1.write_to_string(out, pretty, depth + 1)
+                }
+                if pretty {
+                    out.push('\n')
+                    push_indent(out, depth)
+                }
+                out.push('}')
+            }
+        }
+    }
+
+    fn to_compact(&self): String {
+        let mut out = String.new()
+        self.write_to_string(&mut out, false, 0)
+        out
+    }
+
+    fn to_pretty(&self): String {
+        let mut out = String.new()
+        self.write_to_string(&mut out, true, 0)
+        out
+    }
+
+    fn write_to<W: Write>(&self, w: &mut W, pretty: bool): Result<(), io.IoError> {
+        let text = if pretty { self.to_pretty() } else { self.to_compact() }
+        w.write_all(text.as_bytes())
+    }
+}
+
+fn push_json_opt_str(out: &mut String, s: Option<str>) {
+    match s {
+        Option.Some(v) => push_json_str(out, v),
+        Option.None => out.push_str("null"),
+    }
+}

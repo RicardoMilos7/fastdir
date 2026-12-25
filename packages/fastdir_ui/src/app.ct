@@ -1,0 +1,909 @@
+use ops.{FileOp, PendingOp}
+use std.fmt.Display
+use std.fs
+use std.mem
+use std.path
+use std.time
+
+use fastdir_core.basket.Basket
+use fastdir_core.categories.{CategoryMap, FileCategory}
+use fastdir_core.drives
+use fastdir_core.drives.{Drive, DriveKind}
+use fastdir_core.elevate
+use fastdir_core.filter.Filter
+use fastdir_core.format
+/// The application model: state shared by every panel, messages, settings helpers and key bindings.
+
+use fastdir_core.integration
+use fastdir_core.model.{FileEntry, Node, NodePath, OwnerTotal, Tree}
+use fastdir_core.scanner
+use fastdir_core.scanner.Progress
+use fastdir_core.sysprefs
+use fastdir_locale
+use fastdir_settings.{
+    DateFormat,
+    PercentBase,
+    Settings,
+    SizeUnit,
+    SortColumn,
+    StartupMode,
+    ThemePreference,
+    TreemapColorMode,
+    TreemapLayout,
+    WindowState,
+}
+use fastdir_updater.Release
+use radish.{Align, DisplayList, Effect, Element, Input, Key, Kind, Modifiers, Rect}
+
+use cleanup_tab.Cleanup
+use colors.Colors
+use compare.Comparison
+use compress_dialog.CompressForm
+use duplicates_tab.Duplicates
+use export_dialog.ExportForm
+use filters.FilterForm
+use lists.{ExtRow, ListTab, Row}
+use map_panel.MapPanel
+use native
+use overlay.{Dialog, Notice, Popup, Tip}
+use paint.Ui
+use saved_scan.{OpenTarget, SavedScan, classify_open_path}
+use scroll.clock
+use select.ClickMode
+use settings_dialog.ActionEditor
+use view.SplitSize
+
+/// Something to run on the model.
+struct Act {
+    run: Fn(&mut FastDir) + Send + Sync,
+}
+
+Act {
+    fn apply(&self, app: &mut FastDir) {
+        let run = &self.run
+        run(app)
+    }
+}
+
+/// Every message is a closure over the model, written where the control is built.
+enum Msg : Clone {
+    Noop,
+    Call(Shared<Act>),
+    /// The pointer entered a control that has a tooltip.
+    TipEnter(Tip),
+    TipLeave,
+    /// A control that has a tooltip was pressed.
+    TipDrop,
+}
+
+/// Wrap a handler as a message.
+fn act(run: Fn(&mut FastDir) + Send + Sync): Msg {
+    Msg.Call(Shared.new(Act { run }))
+}
+
+/// A scan in progress.
+struct Scanning : Clone {
+    progress: Shared<Progress>,
+    root: String,
+    started: time.Instant,
+    /// Used bytes of the drive, when scanning a whole drive (gives a real %).
+    expected: Option<u64>,
+}
+
+enum Phase : Clone {
+    Home,
+    Scanning(Scanning),
+    Ready,
+}
+
+/// What the window loop should do for the app.
+enum WindowAsk : Copy, Clone, Eq, Debug {
+    None,
+    Minimize,
+    ToggleMaximize,
+    Close,
+}
+
+/// Where the Tab key starts from.
+enum Focus : Copy, Clone, Eq, Debug {
+    Main,
+    Search,
+}
+
+/// The two resizable splits whose sizes are persisted.
+enum Split : Copy, Clone, Eq, Debug {
+    Main,
+    Top,
+}
+
+struct FastDir {
+    ui: Ui,
+    /// Effects queued by the current update.
+    fx: List<Effect<Msg>>,
+    /// Where keyboard input goes when no dialog is open.
+    focus: Focus,
+    /// Last message for screen readers (rendered into a polite live region).
+    announcement: String,
+    title: String,
+    window_ask: WindowAsk,
+    width: f64,
+    height: f64,
+    maximized: bool,
+    system_dark: bool,
+    reduce_motion: bool,
+    text_scale: f64,
+
+    tip: Option<Tip>,
+    popup: Option<Popup>,
+    dialogs: List<Dialog>,
+    notices: List<Notice>,
+    /// The notice under the pointer.
+    notice_over: Option<u64>,
+    /// When the pointer got there.
+    notice_since: u64,
+    next_id: u64,
+
+    drives: List<Drive>,
+    phase: Phase,
+    /// Whether the home screen lists drives (off for the "open nothing"
+    /// startup mode until the user goes home or starts a scan).
+    home_drives: bool,
+    tree: Option<Shared<RwLock<Tree>>>,
+    /// Set while the visible tree came from a saved document.
+    saved: Option<SavedScan>,
+    /// Set while the visible tree is compared with a saved scan.
+    compare: Option<Comparison>,
+    removed_sort: (SortColumn, bool),
+    removed_selected: Option<usize>,
+    dups: Duplicates,
+    cleanup: Cleanup,
+    scan_root: Option<String>,
+    last_scan: Option<(time.Duration, bool)>,
+    /// Folders that could not be read in the last finished scan (access denied).
+    last_errors: u64,
+    /// Tree generation the visible rows were built from during a live scan.
+    partial_generation: u64,
+    rows: List<Row>,
+    tab: ListTab,
+    filter: Filter,
+    filter_form: FilterForm,
+    export_form: ExportForm,
+    /// The action being added or edited in the Settings dialog.
+    action_editor: Option<ActionEditor>,
+    /// The Explorer menu entry was installed for every user of the computer.
+    machine_menu: bool,
+    compress_form: CompressForm,
+    /// The N largest files in the whole scan, sorted by `top_sort`.
+    top_files: List<FileEntry>,
+    top_stale: bool,
+    top_selected: Option<usize>,
+    top_sort: (SortColumn, bool),
+    ext_rows: List<ExtRow>,
+    expanded_categories: Set<FileCategory>,
+    /// The cursor row. With a multi-selection it is the item clicked last.
+    selected: Option<usize>,
+    /// Multi-selection, sorted. Empty means "just the cursor row". Never contains the scan root.
+    marked: List<NodePath>,
+    /// Where a Shift+click range starts.
+    anchor: Option<NodePath>,
+    /// How the last click was made, for the double click that may follow.
+    last_click: ClickMode,
+    basket: Basket,
+    selected_ext: Option<u16>,
+    selected_owner: Option<u16>,
+    owner_rows: List<OwnerTotal>,
+    owner_sort: (SortColumn, bool),
+    selected_category: Option<FileCategory>,
+    sort: (SortColumn, bool),
+    map: MapPanel,
+    main_split: SplitSize,
+    top_split: SplitSize,
+    busy: Option<String>,
+    op: Option<FileOp>,
+    /// Operations waiting to run after `op`, in order.
+    op_queue: List<PendingOp>,
+    next_op_id: u64,
+    settings: Settings,
+    /// A newer release the user can install.
+    available: Option<Shared<Release>>,
+    checking: bool,
+    updating: bool,
+}
+
+/// Base font size at 100% interface scale.
+const BASE_FONT_SIZE: f64 = 16.0
+
+/// Size of the title bar, which does not follow the interface scale.
+const TITLE_BAR_H: f64 = 34.0
+
+FastDir {
+    fn new(saved_settings: Settings, system_dark: bool): FastDir {
+        // Change colours need a comparison; a config saved during one must
+        // not leave the next launch with a grey treemap.
+        let mut settings = saved_settings
+        if settings.treemap.color_mode == TreemapColorMode.Change {
+            settings.treemap.color_mode = TreemapColorMode.Extension
+            settings.save()
+        }
+        let effective = settings.effective_sort()
+        // A comparison-only sort makes no sense for the next launch's fresh scan.
+        let column = match effective.column {
+            SortColumn.Delta | SortColumn.Status => SortColumn.Size,
+            other => other,
+        }
+        if column != effective.column {
+            settings.list.sort.column = column
+            settings.sort.column = column
+            settings.save()
+        }
+        let prefs = sysprefs.query()
+        let home_drives = settings.startup.mode != StartupMode.Empty
+        let mut app = FastDir {
+            ui: Ui.new(Colors.resolve(true), 1.0),
+            fx: List<Effect<Msg>>.new(),
+            focus: Focus.Main,
+            announcement: String.new(),
+            title: "FastDir".to_string(),
+            window_ask: WindowAsk.None,
+            width: 1440.0,
+            height: 920.0,
+            maximized: false,
+            system_dark,
+            reduce_motion: prefs.reduce_motion,
+            text_scale: prefs.text_scale as f64,
+            tip: Option.None,
+            popup: Option.None,
+            dialogs: List<Dialog>.new(),
+            notices: List<Notice>.new(),
+            notice_over: Option.None,
+            notice_since: 0,
+            next_id: 1,
+            drives: drives.list(),
+            phase: Phase.Home,
+            home_drives,
+            tree: Option.None,
+            saved: Option.None,
+            compare: Option.None,
+            removed_sort: (SortColumn.Size, true),
+            removed_selected: Option.None,
+            dups: Duplicates.new(),
+            cleanup: Cleanup.new(),
+            scan_root: Option.None,
+            last_scan: Option.None,
+            last_errors: 0,
+            partial_generation: 0,
+            rows: List<Row>.new(),
+            tab: ListTab.Tree,
+            filter: Filter.default_filter(),
+            filter_form: FilterForm.new(),
+            export_form: ExportForm.new(),
+            action_editor: Option.None,
+            machine_menu: false,
+            compress_form: CompressForm.new(),
+            top_files: List<FileEntry>.new(),
+            top_stale: true,
+            top_selected: Option.None,
+            top_sort: (SortColumn.Size, true),
+            ext_rows: List<ExtRow>.new(),
+            expanded_categories: Set<FileCategory>.new(),
+            selected: Option.None,
+            marked: List<NodePath>.new(),
+            anchor: Option.None,
+            last_click: ClickMode.Plain,
+            basket: Basket.new(),
+            selected_ext: Option.None,
+            selected_owner: Option.None,
+            owner_rows: List<OwnerTotal>.new(),
+            owner_sort: (SortColumn.Size, true),
+            selected_category: Option.None,
+            sort: (column, effective.descending),
+            map: MapPanel.new(),
+            main_split: SplitSize.new(&settings.panels.main, 0, 420.0),
+            top_split: SplitSize.new(&settings.panels.top, 1, 330.0),
+            busy: Option.None,
+            op: Option.None,
+            op_queue: List<PendingOp>.new(),
+            next_op_id: 0,
+            settings,
+            available: Option.None,
+            checking: false,
+            updating: false,
+        }
+        app.apply_theme()
+        app
+    }
+
+    /// Work that has to run once the window exists: `initial` is a folder or a saved scan from the
+    /// command line; otherwise the startup mode decides.
+    fn start(&mut self, initial: Option<String>) {
+        if let Option.Some(target) = initial.and_then(|p: String|: Option<OpenTarget> { classify_open_path(p) }) {
+            self.home_drives = true
+            match target {
+                OpenTarget.Folder(p) => self.start_scan(p),
+                OpenTarget.SavedScan(p) => self.load_saved_scan(p),
+            }
+        } else if self.settings.startup.mode == StartupMode.Last {
+            let last = self.settings.startup.last_path.clone() orelse String.new()
+            if !last.is_empty() && is_folder(last) {
+                self.home_drives = true
+                self.start_scan(last)
+            }
+        }
+        self.startup_update_tasks()
+    }
+
+    // ------------------------------------------------------------------
+    // Updates
+    // ------------------------------------------------------------------
+
+    fn handle(&mut self, message: Msg): Effect<Msg> {
+        match message {
+            Msg.Noop => {}
+            Msg.Call(a) => a.get().apply(self),
+            Msg.TipEnter(tip) => self.tip_enter(tip),
+            Msg.TipLeave => self.tip_leave(),
+            Msg.TipDrop => self.drop_tip(),
+        }
+        self.settle()
+        let mut all = Effect<Msg>.none()
+        let queued = mem.replace(&mut self.fx, List<Effect<Msg>>.new())
+        for e in queued.into_iter() {
+            all = Effect<Msg>.batch([all, e])
+        }
+        all
+    }
+
+    /// Queue an effect of the running update.
+    fn run(&mut self, effect: Effect<Msg>) {
+        self.fx.push(effect)
+    }
+
+    /// Do work on another thread and come back with a message.
+    fn spawn<F: FnOnce(): Msg + Send>(&mut self, work: F) {
+        self.fx.push(Effect<Msg>.perform(work))
+    }
+
+    fn cancel_timer(&mut self, key: str) {
+        self.fx.push(Effect<Msg>.cancel_timer(key))
+    }
+
+    fn fresh_id(&mut self): u64 {
+        self.next_id += 1
+        self.next_id
+    }
+
+    /// Bring derived state in step after an update.
+    fn settle(&mut self) {
+        self.pin_splits()
+        self.map_settle()
+    }
+
+    /// The window changed size or moved to a display with another scale.
+    fn window_changed(&mut self, width: f64, height: f64, dpi: f64, maximized: bool) {
+        self.width = width
+        self.height = height
+        self.ui.dpi = dpi
+        self.maximized = maximized
+    }
+
+    // ------------------------------------------------------------------
+    // Text and formatting
+    // ------------------------------------------------------------------
+
+    /// The configured UI language.
+    fn lang(&self): String {
+        fastdir_locale.resolve(self.settings.locale.language).to_string()
+    }
+
+    /// Localized string.
+    fn tr(&self, key: str): String {
+        fastdir_locale.t_in(self.settings.locale.language, key).to_string()
+    }
+
+    /// Localized template with `{name}` placeholders filled in.
+    fn tr_fmt<S: Display, const N: usize>(&self, key: str, args: [(str, S); N]): String {
+        fill_in(self.settings.locale.language, key, args)
+    }
+
+    /// Localized tooltip for a modifier-key shortcut.
+    fn mod_tip(&self, key: str): String {
+        self.tr_fmt(key, [("mod", mod_key())])
+    }
+
+    fn trash_name(&self): String {
+        fastdir_locale.trash_name(self.settings.locale.language).to_string()
+    }
+
+    fn reveal_label(&self): String {
+        fastdir_locale.reveal_label(self.settings.locale.language).to_string()
+    }
+
+    /// Integer with locale digit grouping.
+    fn count(&self, n: u64): String {
+        fastdir_locale.format_count(n, self.settings.locale.language)
+    }
+
+    fn drive_kind_name(&self, kind: DriveKind): String {
+        fastdir_locale.drive_kind(kind.id(), self.settings.locale.language).to_string()
+    }
+
+    /// Display name for a tree node: drive pseudo-items are translated.
+    fn display_name(&self, name: str): String {
+        match fastdir_locale.special_display(name, self.settings.locale.language) {
+            Option.Some(local) => local.to_string(),
+            Option.None => name.to_string(),
+        }
+    }
+
+    /// Display form of a file-system path: a trailing pseudo-item name is translated.
+    fn display_fs_path(&self, full: str): String {
+        let tail = path.Path.new(full).file_name() orelse String.new()
+        match fastdir_locale.special_display(tail, self.settings.locale.language) {
+            Option.Some(local) => {
+                let mut out = full[0..(full.len() - tail.len())].to_string()
+                out.push_str(local)
+                out
+            }
+            Option.None => full.to_string(),
+        }
+    }
+
+    fn decimal_sizes(&self): bool {
+        self.settings.list.size_unit == SizeUnit.Decimal
+    }
+
+    /// Size formatted with the configured unit system.
+    fn bytes(&self, n: u64): String {
+        format.bytes_with(n, self.decimal_sizes())
+    }
+
+    /// Timestamp formatted with the configured date style and locale.
+    fn date(&self, unix: i64): String {
+        format.date_with_in(
+            unix,
+            self.settings.list.date_format == DateFormat.Relative,
+            self.settings.locale.language,
+        )
+    }
+
+    /// Subtree share: of the parent folder, or of the whole scan.
+    fn percent_of(&self, tree: &Tree, at: [u32], node: &Node): String {
+        let whole = if self.settings.list.percent_base == PercentBase.Total {
+            tree.root().size
+        } else if at.is_empty() {
+            node.size
+        } else {
+            match tree.get(at[0..(at.len() - 1)]) {
+                Option.Some(p) => p.size,
+                Option.None => node.size,
+            }
+        }
+        format.percent_in(node.size, whole, self.settings.locale.language)
+    }
+
+    /// `+1.2 GB` / `-340 MB`, using the configured size units.
+    fn signed_bytes(&self, delta: i64): String {
+        if delta == 0 {
+            return self.bytes(0)
+        }
+        let sign = if delta > 0 { "+" } else { "-" }
+        "{sign}{self.bytes(delta.unsigned_abs())}"
+    }
+
+    /// `+12.3%` / `-4.0%`, relative to `whole` (the old size).
+    fn signed_percent(&self, delta: i64, whole: u64): String {
+        if whole == 0 {
+            return "—".to_string()
+        }
+        let value = delta as f64 * 100.0 / whole as f64
+        let sign = if value >= 0.0 { "+" } else { "" }
+        let text = "{sign}{value:.1}%"
+        let sep = fastdir_locale.decimal_sep(self.settings.locale.language)
+        if sep == '.' {
+            text
+        } else {
+            text.replace(".", "{sep}")
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Settings
+    // ------------------------------------------------------------------
+
+    /// Switch the interface language and persist it.
+    fn set_language(&mut self, code: str) {
+        self.settings.locale.language = code.to_string()
+        self.settings.save()
+    }
+
+    fn set_theme_preference(&mut self, theme: ThemePreference) {
+        self.settings.appearance.theme = theme
+        self.settings.save()
+        self.apply_theme()
+    }
+
+    fn is_dark(&self): bool {
+        match self.settings.appearance.theme {
+            ThemePreference.Light => false,
+            ThemePreference.Dark => true,
+            ThemePreference.System => self.system_dark,
+        }
+    }
+
+    /// Apply the saved preference; `System` reads the current Windows mode.
+    fn apply_theme(&mut self) {
+        self.ui.c = Colors.resolve(self.is_dark())
+        // Windows "Make text bigger" multiplies on top of the chosen scale.
+        self.ui.scale = (self.ui_scale() * self.text_scale).clamp(0.5, 3.0)
+    }
+
+    fn toggle_theme(&mut self) {
+        let next = if self.ui.c.dark { ThemePreference.Light } else { ThemePreference.Dark }
+        self.set_theme_preference(next)
+    }
+
+    fn ui_scale(&self): f64 {
+        (self.settings.appearance.ui_scale as f64).clamp(0.5, 2.0)
+    }
+
+    fn system_theme_changed(&mut self, dark: bool) {
+        self.system_dark = dark
+        if self.settings.appearance.theme == ThemePreference.System {
+            self.apply_theme()
+        }
+    }
+
+    fn toggle_free_space(&mut self) {
+        self.settings.treemap.show_free_space = !self.settings.treemap.show_free_space
+        self.settings.save()
+        self.map_invalidate()
+    }
+
+    fn toggle_unknown(&mut self) {
+        self.settings.treemap.show_unknown = !self.settings.treemap.show_unknown
+        self.settings.save()
+        self.map_invalidate()
+    }
+
+    /// Show or hide empty folders in the directory list.
+    fn toggle_hide_empty(&mut self) {
+        self.settings.list.hide_empty_folders = !self.settings.list.hide_empty_folders
+        self.settings.save()
+        self.rebuild_rows()
+        if let Option.Some(ix) = self.selected {
+            self.scroll_list_to(ix, scroll.Place.Center)
+        }
+    }
+
+    /// Toggle the list-only layout (hides the treemap panel).
+    fn toggle_treemap_visible(&mut self) {
+        self.settings.treemap.show = !self.settings.treemap.show
+        self.settings.save()
+    }
+
+    /// Show or hide finished folders while a scan is still running.
+    fn toggle_partial_results(&mut self) {
+        self.settings.scan.show_partial_results = !self.settings.scan.show_partial_results
+        self.settings.save()
+        let show = self.settings.scan.show_partial_results
+        if self.is_scanning() {
+            // The tree has been filling in all along; make the view catch up right away.
+            if show {
+                self.partial_generation = 0
+                self.rebuild_rows()
+            }
+            self.map.partial = show
+            self.map_invalidate()
+        }
+    }
+
+    /// Switch the treemap between logical size and size on disk.
+    fn toggle_treemap_disk_size(&mut self) {
+        self.settings.treemap.disk_size = !self.settings.treemap.disk_size
+        self.settings.save()
+        self.map_invalidate()
+    }
+
+    /// Switch the map panel between the treemap and the sunburst.
+    fn toggle_sunburst(&mut self) {
+        self.settings.treemap.layout = match self.settings.treemap.layout {
+            TreemapLayout.Treemap => TreemapLayout.Sunburst,
+            TreemapLayout.Sunburst => TreemapLayout.Treemap,
+        }
+        self.settings.save()
+        self.map_invalidate()
+    }
+
+    /// Toggle between extension/category colours and the age scale.
+    fn toggle_treemap_age_colors(&mut self) {
+        self.settings.treemap.color_mode = if self.settings.treemap.color_mode == TreemapColorMode.Age {
+            TreemapColorMode.Extension
+        } else {
+            TreemapColorMode.Age
+        }
+        self.settings.save()
+        self.map_invalidate()
+    }
+
+    /// The scanner policy built from `[scan]` settings.
+    fn scan_options(&self): scanner.ScanOptions {
+        let s = &self.settings.scan
+        let mut opts = scanner.ScanOptions.new()
+        opts.excluded_globs = s.excluded.clone()
+        opts.skip_hidden_system = s.skip_hidden_system
+        opts.follow_junctions = s.follow_junctions
+        opts.cross_volumes = s.cross_volumes
+        opts.threads = s.thread_count.map(|n: u16|: usize { (n as usize).max(1).min(64) })
+        opts.collect_owners = s.collect_owners
+        opts.skip_windows_dir = s.skip_windows_dir
+        opts.use_mft = s.use_mft
+        opts.count_streams = s.count_streams
+        opts
+    }
+
+    /// Built-in file-type categories plus the user's `[categories]` overrides.
+    fn category_map(&self): CategoryMap {
+        let mut pairs = List<(String, List<String>)>.new()
+        for (k, v) in self.settings.categories.iter() {
+            pairs.push(((*k).clone(), (*v).clone()))
+        }
+        CategoryMap.with_overrides(pairs.as_slice())
+    }
+
+    // ------------------------------------------------------------------
+    // Small state queries
+    // ------------------------------------------------------------------
+
+    fn is_scanning(&self): bool {
+        match self.phase {
+            Phase.Scanning(_) => true,
+            _ => false,
+        }
+    }
+
+    fn is_ready(&self): bool {
+        match self.phase {
+            Phase.Ready => true,
+            _ => false,
+        }
+    }
+
+    fn is_home(&self): bool {
+        match self.phase {
+            Phase.Home => true,
+            _ => false,
+        }
+    }
+
+    fn scanning(&self): Option<Scanning> {
+        match self.phase {
+            Phase.Scanning(s) => Option.Some(s.clone()),
+            _ => Option.None,
+        }
+    }
+
+    /// Whether the cursor is on a drive pseudo-item (`<Free space>`/`<Unknown>`).
+    fn selected_is_special(&self): bool {
+        match self.selected_path() {
+            Option.Some(p) => self.node_is_special(p.as_slice()),
+            Option.None => false,
+        }
+    }
+
+    fn node_is_special(&self, at: [u32]): bool {
+        let tree = self.tree.clone() orelse return false
+        tree.get().read(|t: &Tree| match t.get(at) {
+                Option.Some(n) => n.is_special(),
+                Option.None => false,
+            })
+    }
+
+    /// Queue a message for screen readers.
+    fn announce(&mut self, text: str) {
+        self.announcement = text.to_string()
+    }
+
+    /// Relaunch elevated with the folder that is open now.
+    fn restart_here(&mut self) {
+        let root = self.scan_root.clone()
+        self.restart_elevated(root)
+    }
+
+    /// Relaunch the app elevated, passing `root` so the new instance resumes the same scan.
+    fn restart_elevated(&mut self, root: Option<String>) {
+        let given = root orelse String.new()
+        let arg: Option<str> = if given.is_empty() { Option.None } else { Option.Some(given.as_str()) }
+        match elevate.restart_as_admin(arg) {
+            Result.Ok(_) => self.window_ask = WindowAsk.Close,
+            Result.Err(e) => {
+                if e == "Elevation was cancelled" {
+                    let title = self.tr("banner.elev_cancelled_title")
+                    let body = self.tr("banner.elev_cancelled_body")
+                    self.notify_info(title, body)
+                } else {
+                    let title = self.tr("banner.elev_failed_title")
+                    self.notify_error(title, e)
+                }
+            }
+        }
+    }
+
+    /// Persist window position, size and maximized state.
+    fn remember_window(&mut self, state: WindowState) {
+        self.settings.window = Option.Some(state)
+        self.settings.save()
+    }
+
+    /// Bring the context-menu switch in step with the registry.
+    fn sync_integration(&mut self) {
+        if target.os == target.Os.Windows {
+            let actual = integration.context_menu_state() != integration.ContextMenuState.Absent
+            if self.settings.integration.context_menu != actual {
+                self.settings.integration.context_menu = actual
+                self.settings.save()
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Keys
+    // ------------------------------------------------------------------
+
+    /// Put keyboard input back on the main window.
+    fn focus_main(&mut self) {
+        self.focus = Focus.Main
+        self.run(Effect<Msg>.focus("fastdir"))
+    }
+
+    /// A key that no field consumed.
+    fn key(&mut self, key: Key, mods: Modifiers) {
+        if self.popup.is_some() {
+            self.popup_key(key)
+            return
+        }
+        if !self.dialogs.is_empty() {
+            self.dialog_key(key)
+            return
+        }
+        let ctrl = mods.ctrl || mods.meta
+        let shift = mods.shift
+        if mods.alt {
+            return
+        }
+        match key {
+            Key.Up => if !ctrl {
+                if shift {
+                    self.extend_prev()
+                } else {
+                    self.select_prev()
+                }
+            }
+            Key.Down => if !ctrl {
+                if shift {
+                    self.extend_next()
+                } else {
+                    self.select_next()
+                }
+            }
+            Key.Home => if !ctrl { self.select_first() }
+            Key.End => if !ctrl { self.select_last() }
+            Key.PageUp => if !ctrl { self.page_up() }
+            Key.PageDown => if !ctrl { self.page_down() }
+            Key.Right => if !ctrl { self.expand_item() }
+            Key.Left => if !ctrl { self.collapse_item() }
+            Key.Enter => if ctrl { self.open_selected() } else { self.toggle_item() }
+            Key.Backspace => if !ctrl { self.go_parent() }
+            Key.Delete => if !ctrl {
+                if shift {
+                    self.delete_item()
+                } else {
+                    self.trash_item()
+                }
+            }
+            Key.Escape => self.stop_scan(),
+            Key.Tab => if !ctrl { self.cycle_region(if shift { 2 } else { 1 }) }
+            Key.F2 => self.rename_item(),
+            Key.F5 => if ctrl { self.rescan() } else { self.refresh_item() }
+            Key.F6 => self.toggle_free_space(),
+            Key.F7 => self.toggle_unknown(),
+            Key.F8 => self.focus_treemap(),
+            Key.Letter(ch) => if ctrl {
+                self.shortcut(ch, shift)
+            } else if ch == 'z' || ch == 'Z' {
+                if shift {
+                    self.zoom_out()
+                } else {
+                    self.zoom_in()
+                }
+            }
+            _ => {}
+        }
+    }
+
+    priv fn shortcut(&mut self, letter: char, shift: bool) {
+        match letter {
+            'e' | 'E' => if shift { self.open_export() } else { self.reveal_selected() }
+            'c' | 'C' => if shift { self.copy_path() }
+            'm' | 'M' => if !shift { self.move_item() }
+            'r' | 'R' => if !shift { self.rescan() }
+            'o' | 'O' => if shift { self.open_scan() } else { self.open_folder() }
+            't' | 'T' => if !shift { self.toggle_theme() }
+            'f' | 'F' => if shift { self.open_filters() } else { self.focus_search() }
+            'b' | 'B' => if shift { self.show_basket() } else { self.toggle_basket() }
+            ',' => self.open_settings(),
+            '1' => self.run_action_shortcut(1),
+            '2' => self.run_action_shortcut(2),
+            '3' => self.run_action_shortcut(3),
+            '4' => self.run_action_shortcut(4),
+            '5' => self.run_action_shortcut(5),
+            '6' => self.run_action_shortcut(6),
+            '7' => self.run_action_shortcut(7),
+            '8' => self.run_action_shortcut(8),
+            '9' => self.run_action_shortcut(9),
+            _ => {}
+        }
+    }
+}
+
+/// Modifier name shown in tooltips: Cmd on macOS, Ctrl everywhere else.
+fn mod_key(): str {
+    if target.os == target.Os.MacOs {
+        "Cmd"
+    } else {
+        "Ctrl"
+    }
+}
+
+/// Hand a result that can be taken only once to a handler on the model.
+fn deliver<T: Send>(value: T, done: Fn(&mut FastDir, T) + Send + Sync): Msg {
+    let slot = Shared.new(Mutex.new(Option.Some(value)))
+    act(|app: &mut FastDir| {
+        if let Option.Some(v) = slot.get().lock(|s: &mut Option<T>| s.take()) {
+            done(app, v)
+        }
+    })
+}
+
+FastDir {
+    /// Do work on another thread, then hand its result to the model.
+    fn work<T: Send>(&mut self, job: FnOnce(): T + Send, done: Fn(&mut FastDir, T) + Send + Sync) {
+        self.fx.push(Effect<Msg>.perform(|| deliver(job(), done)))
+    }
+
+    /// Ask for a folder or a file. `button` names the accept button.
+    fn choose_path(&mut self, folders: bool, button: str, done: Fn(&mut FastDir, String) + Send + Sync) {
+        let accept = button.to_string()
+        self.work(|| native.pick_path(folders, accept), |app: &mut FastDir, picked: Option<String>| {
+            if let Option.Some(p) = picked {
+                done(app, p)
+            }
+        })
+    }
+}
+
+/// Whether `at` is an existing folder.
+fn is_folder(at: str): bool {
+    match fs.metadata(at) {
+        Result.Ok(m) => m.is_dir(),
+        Result.Err(_) => false,
+    }
+}
+
+/// Localized template with `{name}` placeholders filled in.
+fn fill_in<S: Display, const N: usize>(language: str, key: str, args: [(str, S); N]): String {
+    let mut out = fastdir_locale.t_in(language, key).to_string()
+    for (name, value) in args {
+        let mark = "{{{name}}}"
+        out = out.replace(mark, "{value}")
+    }
+    out
+}
+
+/// Whether `inner` is `outer` or something inside it, comparing whole path components.
+fn is_under(inner: str, outer: str): bool {
+    if !inner.starts_with(outer) {
+        return false
+    }
+    let rest = inner[outer.len()..inner.len()]
+    rest.is_empty() || outer.ends_with("\\") || outer.ends_with("/") || rest.starts_with("\\") || rest.starts_with("/")
+}

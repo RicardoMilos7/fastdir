@@ -1,0 +1,751 @@
+/// Single-line text fields with gpui-component's look and editing keys.
+///
+/// What is typed lives next to the drawing engine, keyed by the field's name, so forms read it with
+/// `field_text` when they are applied.
+
+use radish.{CursorIcon, DisplayList, Effect, Element, Input, Key, Kind, Modifiers, Rect, Role}
+use radish.events.EventHandler
+
+use app.{FastDir, Focus, Msg, act}
+use colors.{fade, over}
+use icon.Icon
+use kit.{Entry, Look, Painter, Size, field_bg, item, leaf, tall}
+use native.{copy_text, paste_text}
+use overlay.Rows
+use paint.{At, TextStyle, Ui}
+use scroll.clock
+use voice.spoken
+
+priv const BLINK_MS: u64 = 500
+priv const REST_MS: u64 = 300
+priv const UNDO_LIMIT: usize = 200
+
+/// The state of one field. Positions are byte offsets on character boundaries.
+struct Field : Clone {
+    text: String,
+    caret: usize,
+    anchor: usize,
+    /// How far the text is scrolled to the left.
+    shift: f64,
+    /// When the caret last moved.
+    touched: u64,
+    undo: List<(String, usize)>,
+    redo: List<(String, usize)>,
+    /// The last edit typed a character, so the next one joins its undo step.
+    typing: bool,
+}
+
+Field {
+    fn new(text: str): Field {
+        Field {
+            text: text.to_string(),
+            caret: text.len(),
+            anchor: text.len(),
+            shift: 0.0,
+            touched: clock(),
+            undo: List<(String, usize)>.new(),
+            redo: List<(String, usize)>.new(),
+            typing: false,
+        }
+    }
+
+    fn range(&self): (usize, usize) {
+        (self.caret.min(self.anchor), self.caret.max(self.anchor))
+    }
+
+    fn selected(&self): String {
+        let (a, b) = self.range()
+        self.text[a..b].to_string()
+    }
+
+    priv fn move_to(&mut self, at: usize, keep: bool) {
+        self.caret = at
+        if !keep {
+            self.anchor = at
+        }
+        self.typing = false
+        self.touched = clock()
+    }
+
+    priv fn remember(&mut self) {
+        if self.undo.len() >= UNDO_LIMIT {
+            self.undo.remove(0)
+        }
+        self.undo.push((self.text.clone(), self.caret))
+        self.redo.clear()
+    }
+
+    /// Replace the selection.
+    fn insert(&mut self, with: str, typed: bool) {
+        let (a, b) = self.range()
+        if a == b && with.is_empty() {
+            return
+        }
+        if !(typed && self.typing && a == b) {
+            self.remember()
+        }
+        let mut next = self.text[0..a].to_string()
+        next.push_str(with)
+        next.push_str(self.text[b..self.text.len()])
+        self.text = next
+        self.move_to(a + with.len(), false)
+        self.typing = typed
+    }
+
+    priv fn erase(&mut self, to: usize) {
+        let (a, b) = self.range()
+        if a == b {
+            self.anchor = to
+        }
+        self.insert("", false)
+    }
+
+    priv fn step(&mut self, back: bool) {
+        let now = (self.text.clone(), self.caret)
+        let last = if back { self.undo.pop() } else { self.redo.pop() }
+        if let Option.Some((text, caret)) = last {
+            if back {
+                self.redo.push(now)
+            } else {
+                self.undo.push(now)
+            }
+            self.text = text
+            self.move_to(caret, false)
+        }
+    }
+
+    fn before(&self, at: usize): usize {
+        let mut last: usize = 0
+        for (i, _) in self.text.char_indices() {
+            if i >= at {
+                break
+            }
+            last = i
+        }
+        last
+    }
+
+    fn after(&self, at: usize): usize {
+        for (i, _) in self.text.char_indices() {
+            if i > at {
+                return i
+            }
+        }
+        self.text.len()
+    }
+
+    /// The start of the word before a position.
+    fn word_before(&self, at: usize): usize {
+        let mut to = at
+        while to > 0 && !self.word_at(self.before(to)) {
+            to = self.before(to)
+        }
+        while to > 0 && self.word_at(self.before(to)) {
+            to = self.before(to)
+        }
+        to
+    }
+
+    /// The end of the word after a position.
+    fn word_after(&self, at: usize): usize {
+        let mut to = at
+        while to < self.text.len() && !self.word_at(to) {
+            to = self.after(to)
+        }
+        while to < self.text.len() && self.word_at(to) {
+            to = self.after(to)
+        }
+        to
+    }
+
+    priv fn word_at(&self, at: usize): bool {
+        match self.text[at..self.text.len()].chars().next() {
+            Option.Some(ch) => ch.is_alphanumeric() || ch == '_',
+            Option.None => false,
+        }
+    }
+
+    /// Handle an editing key. Returns false for keys the field leaves to its surroundings.
+    fn key(&mut self, key: Key, mods: Modifiers): bool {
+        let ctrl = mods.ctrl || mods.meta
+        let (from, to) = self.range()
+        match key {
+            Key.Left => {
+                let at = if ctrl {
+                    self.word_before(self.caret)
+                } else if from != to && !mods.shift {
+                    from
+                } else {
+                    self.before(self.caret)
+                }
+                self.move_to(at, mods.shift)
+            }
+            Key.Right => {
+                let at = if ctrl {
+                    self.word_after(self.caret)
+                } else if from != to && !mods.shift {
+                    to
+                } else {
+                    self.after(self.caret)
+                }
+                self.move_to(at, mods.shift)
+            }
+            Key.Home => self.move_to(0, mods.shift),
+            Key.End => {
+                let end = self.text.len()
+                self.move_to(end, mods.shift)
+            }
+            Key.Backspace => {
+                let at = if ctrl { self.word_before(self.caret) } else { self.before(self.caret) }
+                self.erase(at)
+            }
+            Key.Delete => {
+                let at = if ctrl { self.word_after(self.caret) } else { self.after(self.caret) }
+                self.erase(at)
+            }
+            Key.Letter(ch) if ctrl => match ch {
+                'a' | 'A' => self.select_all(),
+                'c' | 'C' if !mods.shift => self.copy(),
+                'x' | 'X' => self.cut(),
+                'v' | 'V' => self.paste(),
+                'z' | 'Z' => self.step(true),
+                'y' | 'Y' => self.step(false),
+                _ => return false,
+            }
+            Key.Up | Key.Down | Key.PageUp | Key.PageDown => {}
+            // Characters arrive as text.
+            Key.Letter(_) | Key.Space => return !ctrl && !mods.alt,
+            _ => return false,
+        }
+        true
+    }
+
+    fn select_all(&mut self) {
+        self.anchor = 0
+        self.caret = self.text.len()
+        self.typing = false
+        self.touched = clock()
+    }
+
+    fn copy(&self) {
+        let part = self.selected()
+        if !part.is_empty() {
+            let _ = copy_text(part)
+        }
+    }
+
+    fn cut(&mut self) {
+        self.copy()
+        let to = self.caret
+        self.erase(to)
+    }
+
+    fn paste(&mut self) {
+        if let Option.Some(text) = paste_text() {
+            self.insert(one_line(text), false)
+        }
+    }
+
+    /// Select the word at a position.
+    priv fn select_word(&mut self, at: usize) {
+        let mut a = at
+        let mut b = at
+        while a > 0 && self.word_at(self.before(a)) {
+            a = self.before(a)
+        }
+        while b < self.text.len() && self.word_at(b) {
+            b = self.after(b)
+        }
+        self.anchor = a
+        self.caret = b
+        self.typing = false
+        self.touched = clock()
+    }
+}
+
+/// Drop line breaks and other control characters.
+priv fn one_line(text: str): String {
+    let mut out = String.new()
+    for ch in text.chars() {
+        if ch as u32 >= 32 && ch as u32 != 127 {
+            out.push(ch)
+        }
+    }
+    out
+}
+
+/// A text field under construction.
+struct FieldBuilder {
+    ui: Ui,
+    id: String,
+    hint: String,
+    called: String,
+    size: Size,
+    width: f64,
+    /// What the button that empties the field is called; no button without a name.
+    cleanable: String,
+    prefix: Option<Icon>,
+    off: bool,
+    flush: bool,
+    below: u32,
+    change: Option<Fn(str): Msg + Send + Sync>,
+    enter: Option<Msg>,
+}
+
+Ui {
+    /// A text field. `width` is in logical pixels.
+    fn field(&self, id: str, width: f64): FieldBuilder {
+        FieldBuilder {
+            ui: (*self).clone(),
+            id: id.to_string(),
+            hint: String.new(),
+            called: String.new(),
+            size: Size.Medium,
+            width,
+            cleanable: String.new(),
+            prefix: Option.None,
+            off: false,
+            flush: false,
+            below: self.c.background,
+            change: Option.None,
+            enter: Option.None,
+        }
+    }
+
+    fn field_text(&self, id: str): String {
+        let name = id.to_string()
+        self.fields.get().lock(|all| match all.get(&name) {
+                Option.Some(f) => f.text.clone(),
+                Option.None => String.new(),
+            })
+    }
+
+    fn set_field(&self, id: str, text: str) {
+        let name = id.to_string()
+        self.fields.get().lock(|all| { all.insert(name, Field.new(text)) })
+    }
+
+    priv fn put_field(&self, id: str, f: Field) {
+        let name = id.to_string()
+        self.fields.get().lock(|all| { all.insert(name, f) })
+    }
+
+    priv fn field_state(&self, id: str): Field {
+        let name = id.to_string()
+        self.fields.get().lock(|all| match all.get(&name) {
+                Option.Some(f) => (*f).clone(),
+                Option.None => Field.new(""),
+            })
+    }
+
+    /// Change a field. Returns whether its text is different afterwards.
+    fn edit_field(&self, id: str, change: Fn(&mut Field)): bool {
+        let mut f = self.field_state(id)
+        let old = f.text.clone()
+        change(&mut f)
+        let differs = f.text != old
+        let name = id.to_string()
+        self.fields.get().lock(|all| { all.insert(name, f) })
+        differs
+    }
+
+    /// The offset in a text nearest to a horizontal distance from its start.
+    priv fn offset_at(&self, text: str, x: f64, style: &TextStyle): usize {
+        let mut best: usize = 0
+        let mut near = x.abs()
+        for (i, ch) in text.char_indices() {
+            let end = i + ch.len_utf8()
+            let gap = (self.measure(text[0..end], style) - x).abs()
+            if gap <= near {
+                near = gap
+                best = end
+            }
+        }
+        best
+    }
+}
+
+FieldBuilder {
+    /// The name screen readers say, when it is not the hint.
+    fn called(self, name: str): FieldBuilder {
+        let mut b = self
+        b.called = name.to_string()
+        b
+    }
+
+    fn hint(self, text: str): FieldBuilder {
+        let mut b = self
+        b.hint = text.to_string()
+        b
+    }
+
+    fn size(self, size: Size): FieldBuilder {
+        let mut b = self
+        b.size = size
+        b
+    }
+
+    /// Show a button that empties the field.
+    fn cleanable(self, name: str): FieldBuilder {
+        let mut b = self
+        b.cleanable = name.to_string()
+        b
+    }
+
+    fn prefix(self, icon: Icon): FieldBuilder {
+        let mut b = self
+        b.prefix = Option.Some(icon)
+        b
+    }
+
+    /// The field ends its dialog's body, which cuts the focus ring there as in GPUI.
+    fn flush(self): FieldBuilder {
+        let mut b = self
+        b.flush = true
+        b
+    }
+
+    fn disabled(self, off: bool): FieldBuilder {
+        let mut b = self
+        b.off = off
+        b
+    }
+
+    /// The opaque colour behind the field.
+    fn over(self, color: u32): FieldBuilder {
+        let mut b = self
+        b.below = color
+        b
+    }
+
+    fn on_change(self, change: Fn(str): Msg + Send + Sync): FieldBuilder {
+        let mut b = self
+        b.change = Option.Some(change)
+        b
+    }
+
+    fn on_enter(self, msg: Msg): FieldBuilder {
+        let mut b = self
+        b.enter = Option.Some(msg)
+        b
+    }
+
+    fn build(self): Element<Msg> {
+        let ui = self.ui.clone()
+        let c = ui.c
+        let (size, off, below, prefix, width) = (self.size, self.off, self.below, self.prefix, self.width)
+        let height = ui.s(size.height())
+        let edge = ui.hair()
+        let pad =
+            edge +
+            ui.s(
+                match size {
+                    Size.XSmall => 4.0,
+                    Size.Small => 8.0,
+                    Size.Medium => 10.0,
+                },
+            )
+        let gap = ui.px(if size == Size.Medium { 6.0 } else { 4.0 })
+        let icon_w = ui.s(12.0)
+        let start = pad + if prefix.is_some() { icon_w + gap } else { 0.0 }
+        let id = self.id.clone()
+        let clear_name = self.cleanable.clone()
+        let clear = !clear_name.is_empty() && !off && !ui.field_text(id).is_empty()
+        let tail = if clear { pad + icon_w + gap } else { pad }
+        let room = (width - start - tail).max(0.0)
+        let fill = if off { fade(c.input, 0.4) } else { field_bg(&c) }
+        let base = over(fill, below)
+        let style = ui.style(size.text(), if off { fade(c.muted_fg, 0.5) } else { c.foreground }, base)
+        let hint = self.hint.clone()
+        let name = if self.called.is_empty() { hint.clone() } else { self.called.clone() }
+        let painter_id = id.clone()
+        let paint_ui = ui.clone()
+        let paint: Painter = |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, focused: bool| {
+            let ui = &paint_ui
+            let active = focused && !off
+            ui.boxed(f, r, 6.0, fill, if active { c.ring } else { c.input }, below)
+            if let Option.Some(icon) = prefix {
+                ui.icon(
+                    f,
+                    icon,
+                    r.x + pad,
+                    r.y + (r.height - icon_w) / 2.0,
+                    icon_w,
+                    fade(c.muted_fg, if off { 0.5 } else { 1.0 }),
+                )
+            }
+            let left = r.x + start
+            let state = ui.field_state(painter_id)
+            let line = ui.s(20.0)
+            let top = r.y + (r.height - line) / 2.0
+            if state.text.is_empty() && !hint.is_empty() {
+                let _ = ui.text(
+                    f,
+                    Rect.new(left, top, room, line),
+                    hint,
+                    &ui.style(size.text(), if off { fade(c.muted_fg, 0.5) } else { c.muted_fg }, base),
+                )
+            }
+            let caret_x = ui.measure(state.text[0..state.caret], &style)
+            let full = ui.measure(state.text, &style)
+            // Keep the caret in view, and no empty space at the end.
+            let mut shift = if active { state.shift } else { 0.0 }
+            shift = shift.min((full + 1.0 - room).max(0.0))
+            if active {
+                shift = shift.min(caret_x).max(caret_x + 1.0 - room)
+            }
+            if shift != state.shift {
+                let _ = ui.edit_field(painter_id, |s: &mut Field| { s.shift = shift })
+            }
+            if !state.text.is_empty() {
+                ui.field_text_runs(f, &state, Rect.new(left, top, room, line), shift, active, &style, top, line)
+            }
+            if active {
+                let rest = clock().saturating_sub(state.touched)
+                let on = rest < REST_MS || ((rest - REST_MS) / BLINK_MS) % 2 == 0
+                if on {
+                    let x = ui.px(left + caret_x - shift)
+                    let high = ui.px(line * 0.85)
+                    f.rect(x, ui.px(top + (line - high) / 2.0), ui.hair(), high, 0.0, c.foreground)
+                }
+                ui.animate(if rest < REST_MS { REST_MS - rest } else { BLINK_MS - (rest - REST_MS) % BLINK_MS })
+            }
+        }
+        let room = ui.ring_room(id)
+        let start = start + room
+        let mut el = ui.ring_leaf(id, width, height, 6.0, paint, always: true, flush: self.flush).named(name)
+        el = spoken(el, Role.TextInput)
+        el.label = ui.field_text(id)
+        el.enabled = !off
+        el.focusable = !off
+        if !off {
+            el = el.cursor(CursorIcon.Text)
+        }
+        let changed = Shared.new(Told { change: self.change })
+        let enter = self.enter.clone()
+        let hands = ui.clone()
+        let outer = ui.clone()
+        let me = id.clone()
+        let report = changed.clone()
+        let handler: Fn(Input, Rect): Option<Msg> = |input: Input, r: Rect|: Option<Msg> {
+            let ui = &hands
+            let differs = match input {
+                Input.Down(x, _) => {
+                    let to = ui.field_offset(me, x - r.x - start, &style)
+                    ui.edit_field(me, |s: &mut Field| s.move_to(to, false))
+                }
+                Input.ShiftDown(x, _) => {
+                    let to = ui.field_offset(me, x - r.x - start, &style)
+                    ui.edit_field(me, |s: &mut Field| s.move_to(to, true))
+                }
+                Input.Drag(x, _) => {
+                    let to = ui.field_offset(me, x - r.x - start, &style)
+                    ui.edit_field(me, |s: &mut Field| s.move_to(to, true))
+                }
+                Input.DoubleClick(x, _) => {
+                    let to = ui.field_offset(me, x - r.x - start, &style)
+                    ui.edit_field(me, |s: &mut Field| s.select_word(to))
+                }
+                Input.Text(text) => {
+                    let clean = one_line(text)
+                    ui.edit_field(me, |s: &mut Field| s.insert(clean, true))
+                }
+                Input.KeyDown(Key.Enter, _) | Input.KeyDown(Key.KeypadEnter, _) => {
+                    let then = enter.clone()
+                    return Option.Some(act(|app: &mut FastDir| {
+                            app.act_on(then.clone())
+                            app.key(Key.Enter, Modifiers.none())
+                        }))
+                }
+                Input.KeyDown(Key.Tab, mods) if me.as_str() == "search" => {
+                    return Option.Some(act(|app: &mut FastDir| {
+                            app.focus = Focus.Search
+                            app.key(Key.Tab, mods)
+                        }))
+                }
+                Input.KeyDown(key, mods) => {
+                    let mut taken = false
+                    let mut f = ui.field_state(me)
+                    let old = f.text.clone()
+                    taken = f.key(key, mods)
+                    if !taken {
+                        return Option.None
+                    }
+                    let differs = f.text != old
+                    ui.put_field(me, f)
+                    differs
+                }
+                Input.ContextMenu(x, y) => {
+                    let field = me.clone()
+                    let told = report.clone()
+                    return Option.Some(act(|app: &mut FastDir| app.field_menu(field, x, y, told.clone())))
+                }
+                _ => return Option.None,
+            }
+            if differs {
+                Option.Some(report.get().tell(ui.field_text(me)))
+            } else {
+                Option.Some(Msg.Noop)
+            }
+        }
+        el.event_handler = Option.Some(EventHandler.Bounds(handler))
+        if self.cleanable.is_empty() {
+            return outer.ring_slot(id, el, width, height)
+        }
+        // The field stays the first child with and without its button, so it keeps the focus.
+        let mut both = Element<Msg>.new(Kind.Stack)
+        both.children.push(outer.ring_slot(id, el, width, height).at(0.0, 0.0))
+        if !clear {
+            return both.width(width).height(height).shrink(0.0)
+        }
+        let field = id.clone()
+        let told = changed.clone()
+        let button = outer
+            .button("{id}-clear")
+            .called(clear_name)
+            .look(Look.Text)
+            .size(Size.XSmall)
+            .icon(Icon.Close)
+            .over(base)
+            .on(
+                act(|app: &mut FastDir| {
+                    app.ui.set_field(field, "")
+                    let msg = told.get().tell("")
+                    app.act_on(Option.Some(msg))
+                    app.focus_field(field)
+                }),
+            )
+        both.children.push(button.build().at(width - pad - outer.s(16.0), outer.px((height - outer.s(20.0)) / 2.0)))
+        both.width(width).height(height).shrink(0.0)
+    }
+}
+
+/// What a field reports when its text changes.
+struct Told {
+    change: Option<Fn(str): Msg + Send + Sync>,
+}
+
+Told {
+    fn tell(&self, text: str): Msg {
+        match self.change {
+            Option.Some(f) => f(text),
+            Option.None => Msg.Noop,
+        }
+    }
+}
+
+Ui {
+    /// The byte offset under a point, measured from the field's visible text start.
+    priv fn field_offset(&self, id: str, x: f64, style: &TextStyle): usize {
+        let state = self.field_state(id)
+        self.offset_at(state.text, x + state.shift, style)
+    }
+
+    /// Draw a field's text in up to three runs, so the selected part knows its background.
+    priv fn field_text_runs(
+        &self,
+        f: &mut DisplayList,
+        state: &Field,
+        area: Rect,
+        shift: f64,
+        active: bool,
+        style: &TextStyle,
+        top: f64,
+        line: f64,
+    ) {
+        let (a, b) = if active { state.range() } else { (0 as usize, 0 as usize) }
+        let text = state.text.as_str()
+        f.save()
+        f.clip(area.x, area.y, area.width, area.height)
+        let mut spans = List<(usize, usize, bool)>.new()
+        if a > 0 || a == b {
+            spans.push((0, if a == b { text.len() } else { a }, false))
+        }
+        if a != b {
+            spans.push((a, b, true))
+            if b < text.len() {
+                spans.push((b, text.len(), false))
+            }
+        }
+        for (from, to, lit) in spans.iter() {
+            let x = area.x - shift + self.measure(text[0..from], style)
+            let mut ink = *style
+            if lit {
+                let w = self.measure(text[from..to], style)
+                f.rect(self.px(x), self.px(top), self.px(w), self.px(line), 0.0, over(self.c.selection, style.bg))
+                ink.bg = over(self.c.selection, style.bg)
+            }
+            let _ = self.text(f, Rect.new(x, area.y, 1.0e6, area.height), text[from..to], &ink)
+        }
+        f.restore()
+    }
+}
+
+FastDir {
+    /// Move keyboard input to a field.
+    fn focus_field(&mut self, id: str) {
+        self.run(Effect<Msg>.focus(id))
+    }
+
+    priv fn field_menu(
+        &mut self,
+        id: str,
+        x: f64,
+        y: f64,
+        change: Shared<Told>,
+    ) {
+        let field = id.to_string()
+        self.focus_field(field)
+        let list: Fn(&FastDir): List<Entry> + Send + Sync = |app: &FastDir|: List<Entry> {
+            let none = app.ui.field_state(field).selected().is_empty()
+            let row = |what: usize, label: str, off: bool|: Entry {
+                let id = field.clone()
+                let told = change.clone()
+                item(label, act(|app: &mut FastDir| {
+                        let differs = app.ui.edit_field(id, |s: &mut Field| match what {
+                            0 => s.cut(),
+                            1 => s.copy(),
+                            2 => s.paste(),
+                            _ => s.select_all(),
+                        })
+                        if differs {
+                            let msg = told.get().tell(app.ui.field_text(id))
+                            app.act_on(Option.Some(msg))
+                        }
+                        app.focus_field(id)
+                    })).disabled(off).row()
+            }
+            List.from([
+                row(0, "Cut", none),
+                row(1, "Copy", none),
+                row(2, "Paste", false),
+                Entry.Rule,
+                row(3, "Select All", false),
+            ])
+        }
+        self.context_menu_at(x, y, 0.0, Shared.new(Rows { list }))
+    }
+}
+
+test "editing keys move by characters and words and undo in steps" {
+    let none = Modifiers.none()
+    let mut ctrl = Modifiers.none()
+    ctrl.ctrl = true
+    let mut shift = Modifiers.none()
+    shift.shift = true
+    let mut f = Field.new("mañana by day")
+    assert(f.key(Key.Left, ctrl))?
+    assert_eq(f.caret, 11)?
+    assert(f.key(Key.Backspace, none))?
+    assert_eq(f.text.as_str(), "mañana byday")?
+    f.insert("x", true)
+    f.insert("y", true)
+    assert(f.key(Key.Letter('z'), ctrl))?
+    assert_eq(f.text.as_str(), "mañana byday")?
+    assert(f.key(Key.Home, shift))?
+    assert_eq(f.selected().as_str(), "mañana by")?
+    assert(f.key(Key.Delete, none))?
+    assert_eq(f.text.as_str(), "day")?
+    assert(!f.key(Key.Escape, none))?
+    assert(!f.key(Key.F5, none))?
+}
