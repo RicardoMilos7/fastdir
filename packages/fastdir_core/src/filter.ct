@@ -1,0 +1,859 @@
+/// Name/glob and attribute filters for the directory tree.
+///
+/// The UI keeps the raw text the user typed and calls `Filter.parse` when
+/// it applies a filter. Matching itself only looks at one node at a time, so
+/// the UI can walk the tree and keep the ancestors of every match.
+
+use fastdir_locale
+
+use model.{Node, NodeKind, Tree}
+
+/// Windows' default path limit (`MAX_PATH`), in characters.
+const DEFAULT_PATH_LIMIT: usize = 260
+
+/// A cleanup check that narrows a `Filter` to a kind of item.
+enum Finder : Copy, Clone, Eq, Debug {
+    /// Folders with no file anywhere below them (readable folders only).
+    EmptyFolders,
+    /// Files whose size is zero bytes.
+    ZeroByteFiles,
+    /// Files and folders whose full path is longer than the path limit.
+    LongPaths,
+}
+
+const ALL_FINDERS: [Finder; 3] = [
+    Finder.EmptyFolders,
+    Finder.ZeroByteFiles,
+    Finder.LongPaths,
+]
+
+Finder {
+    fn all(): [Finder; 3] {
+        ALL_FINDERS
+    }
+}
+
+/// A parsed, ready-to-use filter. An all-default filter matches every real
+/// node (drive pseudo-items are always excluded).
+struct Filter : Clone, Debug, Default, Eq {
+    query_str: String,
+    /// Lower-cased query, for the common substring case.
+    query_lower: String,
+    /// The query contains `*` or `?` and is matched as a glob.
+    glob: bool,
+    min_size_val: u64,
+    /// Normalised, lower-case extensions including the dot, e.g. `.iso`.
+    extensions_list: List<String>,
+    /// Unix seconds; both bounds are inclusive and optional.
+    modified_after_val: Option<i64>,
+    modified_before_val: Option<i64>,
+    /// A cleanup check every match must also pass.
+    finder_val: Option<Finder>,
+    /// Longest path (in characters) that `Finder.LongPaths` accepts.
+    path_limit_val: usize,
+}
+
+Filter {
+    fn default_filter(): Filter {
+        Filter {
+            query_str: String.new(),
+            query_lower: String.new(),
+            glob: false,
+            min_size_val: 0,
+            extensions_list: List<String>.new(),
+            modified_after_val: Option.None,
+            modified_before_val: Option.None,
+            finder_val: Option.None,
+            path_limit_val: 0,
+        }
+    }
+
+    /// Build a filter from the raw text of the filter controls.
+    fn parse(
+        query: str,
+        min_size: str,
+        extension: str,
+        modified_after: str,
+        modified_before: str,
+    ): Result<Filter, String> {
+        Filter.parse_in(query, min_size, extension, modified_after, modified_before, "en")
+    }
+
+    /// `Filter.parse` with localized error messages.
+    fn parse_in(
+        query: str,
+        min_size: str,
+        extension: str,
+        modified_after: str,
+        modified_before: str,
+        lang: str,
+    ): Result<Filter, String> {
+        let min_bytes: u64 = if min_size.trim().is_empty() {
+            0
+        } else {
+            if let Option.Some(sz) = parse_size(min_size) {
+                sz
+            } else {
+                let args: [(str, str); 1] = [("input", min_size.trim())]
+                return Result.Err(fastdir_locale.fmt_in(lang, "filter.err_size", args[0..1]))
+            }
+        }
+        let mut exts = List<String>.new()
+        if !extension.trim().is_empty() {
+            exts.push(extension.to_string())
+        }
+        let after = parse_day_in(modified_after, false, lang)?
+        let before = parse_day_in(modified_before, true, lang)?
+        if let Option.Some(a) = after {
+            if let Option.Some(b) = before {
+                if a > b {
+                    return Result.Err(fastdir_locale.t_in(lang, "filter.err_range").to_string())
+                }
+            }
+        }
+        Result.Ok(Filter.with_extensions(query, min_bytes, exts.as_slice(), after, before))
+    }
+
+    /// A filter from already-parsed values, with one extension.
+    fn new(
+        query: str,
+        min_size: u64,
+        extension: Option<String>,
+        modified_after: Option<i64>,
+        modified_before: Option<i64>,
+    ): Filter {
+        let mut exts = List<String>.new()
+        if let Option.Some(e) = extension {
+            exts.push(e)
+        }
+        Filter.with_extensions(query, min_size, exts.as_slice(), modified_after, modified_before)
+    }
+
+    /// A filter from already-parsed values. Every extension is normalised
+    /// (lower-case, leading dot); an empty list means every extension.
+    fn with_extensions(
+        query: str,
+        min_size: u64,
+        extensions: [String],
+        modified_after: Option<i64>,
+        modified_before: Option<i64>,
+    ): Filter {
+        let mut normalized = List<String>.with_capacity(extensions.len())
+        for ext in extensions {
+            if let Option.Some(n) = normalise_extension(ext) {
+                if !normalized.contains(&n) {
+                    normalized.push(n)
+                }
+            }
+        }
+        let q = query.trim().to_string()
+        let is_glob = q.contains("*") || q.contains("?")
+        Filter {
+            query_lower: q.to_lowercase(),
+            query_str: q,
+            glob: is_glob,
+            min_size_val: min_size,
+            extensions_list: normalized,
+            modified_after_val: modified_after,
+            modified_before_val: modified_before,
+            finder_val: Option.None,
+            path_limit_val: DEFAULT_PATH_LIMIT,
+        }
+    }
+
+    /// This filter restricted to one cleanup check.
+    fn with_finder(self, finder: Option<Finder>, path_limit: usize): Filter {
+        let mut f = self
+        f.finder_val = finder
+        f.path_limit_val = path_limit
+        f
+    }
+
+    /// Whether any restriction is set.
+    fn is_active(&self): bool {
+        self.finder_val.is_some()
+            || !self.query_str.is_empty()
+            || self.min_size_val > 0
+            || !self.extensions_list.is_empty()
+            || self.modified_after_val.is_some()
+            || self.modified_before_val.is_some()
+    }
+
+    fn query(&self): str {
+        self.query_str.as_str()
+    }
+
+    fn min_size(&self): u64 {
+        self.min_size_val
+    }
+
+    fn extensions(&self): [String] {
+        self.extensions_list.as_slice()
+    }
+
+    fn modified_after(&self): Option<i64> {
+        self.modified_after_val
+    }
+
+    fn modified_before(&self): Option<i64> {
+        self.modified_before_val
+    }
+
+    fn finder(&self): Option<Finder> {
+        self.finder_val
+    }
+
+    fn path_limit(&self): usize {
+        self.path_limit_val
+    }
+
+    /// Whether `node` (named `name`) passes every restriction in this filter.
+    fn matches(&self, name: str, node: &Node, ext: Option<str>): bool {
+        self.matches_at(name, node, ext, 0)
+    }
+
+    /// `Filter.matches` for a node whose full path is `path_len` chars long.
+    fn matches_at(&self, name: str, node: &Node, ext: Option<str>, path_len: usize): bool {
+        if node.is_special() {
+            return false
+        }
+        let finder_ok = match self.finder_val {
+            Option.None => true,
+            Option.Some(Finder.EmptyFolders) => node.is_dir() && !node.error() && node.files == 0,
+            Option.Some(Finder.ZeroByteFiles) => { node.kind() == NodeKind.File && node.size == 0 && !node.hard_link() }
+            Option.Some(Finder.LongPaths) => path_len > self.path_limit_val,
+        }
+        if !finder_ok {
+            return false
+        }
+        if node.size < self.min_size_val {
+            return false
+        }
+        if !self.extensions_list.is_empty() {
+            if node.kind() != NodeKind.File {
+                return false
+            }
+            let mut matched = false
+            if let Option.Some(e) = ext {
+                for wanted in self.extensions_list.iter() {
+                    if wanted == e {
+                        matched = true
+                        break
+                    }
+                }
+            }
+            if !matched {
+                return false
+            }
+        }
+        if self.modified_after_val.is_some() || self.modified_before_val.is_some() {
+            let modified = node.modified()
+            if modified == 0 {
+                return false
+            }
+            if let Option.Some(after) = self.modified_after_val {
+                if modified < after {
+                    return false
+                }
+            }
+            if let Option.Some(before) = self.modified_before_val {
+                if modified > before {
+                    return false
+                }
+            }
+        }
+        if self.query_str.is_empty() {
+            return true
+        }
+        if self.glob {
+            glob_match(self.query_str, name)
+        } else {
+            name.to_lowercase().contains(self.query_lower)
+        }
+    }
+}
+
+/// Case-insensitive glob match supporting `*` (any run, including empty) and
+/// `?` (exactly one character). The whole name must match.
+fn glob_match(pattern: str, name: str): bool {
+    let p_lower = pattern.to_lowercase()
+    let n_lower = name.to_lowercase()
+    let pchars = p_lower.to_char_list()
+    let nchars = n_lower.to_char_list()
+    let mut pi: usize = 0
+    let mut ni: usize = 0
+    let mut star: Option<usize> = Option.None
+    let mut star_name: usize = 0
+    while ni < nchars.len() {
+        if pi < pchars.len() && (pchars[pi] == '?' || pchars[pi] == nchars[ni]) {
+            pi += 1
+            ni += 1
+        } else if pi < pchars.len() && pchars[pi] == '*' {
+            star = Option.Some(pi)
+            pi += 1
+            star_name = ni
+        } else if let Option.Some(star_pi) = star {
+            star_name += 1
+            ni = star_name
+            pi = star_pi + 1
+        } else {
+            return false
+        }
+    }
+    while pi < pchars.len() {
+        if pchars[pi] != '*' {
+            return false
+        }
+        pi += 1
+    }
+    true
+}
+
+/// The entries a `Filter` keeps when the ancestors of every match are shown
+/// too, as in the GUI's filtered tree.
+struct FilterView {
+    filter: &Filter,
+    /// Blocks of directories with at least one match somewhere below them.
+    dirs: Set<u32>,
+    /// Ids of the nodes over the path limit, when looking for long paths.
+    long: Set<u32>,
+}
+
+priv fn walk_filter_view(
+    tree: &Tree,
+    filter: &Filter,
+    node: &Node,
+    path_len: usize,
+    dirs: &mut Set<u32>,
+    long: &mut Set<u32>,
+): bool {
+    let mut found = false
+    for child in tree.children(node) {
+        let nm = tree.name(&child)
+        let len = child_path_len(path_len, nm)
+        if filter.finder() == Option.Some(Finder.LongPaths) && len > filter.path_limit() {
+            long.insert(child.id())
+        }
+        let below = child.is_dir() && walk_filter_view(tree, filter, &child, len, dirs, long)
+        if below || filter.matches_at(nm, &child, tree.ext_name(&child), len) {
+            found = true
+        }
+    }
+    if found {
+        dirs.insert(node.block_id())
+    }
+    found
+}
+
+FilterView {
+    fn new(tree: &Tree, filter: &Filter): FilterView {
+        let mut dirs = Set<u32>.new()
+        let mut long = Set<u32>.new()
+        let _ = walk_filter_view(tree, filter, tree.root(), root_path_len(tree), &mut dirs, &mut long)
+        FilterView {
+            filter: filter,
+            dirs: dirs,
+            long: long,
+        }
+    }
+
+    /// Whether `node` itself matches or is an ancestor of a match.
+    fn shows(&self, tree: &Tree, node: &Node): bool {
+        if node.is_special() {
+            return false
+        }
+        let bid = node.block_id()
+        if node.is_dir() && self.dirs.contains(&bid) {
+            return true
+        }
+        let nid = node.id()
+        let max_usize: usize = 18446744073709551615
+        let path_len: usize = if self.long.contains(&nid) { max_usize } else { 0 }
+        self.filter.matches_at(tree.name(node), node, tree.ext_name(node), path_len)
+    }
+}
+
+/// Length in characters of the scan root's path without a trailing separator.
+fn root_path_len(tree: &Tree): usize {
+    let raw = tree.root_path.as_str()
+    let bs = raw.bytes()
+    let mut end = bs.len()
+    while end > 0 && (bs[end - 1] == 47 || bs[end - 1] == 92) {
+        end -= 1
+    }
+    raw[0..end].chars().count()
+}
+
+/// Length in characters of the path of a child called `name` of a directory
+/// whose path is `parent_len` characters long (one separator in between).
+fn child_path_len(parent_len: usize, name: str): usize {
+    parent_len + 1 + name.chars().count()
+}
+
+/// Parse a byte size such as `500`, `1.5 GB`, `20MB` or `2 TiB`.
+fn parse_size(input: str): Option<u64> {
+    let mut compact = String.new()
+    for c in input.trim().chars() {
+        if !c.is_whitespace() {
+            compact.push(c.to_ascii_lowercase())
+        }
+    }
+    if compact.is_empty() {
+        return Option.None
+    }
+    let cs = compact.bytes()
+    let mut split = cs.len()
+    for i in 0..cs.len() {
+        let b = cs[i]
+        let is_digit = b >= 48 && b <= 57
+        if !is_digit && b != 46 {
+            split = i
+            break
+        }
+    }
+    if split == 0 {
+        return Option.None
+    }
+    let Ok_val = f64.parse(compact.as_str()[0..split])
+    let Result.Ok(value) = Ok_val else {
+        return Option.None
+    }
+    let unit = compact.as_str()[split..compact.len()]
+    let k: f64 = 1024.0
+    let multiplier: f64 = match unit {
+        "" | "b" => 1.0,
+        "k" | "kb" | "kib" => k,
+        "m" | "mb" | "mib" => k * k,
+        "g" | "gb" | "gib" => k * k * k,
+        "t" | "tb" | "tib" => k * k * k * k,
+        "p" | "pb" | "pib" => k * k * k * k * k,
+        _ => return Option.None,
+    }
+    let bytes = value * multiplier
+    if bytes.is_finite() && bytes >= 0.0 {
+        Option.Some(bytes as u64)
+    } else {
+        Option.None
+    }
+}
+
+/// Trim, lower-case and add the leading dot to an extension filter.
+priv fn normalise_extension(input: str): Option<String> {
+    let trimmed = input.trim()
+    let last = if let Option.Some(dot) = trimmed.rfind('.') { trimmed[dot + 1..trimmed.len()].trim() } else { trimmed }
+    if last.is_empty() {
+        return Option.None
+    }
+    let lower = last.to_lowercase()
+    Option.Some(".{lower}")
+}
+
+struct FileTimeWinFilter : C, Copy, Clone {
+    low_date_time: u32,
+    high_date_time: u32,
+}
+
+struct SystemTimeWinFilter : C, Copy, Clone {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+c {
+    fn TzSpecificLocalTimeToSystemTime(
+        tz: CPtr<CVoid>,
+        local: CPtr<SystemTimeWinFilter>,
+        universal: CPtr<SystemTimeWinFilter>,
+    ): i32
+    fn SystemTimeToFileTime(
+        st: CPtr<SystemTimeWinFilter>,
+        ft: CPtr<FileTimeWinFilter>,
+    ): i32
+}
+
+priv fn parse_ymd(input: str): Option<(i32, u32, u32)> {
+    let bs = input.bytes()
+    if bs.len() != 10 || bs[4] != 45 || bs[7] != 45 {
+        return Option.None
+    }
+    for i in [0, 1, 2, 3, 5, 6, 8, 9].iter() {
+        let b = bs[i as usize]
+        if b < 48 || b > 57 {
+            return Option.None
+        }
+    }
+    let Result.Ok(y) = i32.parse(input[0..4]) else {
+        return Option.None
+    }
+    let Result.Ok(m) = u32.parse(input[5..7]) else {
+        return Option.None
+    }
+    let Result.Ok(d) = u32.parse(input[8..10]) else {
+        return Option.None
+    }
+    // Validate calendar date via `time.DateTime.new`.
+    if time.DateTime.new(y, m, d, 0, 0, 0, 0).is_none() {
+        return Option.None
+    }
+    Option.Some((y, m, d))
+}
+
+priv fn local_ymd_hms_to_unix(y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32): Option<i64> {
+    if target.os == target.Os.Windows {
+        let local = SystemTimeWinFilter {
+            year: y as u16,
+            month: m as u16,
+            day_of_week: 0,
+            day: d as u16,
+            hour: hh as u16,
+            minute: mm as u16,
+            second: ss as u16,
+            milliseconds: 0,
+        }
+        let mut utc = SystemTimeWinFilter {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        }
+        let ok1 = unsafe {
+            let null_tz: CPtr<CVoid> = 0 as CPtr<CVoid>
+            TzSpecificLocalTimeToSystemTime(
+                null_tz,
+                &local as CPtr<SystemTimeWinFilter>,
+                &mut utc as CPtr<SystemTimeWinFilter>,
+            )
+        }
+        if ok1 != 0 {
+            let mut ft = FileTimeWinFilter { low_date_time: 0, high_date_time: 0 }
+            let ok2 = unsafe {
+                SystemTimeToFileTime(
+                    &utc as CPtr<SystemTimeWinFilter>,
+                    &mut ft as CPtr<FileTimeWinFilter>,
+                )
+            }
+            if ok2 != 0 {
+                let ticks = ((ft.high_date_time as u64) << 32) | (ft.low_date_time as u64)
+                let scale: u64 = 10000000
+                let epoch_offset: i64 = 11644473600
+                let secs = (ticks / scale) as i64
+                return Option.Some(secs - epoch_offset)
+            }
+        }
+    }
+    if let Option.Some(dt) = time.DateTime.new(y, m, d, hh, mm, ss, 0) {
+        Option.Some(dt.to_unix_secs())
+    } else {
+        Option.None
+    }
+}
+
+/// Parse a modified-date restriction: `YYYY-MM-DD` in local time, or an age
+/// such as `30d`, `6m` or `1y`.
+fn parse_modified(input: str, end: bool): Option<i64> {
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        return Option.None
+    }
+    if let Option.Some(age) = parse_age(trimmed) {
+        let now = time.SystemTime.now().unix_secs()
+        return Option.Some(now.saturating_sub(age))
+    }
+    let Option.Some((y, m, d)) = parse_ymd(trimmed) else {
+        return Option.None
+    }
+    if end {
+        local_ymd_hms_to_unix(y, m, d, 23, 59, 59)
+    } else {
+        local_ymd_hms_to_unix(y, m, d, 0, 0, 0)
+    }
+}
+
+/// Seconds in an age such as `30d` or `6m`.
+fn parse_age(input: str): Option<i64> {
+    let lower = input.trim().to_ascii_lowercase()
+    let bs = lower.bytes()
+    let mut split: Option<usize> = Option.None
+    for i in 0..bs.len() {
+        if bs[i] < 48 || bs[i] > 57 {
+            split = Option.Some(i)
+            break
+        }
+    }
+    let Option.Some(pos) = split else {
+        return Option.None
+    }
+    if pos == 0 {
+        return Option.None
+    }
+    let Result.Ok(amount) = i64.parse(lower.as_str()[0..pos]) else {
+        return Option.None
+    }
+    let unit = lower.as_str()[pos..lower.len()].trim()
+    let day: i64 = 86400
+    let seconds: i64 = match unit {
+        "d" | "day" | "days" => day,
+        "w" | "week" | "weeks" => 7 * day,
+        "m" | "month" | "months" => 30 * day,
+        "y" | "year" | "years" => 365 * day,
+        _ => return Option.None,
+    }
+    amount.checked_mul(seconds)
+}
+
+priv fn parse_day_in(input: str, end: bool, lang: str): Result<Option<i64>, String> {
+    let trimmed = input.trim()
+    if trimmed.is_empty() {
+        return Result.Ok(Option.None)
+    }
+    if parse_age(trimmed).is_some() {
+        return Result.Ok(parse_modified(trimmed, end))
+    }
+    let Option.Some((y, m, d)) = parse_ymd(trimmed) else {
+        let args: [(str, str); 1] = [("input", trimmed)]
+        return Result.Err(fastdir_locale.fmt_in(lang, "filter.err_date_fmt", args[0..1]))
+    }
+    let ts = if end { local_ymd_hms_to_unix(y, m, d, 23, 59, 59) } else { local_ymd_hms_to_unix(y, m, d, 0, 0, 0) }
+    if let Option.Some(t) = ts {
+        Result.Ok(Option.Some(t))
+    } else {
+        let args: [(str, str); 1] = [("input", trimmed)]
+        Result.Err(fastdir_locale.fmt_in(lang, "filter.err_date_zone", args[0..1]))
+    }
+}
+
+priv fn make_node(size: u64, modified: i64): Node {
+    let mut arena = model.Arena.new()
+    let mut root = model.DirBuilder.new(0)
+    root.add_file("f", size, size, modified)
+    let r = root.commit(&mut arena)
+    let tree = Tree.new(model.Subtree.new(arena, "root", r), path.Path.new("/root"))
+    tree.children(tree.root())[0]
+}
+
+priv fn finder_tree(): Tree {
+    let mut arena = model.Arena.new()
+    let mut nested = model.DirBuilder.new(0)
+    nested.add_empty_dir("empty-too", 0)
+    let nested_n = nested.commit(&mut arena)
+    let mut docs = model.DirBuilder.new(0)
+    docs.add_file("zero.txt", 0, 0, 0)
+    docs.add_file("full.txt", 10, 10, 0)
+    let docs_n = docs.commit(&mut arena)
+    let mut root = model.DirBuilder.new(0)
+    root.add_empty_dir("empty", 0)
+    root.add_dir("nested", nested_n)
+    root.add_dir("docs", docs_n)
+    let root_n = root.commit(&mut arena)
+    Tree.new(model.Subtree.new(arena, "root", root_n), path.Path.new("/root"))
+}
+
+priv fn walk_matched(tree: &Tree, filter: &Filter, node: &Node, len: usize, out: &mut List<String>) {
+    for child in tree.children(node) {
+        let nm = tree.name(&child)
+        let next_len = child_path_len(len, nm)
+        if filter.matches_at(nm, &child, tree.ext_name(&child), next_len) {
+            out.push(nm.to_string())
+        }
+        walk_matched(tree, filter, &child, next_len, out)
+    }
+}
+
+priv fn matched_names(tree: &Tree, filter: &Filter): List<String> {
+    let mut out = List<String>.new()
+    walk_matched(tree, filter, tree.root(), root_path_len(tree), &mut out)
+    out.sort_unstable_by(|a: &String, b: &String|: Ordering { a.cmp(b) })
+    out
+}
+
+priv fn find_child(tree: &Tree, parent: &Node, name: str): Node {
+    for c in tree.children(parent) {
+        if tree.name(&c) == name {
+            return c
+        }
+    }
+    panic("child not found")
+}
+
+test "glob_matches_whole_names_case_insensitively" {
+    assert(glob_match("*.ISO", "disc.iso"))?
+    assert(glob_match("disc.???", "DISC.iso"))?
+    assert(glob_match("*report*", "Q3-REPORT-final.pdf"))?
+    assert(glob_match("*", "anything"))?
+    assert(!glob_match("*.iso", "disc.iso.bak"))?
+    assert(!glob_match("a?c", "abbc"))?
+    assert(!glob_match("a*c", "abbd"))?
+}
+
+test "query_is_a_substring_unless_it_contains_wildcards" {
+    let n = make_node(10, 0)
+    let f = Filter.parse("read", "", "", "", "").unwrap()
+    assert(f.matches("README.txt", &n, Option.Some(".txt")))?
+    let f2 = Filter.parse("*.txt", "", "", "", "").unwrap()
+    assert(f2.matches("README.txt", &n, Option.Some(".txt")))?
+    assert(!f2.matches("README.md", &n, Option.Some(".md")))?
+}
+
+test "size_extension_and_date_restrictions_combine" {
+    let n = make_node(2000, 1700000000)
+    let f = Filter.parse("", "1 KB", "TXT", "", "").unwrap()
+    assert(f.matches("a.TXT", &n, Option.Some(".txt")))?
+    assert(!f.matches("a.txt", &n, Option.None))?
+    assert(f.is_active())?
+
+    let f2 = Filter.parse("", "3 KB", "", "", "").unwrap()
+    assert(!f2.matches("a.txt", &n, Option.Some(".txt")))?
+    let f3 = Filter.parse("", "", "", "2023-11-01", "2023-11-30").unwrap()
+    assert(f3.matches("a.txt", &n, Option.Some(".txt")))?
+    let f4 = Filter.parse("", "", "", "2024-01-01", "").unwrap()
+    assert(!f4.matches("a.txt", &n, Option.Some(".txt")))?
+
+    let unknown = make_node(10, 0)
+    let f5 = Filter.parse("", "", "", "2020-01-01", "").unwrap()
+    assert(!f5.matches("a.txt", &unknown, Option.Some(".txt")))?
+}
+
+test "parse_size_accepts_binary_units" {
+    let mb20: u64 = 20 * 1024 * 1024
+    let gb2: u64 = 2 * 1024 * 1024 * 1024
+    assert_eq(parse_size("100"), Option.Some(100 as u64))?
+    assert_eq(parse_size("1.5 KB"), Option.Some(1536 as u64))?
+    assert_eq(parse_size("20MB"), Option.Some(mb20))?
+    assert_eq(parse_size("2 GiB"), Option.Some(gb2))?
+    assert(parse_size("nope").is_none())?
+    assert(parse_size("10 XB").is_none())?
+    assert(parse_size("").is_none())?
+}
+
+test "bad_dates_and_inverted_ranges_are_reported" {
+    assert(Filter.parse("", "", "", "yesterday", "").is_err())?
+    assert(Filter.parse("", "", "", "2024-02-01", "2024-01-01").is_err())?
+    assert(!Filter.parse("", "", "", "", "").unwrap().is_active())?
+}
+
+test "multiple_extensions_and_ages_are_supported" {
+    let now = time.SystemTime.now().unix_secs()
+    let day: i64 = 86400
+    let n = make_node(2000, now - 10 * day)
+    let exts = [String.from("iso"), String.from(".IMG")]
+    let f = Filter.with_extensions("", 0, exts[0..2], Option.None, Option.None)
+    assert(f.matches("a.iso", &n, Option.Some(".iso")))?
+    assert(f.matches("a.img", &n, Option.Some(".img")))?
+    assert(!f.matches("a.txt", &n, Option.Some(".txt")))?
+    assert(!f.matches("a.iso", &n, Option.None))?
+
+    let f2 = Filter.parse("", "", "", "30d", "").unwrap()
+    let after = f2.modified_after().unwrap()
+    assert(after <= now - 29 * day && after >= now - 31 * day)?
+    assert(f2.matches("a.txt", &n, Option.Some(".txt")))?
+    let f3 = Filter.parse("", "", "", "", "1y").unwrap()
+    assert(!f3.matches("a.txt", &n, Option.Some(".txt")))?
+    let old = make_node(2000, now - 2 * 365 * day)
+    assert(f3.matches("a.txt", &old, Option.Some(".txt")))?
+    assert(parse_modified("6m", false).is_some())?
+    assert(parse_modified("2w", false).is_some())?
+    assert(parse_modified("soon", false).is_none())?
+}
+
+test "filtered_view_keeps_matches_and_their_ancestors" {
+    let mut arena = model.Arena.new()
+    let mut docs = model.DirBuilder.new(0)
+    docs.add_file("keep.iso", 10, 10, 0)
+    docs.add_file("skip.txt", 10, 10, 0)
+    let docs_n = docs.commit(&mut arena)
+    let mut root = model.DirBuilder.new(0)
+    root.add_dir("docs", docs_n)
+    root.add_file("other.txt", 10, 10, 0)
+    let root_n = root.commit(&mut arena)
+    let tree = Tree.new(model.Subtree.new(arena, "root", root_n), path.Path.new("/root"))
+
+    let filter = Filter.parse("*.iso", "", "", "", "").unwrap()
+    let view = FilterView.new(&tree, &filter)
+    assert(view.shows(&tree, tree.root()))?
+    let docs_node = find_child(&tree, tree.root(), "docs")
+    assert(view.shows(&tree, &docs_node))?
+    let keep_node = find_child(&tree, &docs_node, "keep.iso")
+    let skip_node = find_child(&tree, &docs_node, "skip.txt")
+    let other_node = find_child(&tree, tree.root(), "other.txt")
+    assert(view.shows(&tree, &keep_node))?
+    assert(!view.shows(&tree, &skip_node))?
+    assert(!view.shows(&tree, &other_node))?
+}
+
+test "empty_folder_finder_matches_folders_without_files" {
+    let tree = finder_tree()
+    let filter = Filter.default_filter().with_finder(Option.Some(Finder.EmptyFolders), 260)
+    assert(filter.is_active())?
+    let got = matched_names(&tree, &filter)
+    assert_eq(got.len(), 3)?
+    assert_eq(got[0], String.from("empty"))?
+    assert_eq(got[1], String.from("empty-too"))?
+    assert_eq(got[2], String.from("nested"))?
+}
+
+test "zero_byte_finder_matches_only_empty_files" {
+    let tree = finder_tree()
+    let filter = Filter.default_filter().with_finder(Option.Some(Finder.ZeroByteFiles), 260)
+    let got = matched_names(&tree, &filter)
+    assert_eq(got.len(), 1)?
+    assert_eq(got[0], String.from("zero.txt"))?
+    let f2 = Filter.parse("full", "", "", "", "").unwrap().with_finder(Option.Some(Finder.ZeroByteFiles), 260)
+    assert(matched_names(&tree, &f2).is_empty())?
+}
+
+test "zero_byte_finder_ignores_hard_link_duplicates" {
+    let mut arena = model.Arena.new()
+    let mut root = model.DirBuilder.new(0)
+    root.add_file("real", 5, 5, 0)
+    root.add_hard_link("link", 0)
+    let root_n = root.commit(&mut arena)
+    let tree = Tree.new(model.Subtree.new(arena, "root", root_n), path.Path.new("/root"))
+    let filter = Filter.default_filter().with_finder(Option.Some(Finder.ZeroByteFiles), 260)
+    assert(matched_names(&tree, &filter).is_empty())?
+}
+
+test "long_path_finder_uses_the_full_path_length" {
+    let tree = finder_tree()
+    let f18 = Filter.default_filter().with_finder(Option.Some(Finder.LongPaths), 18)
+    let m18 = matched_names(&tree, &f18)
+    assert_eq(m18.len(), 3)?
+    assert_eq(m18[0], String.from("empty-too"))?
+    assert_eq(m18[1], String.from("full.txt"))?
+    assert_eq(m18[2], String.from("zero.txt"))?
+    let f19 = Filter.default_filter().with_finder(Option.Some(Finder.LongPaths), 19)
+    let m19 = matched_names(&tree, &f19)
+    assert_eq(m19.len(), 1)?
+    assert_eq(m19[0], String.from("empty-too"))?
+    let f260 = Filter.default_filter().with_finder(Option.Some(Finder.LongPaths), 260)
+    assert(matched_names(&tree, &f260).is_empty())?
+    let f0 = Filter.default_filter().with_finder(Option.Some(Finder.LongPaths), 0)
+    assert(!f0.matches("x", tree.root(), Option.None))?
+}
+
+test "root_path_length_ignores_a_trailing_separator" {
+    assert_eq(root_path_len(&Tree.empty(path.Path.new(r"C:\"))), 2)?
+    assert_eq(root_path_len(&Tree.empty(path.Path.new(r"C:\Users"))), 8)?
+    assert_eq(root_path_len(&Tree.empty(path.Path.new("/"))), 0)?
+    assert_eq(child_path_len(2, "é"), 4)?
+}
+
+test "filter_view_finds_long_paths_and_keeps_ancestors" {
+    let tree = finder_tree()
+    let filter = Filter.default_filter().with_finder(Option.Some(Finder.LongPaths), 18)
+    let view = FilterView.new(&tree, &filter)
+    let docs = find_child(&tree, tree.root(), "docs")
+    let zero = find_child(&tree, &docs, "zero.txt")
+    let empty_d = find_child(&tree, tree.root(), "empty")
+    assert(view.shows(&tree, &docs))?
+    assert(view.shows(&tree, &zero))?
+    assert(!view.shows(&tree, &empty_d))?
+}

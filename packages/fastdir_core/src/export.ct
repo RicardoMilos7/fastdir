@@ -1,0 +1,1018 @@
+/// Export a scan (or a subtree of it) to CSV or JSON, for reports and for
+/// comparing two scans.
+///
+/// This is deliberately GUI-free: it walks `Tree` through its public API,
+/// so it can be tested and reused without a toolkit.
+///
+/// - CSV is a flat table with one row per node:
+///   `path,size,disk_size,items,files,folders,type,modified,modified_iso`, plus
+///   an `owner` column when the scan collected owners.
+/// - JSON is a hierarchical snapshot of the subtree that
+///   `import_json` / `import_json_with_meta` can read back into a `Tree`
+///   (sizes, structure, timestamps, hard-link markers, cloud markers,
+///   unreadable/error markers, owners and drive pseudo-item kinds round-trip;
+///   the UI-only expanded state does not). Both this module's export format
+///   and the CLI `fastdir.scan` v1 format are accepted on import.
+/// - The versioned binary form lives in `scanfile`: smaller and faster to
+///   load for very large scans.
+
+use std.rw.{BufWriter, Read, Write}
+
+use fastdir_locale.{io_text}
+use json
+
+use filter.{Filter, FilterView}
+use importer
+use model.{Arena, DirBuilder, NO_OWNER, Node, NodeKind, NodePath, OwnerTable, Subtree, Tree}
+use page.{PAGE, Page}
+use scanfile
+
+/// Error returned by export, import, binary scanfile, and history operations.
+error enum ExportError : Clone, Eq, Debug {
+    NotFound { message: String } "{message}",
+    InvalidData { message: String } "{message}",
+    UnexpectedEof { message: String } "{message}",
+    Io { kind: io.IoErrorKind, message: String } "{message}",
+}
+
+ExportError {
+    fn kind(&self): io.IoErrorKind {
+        match *self {
+            ExportError.NotFound { .. } => io.IoErrorKind.NotFound,
+            ExportError.InvalidData { .. } => io.IoErrorKind.InvalidData,
+            ExportError.UnexpectedEof { .. } => io.IoErrorKind.UnexpectedEof,
+            ExportError.Io { kind, .. } => kind,
+        }
+    }
+
+    fn not_found(msg: str): ExportError {
+        ExportError.NotFound { message: msg.to_string() }
+    }
+
+    fn invalid(msg: str): ExportError {
+        ExportError.InvalidData { message: msg.to_string() }
+    }
+
+    fn unexpected_eof(msg: str): ExportError {
+        ExportError.UnexpectedEof { message: msg.to_string() }
+    }
+
+    fn io(err: io.IoError): ExportError {
+        ExportError.Io { kind: err.kind(), message: io_text(&err) }
+    }
+}
+
+/// What to export and how much of it.
+struct ExportOptions : Clone, Debug {
+    /// Deepest depth below the exported root to include (`None` = no limit).
+    /// The exported root itself is depth 0.
+    max_depth: Option<usize>,
+    /// Emit file rows. When false, only folders are exported.
+    include_files: bool,
+}
+
+ExportOptions : Default {
+    fn default(): ExportOptions {
+        ExportOptions {
+            max_depth: Option.None,
+            include_files: true,
+        }
+    }
+}
+
+/// Export file format.
+enum ExportFormat : Copy, Clone, Eq, Debug {
+    Csv,
+    Json,
+    /// Versioned binary scan (see `scanfile`).
+    Binary,
+}
+
+ExportFormat {
+    /// File extension without the dot.
+    fn extension(self): str {
+        match self {
+            ExportFormat.Csv => "csv",
+            ExportFormat.Json => "json",
+            ExportFormat.Binary => scanfile.EXTENSION,
+        }
+    }
+}
+
+const JSON_VERSION: u32 = 1
+
+priv fn kind_label(kind: NodeKind): str {
+    match kind {
+        NodeKind.Dir => "dir",
+        NodeKind.File => "file",
+        NodeKind.FreeSpace => "free_space",
+        NodeKind.Unknown => "unknown",
+        NodeKind.Streams => "streams",
+    }
+}
+
+fn parse_kind(raw: str): Option<NodeKind> {
+    match raw {
+        "dir" => Option.Some(NodeKind.Dir),
+        "file" => Option.Some(NodeKind.File),
+        "free_space" => Option.Some(NodeKind.FreeSpace),
+        "unknown" => Option.Some(NodeKind.Unknown),
+        "streams" => Option.Some(NodeKind.Streams),
+        _ => Option.None,
+    }
+}
+
+/// `modified` as an ISO-8601 UTC timestamp (`""` when unknown).
+fn iso_time(unix: i64): String {
+    if unix <= 0 {
+        return String.new()
+    }
+    let dt = time.DateTime.from_unix_secs(unix)
+    "{dt.year:04}-{dt.month:02}-{dt.day:02}T{dt.hour:02}:{dt.minute:02}:{dt.second:02}Z"
+}
+
+/// Parse an RFC 3339 / ISO-8601 UTC timestamp (with optional fractional
+/// seconds and optional `±HH:MM` offset) to Unix seconds.
+fn parse_iso_secs(text: str): Option<i64> {
+    let bs = text.bytes()
+    if bs.len() < 20 {
+        return Option.None
+    }
+    if bs[4] != 45 || bs[7] != 45 || (bs[10] != 84 && bs[10] != 116 && bs[10] != 32) || bs[13] != 58 || bs[16] != 58 {
+        return Option.None
+    }
+    let Result.Ok(y) = i32.parse(text[0..4]) else {
+        return Option.None
+    }
+    let Result.Ok(mo) = u32.parse(text[5..7]) else {
+        return Option.None
+    }
+    let Result.Ok(d) = u32.parse(text[8..10]) else {
+        return Option.None
+    }
+    let Result.Ok(hh) = u32.parse(text[11..13]) else {
+        return Option.None
+    }
+    let Result.Ok(mm) = u32.parse(text[14..16]) else {
+        return Option.None
+    }
+    let Result.Ok(ss) = u32.parse(text[17..19]) else {
+        return Option.None
+    }
+    let Option.Some(dt) = time.DateTime.new(y, mo, d, hh, mm, ss, 0) else {
+        return Option.None
+    }
+    let mut pos: usize = 19
+    if pos < bs.len() && bs[pos] == 46 {
+        pos += 1
+        let start = pos
+        while pos < bs.len() && bs[pos] >= 48 && bs[pos] <= 57 {
+            pos += 1
+        }
+        if pos == start {
+            return Option.None
+        }
+    }
+    if pos >= bs.len() {
+        return Option.None
+    }
+    let base = dt.to_unix_secs()
+    if bs[pos] == 90 || bs[pos] == 122 {
+        if pos + 1 != bs.len() {
+            return Option.None
+        }
+        return Option.Some(base)
+    }
+    if bs[pos] == 43 || bs[pos] == 45 {
+        let sign: i64 = if bs[pos] == 43 { 1 } else { -1 }
+        if pos + 6 != bs.len() || bs[pos + 3] != 58 {
+            return Option.None
+        }
+        let Result.Ok(oh) = i64.parse(text[pos + 1..pos + 3]) else {
+            return Option.None
+        }
+        let Result.Ok(om) = i64.parse(text[pos + 4..pos + 6]) else {
+            return Option.None
+        }
+        if oh > 23 || om > 59 {
+            return Option.None
+        }
+        return Option.Some(base - sign * (oh * 3600 + om * 60))
+    }
+    Option.None
+}
+
+priv fn now_unix(): i64 {
+    time.SystemTime.now().unix_secs()
+}
+
+/// Quote one CSV field (RFC 4180).
+priv fn push_csv_field(out: &mut String, field: str) {
+    let mut needs_quote = false
+    for b in field.bytes() {
+        if b == 34 || b == 44 || b == 10 || b == 13 {
+            needs_quote = true
+            break
+        }
+    }
+    if needs_quote {
+        out.push('"')
+        for c in field.chars() {
+            if c == '"' {
+                out.push_str("\"\"")
+            } else {
+                out.push(c)
+            }
+        }
+        out.push('"')
+    } else {
+        out.push_str(field)
+    }
+}
+
+priv struct CsvRow {
+    path: NodePath,
+    fs_path: path.Path,
+}
+
+priv fn collect_rows(
+    tree: &Tree,
+    root: [u32],
+    options: &ExportOptions,
+    view: Option<&FilterView>,
+): Result<List<CsvRow>, ExportError> {
+    if tree.get(root).is_none() {
+        return Result.Err(ExportError.not_found("export root not found"))
+    }
+    let base = match tree.fs_path(root) {
+        Option.Some(p) => p,
+        Option.None => tree.root_path.clone(),
+    }
+    let mut rows = List<CsvRow>.new()
+    let mut start_path = List<u32>.with_capacity(root.len())
+    start_path.extend_from_slice(root)
+    let mut stack = List<(NodePath, usize, path.Path)>.new()
+    stack.push((start_path, 0, base))
+    while let Option.Some((cur_path, depth, fs_p)) = stack.pop() {
+        let Option.Some(node_ref) = tree.get(cur_path.as_slice()) else {
+            continue
+        }
+        let node = *node_ref
+        let is_dir = node.is_dir()
+        if is_dir || options.include_files {
+            rows.push(CsvRow {
+                path: cur_path.clone(),
+                fs_path: fs_p.clone(),
+            })
+        }
+        let within_depth = match options.max_depth {
+            Option.Some(max_d) => depth < max_d,
+            Option.None => true,
+        }
+        if is_dir && within_depth {
+            let children = tree.children(tree.get(cur_path.as_slice()).unwrap())
+            let mut i = children.len()
+            while i > 0 {
+                i -= 1
+                let child = &children[i]
+                if let Option.Some(v) = view {
+                    if !v.shows(tree, child) {
+                        continue
+                    }
+                }
+                let mut child_path = cur_path.clone()
+                child_path.push(i as u32)
+                let child_fs = fs_p.join(tree.name(child))
+                stack.push((child_path, depth + 1, child_fs))
+            }
+        }
+    }
+    Result.Ok(rows)
+}
+
+/// Write the subtree at `root` as CSV. Returns the number of data rows
+/// (excluding the header).
+fn export_csv<W: Write>(
+    tree: &Tree,
+    root: [u32],
+    options: &ExportOptions,
+    out: &mut W,
+): Result<usize, ExportError> {
+    export_csv_filtered(tree, root, options, Option.None, out)
+}
+
+/// Like `export_csv`, but keeps only entries that match `filter` plus their
+/// ancestors. The exported root row is always written.
+fn export_csv_filtered<W: Write>(
+    tree: &Tree,
+    root: [u32],
+    options: &ExportOptions,
+    filter: Option<&Filter>,
+    out: &mut W,
+): Result<usize, ExportError> {
+    let rows = match filter {
+        Option.Some(f) => {
+            let view = FilterView.new(tree, f)
+            collect_rows(tree, root, options, Option.Some(&view))?
+        }
+        Option.None => collect_rows(tree, root, options, Option.None)?,
+    }
+    let with_owner = tree.has_owners()
+    let mut buf = String.from("path,size,disk_size,items,files,folders,type,modified,modified_iso")
+    if with_owner {
+        buf.push_str(",owner")
+    }
+    buf.push('\n')
+    for row in rows.iter() {
+        let Option.Some(node_ref) = tree.get(row.path.as_slice()) else {
+            return Result.Err(ExportError.invalid("tree changed during export"))
+        }
+        let node = *node_ref
+        push_csv_field(&mut buf, row.fs_path.as_str())
+        let m = node.modified()
+        buf.push_str(
+            ",{node.size},{node.disk_size},{node.items()},{node.files},{node.dirs},{kind_label(node.kind())},{m},{iso_time(m)}",
+        )
+        if with_owner {
+            buf.push(',')
+            let owner = tree.owner_name(tree.owner_at(row.path.as_slice())) orelse ""
+            push_csv_field(&mut buf, owner)
+        }
+        buf.push('\n')
+    }
+    out.write_all(buf.as_bytes()).map_err(|e| ExportError.io(e))?
+    Result.Ok(rows.len())
+}
+
+// --- JSON writer -------------------------------------------------------------
+
+/// A folder whose children are being written.
+priv struct Open : Copy, Clone {
+    node: &Node,
+    /// The child to look at next.
+    next: usize,
+}
+
+/// The members of one node up to its children, for which it returns whether there are any to list.
+priv fn write_json_node(
+    page: &mut Page,
+    tree: &Tree,
+    node: &Node,
+    owner: u16,
+    options: &ExportOptions,
+    depth: usize,
+): bool {
+    // Every level of the tree is an object in an array, below the document's own members.
+    let inner = depth * 2 + 2
+    page.buf.push('{')
+    page.text("name", tree.name(node), inner, first: true)
+    page.text("kind", kind_label(node.kind()), inner)
+    page.number("size", node.size, inner)
+    page.number("disk_size", node.disk_size, inner)
+    page.number("files", node.files as u64, inner)
+    page.number("dirs", node.dirs as u64, inner)
+    page.signed("modified", node.modified(), inner)
+    if node.error() {
+        page.flag("error", true, inner)
+    }
+    if node.hard_link() {
+        page.flag("hard_link", true, inner)
+    }
+    if node.cloud() {
+        page.flag("cloud", true, inner)
+    }
+    if let Option.Some(owner_name) = tree.owner_name(owner) {
+        page.text("owner", owner_name, inner)
+    }
+    if node.is_dir() && within(options, depth) && tree.children(node).iter().any(|c| lists(options, &c)) {
+        page.key("children", inner)
+        page.buf.push('[')
+        return true
+    }
+    page.line(inner - 1)
+    page.buf.push('}')
+    false
+}
+
+priv fn within(options: &ExportOptions, depth: usize): bool {
+    match options.max_depth {
+        Option.Some(max) => depth < max,
+        Option.None => true,
+    }
+}
+
+priv fn lists(options: &ExportOptions, child: &Node): bool {
+    child.is_dir() || options.include_files
+}
+
+/// A node and all that is below it, and how many nodes that was. Folders are kept in a list of their own rather
+/// than on the stack, which a tree of thousands of levels would overflow.
+priv fn write_json_tree<W: Write>(
+    out: &mut W,
+    page: &mut Page,
+    tree: &Tree,
+    node: &Node,
+    owner: u16,
+    options: &ExportOptions,
+): Result<usize, ExportError> {
+    let mut count: usize = 1
+    let mut open = List<Open>.new()
+    if write_json_node(page, tree, node, owner, options, 0) {
+        open.push(Open { node, next: 0 })
+    }
+    let mut first = true
+    while !open.is_empty() {
+        let depth = open.len()
+        let top = open[depth - 1]
+        let parent = top.node
+        let children = tree.children(parent)
+        if top.next == children.len() {
+            page.line(depth * 2)
+            page.buf.push(']')
+            page.line(depth * 2 - 1)
+            page.buf.push('}')
+            let _ = open.pop()
+            first = false
+            continue
+        }
+        let i = top.next
+        open[depth - 1].next += 1
+        let child = &children[i]
+        if !lists(options, child) {
+            continue
+        }
+        if !first {
+            page.buf.push(',')
+        }
+        page.line(depth * 2 + 1)
+        count += 1
+        first = write_json_node(page, tree, child, tree.child_owner(parent, i), options, depth)
+        if first {
+            open.push(Open { node: child, next: 0 })
+        }
+        page.spill(out, PAGE).map_err(|e| ExportError.io(e))?
+    }
+    Result.Ok(count)
+}
+
+/// Write the subtree at `root` as pretty-printed JSON. Returns the number of
+/// nodes in the snapshot (including the root).
+fn export_json<W: Write>(
+    tree: &Tree,
+    root: [u32],
+    options: &ExportOptions,
+    out: &mut W,
+): Result<usize, ExportError> {
+    write_json(tree, root, options, now_unix(), true, out)
+}
+
+/// Like `export_json`, but compact and stamped with `exported_at` (Unix
+/// seconds) instead of the current time. Scan snapshots use this so the
+/// document records when the scan was taken.
+fn export_json_compact<W: Write>(
+    tree: &Tree,
+    root: [u32],
+    options: &ExportOptions,
+    exported_at: i64,
+    out: &mut W,
+): Result<usize, ExportError> {
+    write_json(tree, root, options, exported_at, false, out)
+}
+
+priv fn write_json<W: Write>(
+    tree: &Tree,
+    root: [u32],
+    options: &ExportOptions,
+    exported_at: i64,
+    pretty: bool,
+    out: &mut W,
+): Result<usize, ExportError> {
+    let Option.Some(node) = tree.get(root) else {
+        return Result.Err(ExportError.not_found("export root not found"))
+    }
+    let root_path = match tree.fs_path(root) {
+        Option.Some(p) => p,
+        Option.None => tree.root_path.clone(),
+    }
+    let mut page = Page.new(pretty)
+    page.buf.push('{')
+    page.number("version", JSON_VERSION as u64, 1, first: true)
+    page.text("root_path", root_path.as_str(), 1)
+    page.signed("exported_at", exported_at, 1)
+    page.key("root", 1)
+    let count = write_json_tree(out, &mut page, tree, node, tree.owner_at(root), options)?
+    page.line(0)
+    page.buf.push('}')
+    page.spill(out, 0).map_err(|e| ExportError.io(e))?
+    out.flush().map_err(|e| ExportError.io(e))?
+    Result.Ok(count)
+}
+
+/// Write the subtree at `root` to `dest` in `format`. Returns the number of
+/// exported rows (CSV) or nodes (JSON / binary).
+fn export_to_file(
+    tree: &Tree,
+    root: [u32],
+    format: ExportFormat,
+    options: &ExportOptions,
+    dest: &path.Path,
+): Result<usize, ExportError> {
+    let file = fs.File.create(dest.as_str()).map_err(|e| ExportError.io(e))?
+    let mut out = BufWriter.new(file)
+    let res = match format {
+        ExportFormat.Csv => export_csv(tree, root, options, &mut out),
+        ExportFormat.Json => export_json(tree, root, options, &mut out),
+        ExportFormat.Binary => scanfile.export_binary(tree, root, options, now_unix(), &mut out),
+    }
+    let count = res?
+    out.flush().map_err(|e| ExportError.io(e))?
+    Result.Ok(count)
+}
+
+// --- JSON import -------------------------------------------------------------
+
+/// A scan read back from JSON or binary, plus when it was taken.
+struct ImportedScan : Debug {
+    tree: Tree,
+    /// Unix seconds. Export documents store the export time; CLI
+    /// `fastdir.scan` documents store the scan time. `0` when unknown.
+    scanned_at: i64,
+}
+
+/// Read back an `export_json` snapshot or a CLI `fastdir.scan` document into
+/// a `Tree`, with the scan/export timestamp.
+fn import_json_with_meta<R: Read>(source: &mut R): Result<ImportedScan, ExportError> {
+    let text = source.read_to_string().map_err(|e| ExportError.io(e))?
+    importer.read_scan(text.as_str())
+}
+
+/// Read back an `export_json` snapshot into a `Tree`.
+fn import_json<R: Read>(source: &mut R): Result<Tree, ExportError> {
+    let scan = import_json_with_meta(source)?
+    Result.Ok(scan.tree)
+}
+
+// --- Tests -------------------------------------------------------------------
+
+priv fn export_sample_tree(): Tree {
+    let mut arena = Arena.new()
+    let mut sub = DirBuilder.new(1700000000)
+    sub.add_file("a.txt", 5, 4096, 1700000100)
+    sub.add_file("b.bin", 15, 15, 1700000200)
+    let sub_n = sub.commit(&mut arena)
+    let mut root = DirBuilder.new(1700000300)
+    root.add_dir("sub", sub_n)
+    root.add_file("c.txt", 30, 30, 1700000400)
+    let root_n = root.commit(&mut arena)
+    Tree.new(Subtree.new(arena, "root", root_n), path.Path.new("/root"))
+}
+
+priv fn csv_header(): str {
+    "path,size,disk_size,items,files,folders,type,modified,modified_iso"
+}
+
+priv fn cursor_to_string(c: &rw.Cursor): String {
+    String.from_utf8((*c.get_ref()).clone()).unwrap()
+}
+
+priv fn nested_export(levels: i32): String {
+    let mut arena = Arena.new()
+    let mut below = DirBuilder.new(1700000000)
+    below.add_file("last.txt", 10, 4096, 1700000000)
+    let mut node = below.commit(&mut arena)
+    for _ in 0..levels {
+        let mut dir = DirBuilder.new(1700000000)
+        dir.add_dir("d", node)
+        node = dir.commit(&mut arena)
+    }
+    let tree = Tree.new(Subtree.new(arena, "root", node), path.Path.new("/root"))
+    let mut out = rw.Cursor.empty()
+    let empty: [u32; 0] = []
+    export_json_compact(&tree, empty[0..0], &ExportOptions.default(), 1700000000, &mut out).unwrap()
+    cursor_to_string(&out)
+}
+
+test "export: thousands of levels go out and come back" {
+    let text = nested_export(3000)
+    let mut source = rw.Cursor.from_text(text.as_str())
+    let tree = import_json(&mut source).unwrap()
+    assert_eq(tree.root().dirs, 3000)?
+    assert_eq(tree.root().size, 10)?
+}
+
+test "export: import_reads_members_in_any_order" {
+    let text = r#" { "tree": {"children": [ {"type":"file","size":3,"more":[{"a":[]},{},[1.5e3,"x\\"]],"disk_size":18446744073709551615,"name":"q\"\u00e9\ud83d\ude00\n","owner":null,"modified":null}, {"owner":"Z","size":1,"disk_size":0,"kind":"dir","name":"in","children":[]} ], "modified":"2023-11-14T22:13:20Z","name":"r","kind":"dir","size":0,"disk_size":0,"owner":"A"}, "root":"C:\\r", "version" : 1, "scanned_at":"2023-11-14T22:13:20Z" } "#
+    let mut source = rw.Cursor.from_text(text)
+    let scan = import_json_with_meta(&mut source).unwrap()
+    assert_eq(scan.scanned_at, 1700000000)?
+    let tree = scan.tree
+    assert_eq(tree.root_path.as_str(), r"C:\r")?
+    assert_eq(tree.root().modified(), 1700000000)?
+    let mut names = List<String>.new()
+    for child in tree.children(tree.root()).iter() {
+        names.push(tree.name(&child).to_string())
+    }
+    names.sort()
+    assert_eq(names[0].as_str(), "in")?
+    assert_eq(names[1].as_str(), "q\"é😀\n")?
+    let empty: [u32; 0] = []
+    assert_eq(tree.owner_name(tree.owner_at(empty[0..0])), Option.Some("A"))?
+}
+
+test "export: csv_has_header_and_one_row_per_node" {
+    let tree = export_sample_tree()
+    let mut out = rw.Cursor.empty()
+    let empty: [u32; 0] = []
+    let rows = export_csv(&tree, empty[0..0], &ExportOptions.default(), &mut out).unwrap()
+    assert_eq(rows, 5)?
+    let text = cursor_to_string(&out)
+    let lines: List<str> = text.lines().collect()
+    assert_eq(lines[0], csv_header())?
+    assert_eq(lines.len(), 6)?
+    let mut saw_a = false
+    let mut saw_sub = false
+    for line in lines.iter() {
+        if line.contains("a.txt") {
+            let cells: List<str> = line.split(",").collect()
+            assert_eq(cells[1], "5")?
+            assert_eq(cells[2], "4096")?
+            assert_eq(cells[3], "1")?
+            assert_eq(cells[6], "file")?
+            assert_eq(cells[7], "1700000100")?
+            assert_eq(cells[8], "2023-11-14T22:15:00Z")?
+            saw_a = true
+        }
+        if line.contains("sub") && line.contains("dir") {
+            let cells: List<str> = line.split(",").collect()
+            assert_eq(cells[1], "20")?
+            assert_eq(cells[4], "2")?
+            saw_sub = true
+        }
+    }
+    assert(saw_a && saw_sub)?
+    return Result.Ok(())
+}
+
+test "export: csv_can_filter_matches_and_ancestors" {
+    let tree = export_sample_tree()
+    let filter = Filter.parse("*.bin", "", "", "", "").unwrap()
+    let mut out = rw.Cursor.empty()
+    let empty: [u32; 0] = []
+    let rows = export_csv_filtered(
+        &tree,
+        empty[0..0],
+        &ExportOptions.default(),
+        Option.Some(&filter),
+        &mut out,
+    ).unwrap()
+    assert_eq(rows, 3)?
+    let text = cursor_to_string(&out)
+    assert(text.contains("b.bin"))?
+    assert(text.contains("sub"))?
+    assert(!text.contains("a.txt"))?
+    assert(!text.contains("c.txt"))?
+    return Result.Ok(())
+}
+
+test "export: csv_quotes_paths_with_commas" {
+    let mut arena = Arena.new()
+    let mut root = DirBuilder.new(0)
+    root.add_file("weird,name.txt", 1, 1, 0)
+    let root_n = root.commit(&mut arena)
+    let tree = Tree.new(Subtree.new(arena, "root", root_n), path.Path.new("/root"))
+    let mut out = rw.Cursor.empty()
+    let empty: [u32; 0] = []
+    let _ = export_csv(&tree, empty[0..0], &ExportOptions.default(), &mut out).unwrap()
+    let text = cursor_to_string(&out)
+    let mut found = false
+    for line in text.lines() {
+        if line.contains("weird,name.txt") {
+            assert(line.starts_with("\"") && line.contains("weird,name.txt\""))?
+            found = true
+        }
+    }
+    assert(found)?
+    return Result.Ok(())
+}
+
+test "export: csv_respects_depth_limit" {
+    let tree = export_sample_tree()
+    let options = ExportOptions { max_depth: Option.Some(1), include_files: true }
+    let mut out = rw.Cursor.empty()
+    let empty: [u32; 0] = []
+    let rows = export_csv(&tree, empty[0..0], &options, &mut out).unwrap()
+    assert_eq(rows, 3)?
+    let text = cursor_to_string(&out)
+    assert(text.contains("c.txt"))?
+    assert(!text.contains("a.txt"))?
+    assert(!text.contains("b.bin"))?
+    return Result.Ok(())
+}
+
+test "export: csv_depth_zero_exports_only_the_root" {
+    let tree = export_sample_tree()
+    let options = ExportOptions { max_depth: Option.Some(0), include_files: true }
+    let mut out = rw.Cursor.empty()
+    let empty: [u32; 0] = []
+    assert_eq(export_csv(&tree, empty[0..0], &options, &mut out).unwrap(), 1)?
+    return Result.Ok(())
+}
+
+test "export: csv_can_exclude_files" {
+    let tree = export_sample_tree()
+    let options = ExportOptions { max_depth: Option.None, include_files: false }
+    let mut out = rw.Cursor.empty()
+    let empty: [u32; 0] = []
+    assert_eq(export_csv(&tree, empty[0..0], &options, &mut out).unwrap(), 2)?
+    let text = cursor_to_string(&out)
+    assert(!text.contains(".txt"))?
+    assert(!text.contains(".bin"))?
+    return Result.Ok(())
+}
+
+test "export: csv_can_export_a_subtree" {
+    let tree = export_sample_tree()
+    let sub = tree.find(&path.Path.new("/root/sub")).unwrap()
+    let mut out = rw.Cursor.empty()
+    assert_eq(export_csv(&tree, sub.as_slice(), &ExportOptions.default(), &mut out).unwrap(), 3)?
+    let text = cursor_to_string(&out)
+    assert(!text.contains("c.txt"))?
+    return Result.Ok(())
+}
+
+test "export: rejects_an_unknown_root" {
+    let tree = export_sample_tree()
+    let mut out = rw.Cursor.empty()
+    let bad: [u32; 1] = [99]
+    let csv = export_csv(&tree, bad[0..1], &ExportOptions.default(), &mut out)
+    assert_eq(csv.unwrap_err().kind(), io.IoErrorKind.NotFound)?
+    let js = export_json(&tree, bad[0..1], &ExportOptions.default(), &mut out)
+    assert_eq(js.unwrap_err().kind(), io.IoErrorKind.NotFound)?
+    return Result.Ok(())
+}
+
+test "export: json_round_trips_the_subtree" {
+    let tree = export_sample_tree()
+    let mut buf = rw.Cursor.empty()
+    let empty: [u32; 0] = []
+    let nodes = export_json(&tree, empty[0..0], &ExportOptions.default(), &mut buf).unwrap()
+    assert_eq(nodes, 5)?
+    let text = cursor_to_string(&buf)
+    let doc = json.Document.parse(text).unwrap()
+    assert_eq(doc.pointer("/version").unwrap().unwrap().as_number().unwrap().as_i64(), Option.Some(1 as i64))?
+    assert_eq(doc.pointer("/root_path").unwrap().unwrap().as_str(), Option.Some("/root"))?
+    assert_eq(doc.pointer("/root/children").unwrap().unwrap().as_array().unwrap().len(), 2)?
+
+    let mut reader = rw.Cursor.new((*buf.get_ref()).clone())
+    let back = import_json(&mut reader).unwrap()
+    assert_eq(back.root_path, path.Path.new("/root"))?
+    assert_eq(back.root().size, tree.root().size)?
+    assert_eq(back.root().files, tree.root().files)?
+    assert_eq(back.root().dirs, tree.root().dirs)?
+    let a = back.find(&path.Path.new("/root/sub/a.txt")).unwrap()
+    let node = back.get(a.as_slice()).unwrap()
+    assert_eq(node.size, 5 as u64)?
+    assert_eq(node.disk_size, 4096 as u64)?
+    assert_eq(node.modified(), 1700000100 as i64)?
+    assert_eq(back.name(node), "a.txt")?
+    let mut has_txt = false
+    for e in back.exts.iter() {
+        if e.name.as_str() == ".txt" {
+            has_txt = true
+        }
+    }
+    assert(has_txt)?
+    return Result.Ok(())
+}
+
+test "export: json_round_trips_drive_pseudo_items" {
+    let mut tree = export_sample_tree()
+    tree.attach_volume_info(100, 40)
+    assert(tree.is_drive_scan())?
+    let mut buf = rw.Cursor.empty()
+    let empty: [u32; 0] = []
+    let _ = export_json(&tree, empty[0..0], &ExportOptions.default(), &mut buf).unwrap()
+    let mut reader = rw.Cursor.new((*buf.get_ref()).clone())
+    let back = import_json(&mut reader).unwrap()
+    assert(back.is_drive_scan())?
+    assert_eq(back.free_bytes(), Option.Some(40 as u64))?
+    assert_eq(back.unknown_bytes(), Option.Some(10 as u64))?
+    assert_eq(back.scanned_bytes(), 50 as u64)?
+    assert_eq(back.children(back.root()).len(), 4)?
+    return Result.Ok(())
+}
+
+test "export: json_round_trips_alternate_streams" {
+    let mut arena = Arena.new()
+    let mut sub = DirBuilder.new(0)
+    sub.add_file("a.txt", 5, 5, 0)
+    sub.add_streams(7, 8)
+    let sub_n = sub.commit(&mut arena)
+    let mut root = DirBuilder.new(0)
+    root.add_dir("sub", sub_n)
+    let root_n = root.commit(&mut arena)
+    let tree = Tree.new(Subtree.new(arena, "root", root_n), path.Path.new("/root"))
+    let mut buf = rw.Cursor.empty()
+    let empty: [u32; 0] = []
+    let _ = export_json(&tree, empty[0..0], &ExportOptions.default(), &mut buf).unwrap()
+    let text = cursor_to_string(&buf)
+    assert(text.contains(r#""kind":"streams""#) || text.contains(r#""kind": "streams""#))?
+    let mut reader = rw.Cursor.new((*buf.get_ref()).clone())
+    let back = import_json(&mut reader).unwrap()
+    let p = back.find(&path.Path.new("/root/sub/<Alternate streams>")).unwrap()
+    let node = back.get(p.as_slice()).unwrap()
+    assert_eq(node.kind(), NodeKind.Streams)?
+    assert_eq(node.size, 7 as u64)?
+    assert_eq(node.disk_size, 8 as u64)?
+    assert_eq(back.root().size, 12 as u64)?
+    assert_eq(back.root().files, 1 as u32)?
+    return Result.Ok(())
+}
+
+test "export: json_round_trips_ntfs_metadata" {
+    let mut tree = export_sample_tree()
+    tree.attach_volume_breakdown(100, 40, model.UnknownBreakdown { ntfs_metadata: 4, shadow_copies: 3 })
+    let mut buf = rw.Cursor.empty()
+    let empty: [u32; 0] = []
+    let _ = export_json(&tree, empty[0..0], &ExportOptions.default(), &mut buf).unwrap()
+    let mut reader = rw.Cursor.new((*buf.get_ref()).clone())
+    let back = import_json(&mut reader).unwrap()
+    assert_eq(back.ntfs_metadata_bytes(), Option.Some(4 as u64))?
+    assert_eq(back.shadow_copy_bytes(), Option.Some(3 as u64))?
+    assert_eq(back.unknown_bytes(), Option.Some(3 as u64))?
+    assert_eq(back.used_bytes(), 60 as u64)?
+    assert_eq(back.scanned_bytes(), 50 as u64)?
+    return Result.Ok(())
+}
+
+test "export: json_round_trips_a_subtree_with_options" {
+    let tree = export_sample_tree()
+    let sub = tree.find(&path.Path.new("/root/sub")).unwrap()
+    let options = ExportOptions { max_depth: Option.None, include_files: false }
+    let mut buf = rw.Cursor.empty()
+    let _ = export_json(&tree, sub.as_slice(), &options, &mut buf).unwrap()
+    let mut reader = rw.Cursor.new((*buf.get_ref()).clone())
+    let back = import_json(&mut reader).unwrap()
+    assert_eq(back.root().files, 0 as u32)?
+    assert_eq(back.root().size, 0 as u64)?
+    return Result.Ok(())
+}
+
+test "export: json_round_trips_hard_link_cloud_and_error_markers" {
+    let mut arena = Arena.new()
+    let mut sub = DirBuilder.new(0)
+    sub.set_error()
+    sub.add_cloud_file_owned("remote.docx", 500, 0, 3, NO_OWNER)
+    let sub_n = sub.commit(&mut arena)
+    let mut root = DirBuilder.new(0)
+    root.add_file("a.bin", 10, 10, 1)
+    root.add_hard_link("b.bin", 2)
+    root.add_dir("sub", sub_n)
+    let root_n = root.commit(&mut arena)
+    let tree = Tree.new(Subtree.new(arena, "root", root_n), path.Path.new("/root"))
+
+    let mut buf = rw.Cursor.empty()
+    let empty: [u32; 0] = []
+    let _ = export_json(&tree, empty[0..0], &ExportOptions.default(), &mut buf).unwrap()
+    let text = cursor_to_string(&buf)
+    let doc = json.Document.parse(text).unwrap()
+    assert_eq(doc.pointer("/root/children/2/hard_link").unwrap().unwrap().as_bool(), Option.Some(true))?
+    assert(doc.pointer("/root/hard_link").unwrap().is_none())?
+
+    let mut reader = rw.Cursor.new((*buf.get_ref()).clone())
+    let back = import_json(&mut reader).unwrap()
+    let b = back.find(&path.Path.new("/root/b.bin")).unwrap()
+    let bn = back.get(b.as_slice()).unwrap()
+    assert(bn.hard_link())?
+    assert_eq(bn.size, 0 as u64)?
+    let remote = back.find(&path.Path.new("/root/sub/remote.docx")).unwrap()
+    assert(back.get(remote.as_slice()).unwrap().cloud())?
+    let sub_p = back.find(&path.Path.new("/root/sub")).unwrap()
+    assert(back.get(sub_p.as_slice()).unwrap().error())?
+    return Result.Ok(())
+}
+
+test "export: import_rejects_garbage" {
+    let mut bad = rw.Cursor.from_text("not json")
+    assert(import_json(&mut bad).is_err())?
+    let mut wrong = rw.Cursor.from_text(
+        r#"{"version":99,"root_path":"/x","exported_at":0,"root":{"name":"x","kind":"dir","size":0,"disk_size":0,"files":0,"dirs":0,"modified":0}}"#,
+    )
+    assert(import_json(&mut wrong).is_err())?
+    return Result.Ok(())
+}
+
+test "export: import_reads_a_cli_scan_document" {
+    let doc_text = r#"{
+        "schema": "fastdir.scan",
+        "version": 1,
+        "fastdir_version": "0.2.0",
+        "root": "/root",
+        "scanned_at": "2023-11-14T22:15:00Z",
+        "elapsed_ms": 12,
+        "errors": 0,
+        "tree": {
+            "name": "root", "path": "/root", "type": "dir",
+            "size": 50, "disk_size": 50, "items": 3,
+            "files": 3, "folders": 1,
+            "modified": "2023-11-14T22:20:00Z",
+            "error": false, "hard_link": false, "truncated": false,
+            "children": [
+                {"name": "sub", "path": "/root/sub", "type": "dir",
+                 "size": 20, "disk_size": 20, "items": 2,
+                 "files": 2, "folders": 0,
+                 "modified": null, "error": false, "hard_link": false,
+                 "truncated": false,
+                 "children": [
+                    {"name": "a.txt", "path": "/root/sub/a.txt", "type": "file",
+                     "size": 5, "disk_size": 4096, "items": 1,
+                     "files": 1, "folders": 0,
+                     "modified": "2023-11-14T22:15:00Z",
+                     "error": false, "hard_link": false},
+                    {"name": "b.bin", "path": "/root/sub/b.bin", "type": "file",
+                     "size": 15, "disk_size": 15, "items": 1,
+                     "files": 1, "folders": 0,
+                     "modified": "2023-11-14T22:16:00Z",
+                     "error": false, "hard_link": false}
+                 ]},
+                {"name": "c.txt", "path": "/root/c.txt", "type": "file",
+                 "size": 30, "disk_size": 30, "items": 1,
+                 "files": 1, "folders": 0,
+                 "modified": "2023-11-14T22:17:00Z",
+                 "error": false, "hard_link": false}
+            ]
+        }
+    }"#
+    let mut reader = rw.Cursor.from_text(doc_text)
+    let loaded = import_json_with_meta(&mut reader).unwrap()
+    assert_eq(loaded.scanned_at, 1700000100 as i64)?
+    let tree = loaded.tree
+    assert_eq(tree.root_path, path.Path.new("/root"))?
+    assert_eq(tree.root().size, 50 as u64)?
+    assert_eq(tree.root().files, 3 as u32)?
+    assert_eq(tree.root().dirs, 1 as u32)?
+    let a = tree.find(&path.Path.new("/root/sub/a.txt")).unwrap()
+    assert_eq(tree.get(a.as_slice()).unwrap().size, 5 as u64)?
+    assert_eq(tree.get(a.as_slice()).unwrap().modified(), 1700000100 as i64)?
+    let sub = tree.find(&path.Path.new("/root/sub")).unwrap()
+    assert_eq(tree.get(sub.as_slice()).unwrap().modified(), 1700000160 as i64)?
+    let mut has_txt = false
+    for e in tree.exts.iter() {
+        if e.name.as_str() == ".txt" {
+            has_txt = true
+        }
+    }
+    assert(has_txt)?
+    return Result.Ok(())
+}
+
+test "export: exports_include_the_owner_when_collected" {
+    let mut table = OwnerTable.new()
+    let alice = table.intern(r#"DOMAIN\alice"#)
+    let mut arena = Arena.new()
+    let mut root = DirBuilder.new(0)
+    root.add_file_owned("a.txt", 5, 5, 0, alice)
+    let root_n = root.commit(&mut arena)
+    arena.set_owners(table)
+    let tree = Tree.new(Subtree.new_owned(arena, "root", root_n, alice), path.Path.new("/root"))
+
+    let mut csv_buf = rw.Cursor.empty()
+    let empty: [u32; 0] = []
+    let _ = export_csv(&tree, empty[0..0], &ExportOptions.default(), &mut csv_buf).unwrap()
+    let text = cursor_to_string(&csv_buf)
+    let lines: List<str> = text.lines().collect()
+    assert_eq(lines[0], "{csv_header()},owner")?
+    let mut found_row = false
+    for line in lines.iter() {
+        if line.contains("a.txt") {
+            assert(line.ends_with(r#"DOMAIN\alice"#))?
+            found_row = true
+        }
+    }
+    assert(found_row)?
+
+    let mut json_buf = rw.Cursor.empty()
+    let _ = export_json(&tree, empty[0..0], &ExportOptions.default(), &mut json_buf).unwrap()
+    let jtext = cursor_to_string(&json_buf)
+    let doc = json.Document.parse(jtext).unwrap()
+    assert_eq(doc.pointer("/root/owner").unwrap().unwrap().as_str(), Option.Some(r#"DOMAIN\alice"#))?
+    assert_eq(doc.pointer("/root/children/0/owner").unwrap().unwrap().as_str(), Option.Some(r#"DOMAIN\alice"#))?
+
+    let mut reader = rw.Cursor.new((*json_buf.get_ref()).clone())
+    let back = import_json(&mut reader).unwrap()
+    assert(back.has_owners())?
+    let a = back.find(&path.Path.new("/root/a.txt")).unwrap()
+    assert_eq(back.owner_name(back.owner_at(a.as_slice())), Option.Some(r#"DOMAIN\alice"#))?
+    assert_eq(back.owner_name(back.root_owner()), Option.Some(r#"DOMAIN\alice"#))?
+    return Result.Ok(())
+}
+
+test "export: import_rejects_a_document_without_a_tree" {
+    let mut no_tree = rw.Cursor.from_text(r#"{"schema":"fastdir.scan","version":1,"root":"/x"}"#)
+    assert(import_json(&mut no_tree).is_err())?
+    let mut no_path = rw.Cursor.from_text(
+        r#"{"version":1,"root":{"name":"x","kind":"dir","size":0,"disk_size":0,"files":0,"dirs":0,"modified":0}}"#,
+    )
+    assert(import_json(&mut no_path).is_err())?
+    return Result.Ok(())
+}

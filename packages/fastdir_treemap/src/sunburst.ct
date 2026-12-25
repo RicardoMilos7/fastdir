@@ -1,0 +1,1234 @@
+/// Sunburst (radial) layout, rendered on the CPU in parallel.
+///
+/// The folder being shown is the disc in the middle. Its children form the
+/// first ring around it, each one an arc whose angle is its share of the
+/// folder; their children form the next ring inside their parent's arc, and
+/// so on outwards. Angles start at 12 o'clock and grow clockwise, largest
+/// item first.
+///
+/// Like the treemap, the layout is a pure function of the tree and the pixel
+/// size: hit-testing and outlines re-run it along a single path instead of
+/// keeping every arc in memory. It shares the treemap's `RenderOptions`, so
+/// pseudo-items, the size metric, palettes, colour modes and highlights all
+/// behave the same in both views.
+
+use fastdir_core.diff.ScanDiff
+use fastdir_core.model.{Arena, DirBuilder, Node, NodeKind, NodePath, Subtree, Tree}
+
+use spread.{Canvas, plain_picture, strips}
+use treemap.{
+    ColorMode,
+    Direction,
+    RenderOptions,
+    dim_color,
+    has_hidden_special,
+    is_dimmed,
+    is_visible,
+    node_size,
+    normalize,
+    shade_node,
+}
+
+priv const TAU: f64 = 6.283185307179586476925286766559
+
+/// Which picture the map panel draws.
+enum Layout : Copy, Clone, Eq, Hash, Debug {
+    /// Squarified cushion treemap.
+    Treemap,
+    /// Radial sunburst.
+    Sunburst,
+}
+
+Layout : Default {
+    fn default(): Layout {
+        Layout.Treemap
+    }
+}
+
+/// At most this many levels are drawn around the centre; zoom in to see
+/// deeper ones.
+const MAX_RINGS: u32 = 8
+
+/// Background left around the disc (device px).
+priv const MARGIN: f64 = 6.0
+
+/// Below this outer radius nothing is laid out.
+priv const MIN_RADIUS: f64 = 12.0
+
+/// Half-width of the separator drawn along every arc edge (device px).
+priv const LINE: f64 = 0.8
+
+/// How strongly the separator covers the arc colour.
+priv const LINE_ALPHA: f64 = 0.85
+
+/// Where the rings are for a given pixel size and tree.
+struct Geometry : Copy, Clone, Debug {
+    /// Centre of the disc (device px).
+    cx: f64,
+    cy: f64,
+    /// Radius of the centre disc, which stands for the root itself.
+    hole: f64,
+    /// Thickness of one ring.
+    ring: f64,
+    /// Number of rings drawn (1..=`MAX_RINGS`).
+    rings: u32,
+    /// Outer radius of the last ring.
+    radius: f64,
+}
+
+priv fn clamp_u32(v: u32, lo: u32, hi: u32): u32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+Geometry {
+    priv fn new(w: f64, h: f64, rings_in: u32): Option<Geometry> {
+        let Option.Some(radius) = outer_radius(w, h) else {
+            return Option.None
+        }
+        let rings = clamp_u32(rings_in, 1, MAX_RINGS)
+        // Keep the centre big enough for a label even with many rings.
+        let hole = (radius / ((rings as f64) + 1.0)).max(radius * 0.16)
+        Option.Some(Geometry {
+            cx: w / 2.0,
+            cy: h / 2.0,
+            hole: hole,
+            ring: (radius - hole) / (rings as f64),
+            rings: rings,
+            radius: radius,
+        })
+    }
+
+    /// Inner and outer radius of ring `depth` (1 is the innermost ring; 0 is
+    /// the centre disc).
+    fn ring_bounds(&self, depth: u32): (f64, f64) {
+        if depth == 0 {
+            return (0.0, self.hole)
+        }
+        let r0 = self.hole + ((depth - 1) as f64) * self.ring
+        (r0, r0 + self.ring)
+    }
+}
+
+/// One arc of the sunburst (or the centre disc, at depth 0).
+struct Segment : Copy, Clone, Debug {
+    /// Ring number: 0 for the centre disc, 1 for the root's children, ...
+    depth: u32,
+    /// Start and end angle in radians, clockwise from 12 o'clock.
+    a0: f64,
+    a1: f64,
+    /// Inner and outer radius (device px).
+    r0: f64,
+    r1: f64,
+    /// Centre of the disc (device px).
+    cx: f64,
+    cy: f64,
+}
+
+Segment : Eq {
+    fn eq(&self, other: &Segment): bool {
+        self.depth == other.depth
+            && self.a0 == other.a0
+            && self.a1 == other.a1
+            && self.r0 == other.r0
+            && self.r1 == other.r1
+            && self.cx == other.cx
+            && self.cy == other.cy
+    }
+}
+
+priv fn arc_points(seg: &Segment, r: f64, from: f64, to: f64): List<(f64, f64)> {
+    let raw_n = (((to - from).abs() * r) / 3.0).ceil() as usize
+    let n: usize = if raw_n < 1 { 1 } else if raw_n > 720 { 720 } else { raw_n }
+    let mut out = List<(f64, f64)>.with_capacity(n + 1)
+    let nf = n as f64
+    let mut i: usize = 0
+    while i <= n {
+        out.push(seg.point(from + (to - from) * ((i as f64) / nf), r))
+        i += 1
+    }
+    out
+}
+
+Segment {
+    /// The pixel at `angle` and distance `r` from the centre.
+    fn point(&self, angle: f64, r: f64): (f64, f64) {
+        (self.cx + r * angle.sin(), self.cy - r * angle.cos())
+    }
+
+    /// Whether the arc goes all the way round.
+    fn is_full(&self): bool {
+        self.a1 - self.a0 >= TAU - 1e-9
+    }
+
+    /// Whether pixel (`x`, `y`) lies inside the segment.
+    fn contains(&self, x: f64, y: f64): bool {
+        let dx = x - self.cx
+        let dy = y - self.cy
+        let r = (dx * dx + dy * dy).sqrt()
+        if r < self.r0 || r >= self.r1 {
+            return false
+        }
+        let a = angle_of(dx, dy)
+        self.is_full() || (a >= self.a0 && a < self.a1)
+    }
+
+    /// The outline as closed polygons (device px), for drawing a selection
+    /// frame: one loop for an arc or the centre disc, two (outer and inner
+    /// circle) for a ring that goes all the way round.
+    fn outline(&self): List<List<(f64, f64)>> {
+        if self.is_full() || self.r0 <= 0.0 {
+            let mut loops = List<List<(f64, f64)>>.new()
+            loops.push(arc_points(self, self.r1, 0.0, TAU))
+            if self.r0 > 0.0 {
+                loops.push(arc_points(self, self.r0, 0.0, TAU))
+            }
+            return loops
+        }
+        let mut points = arc_points(self, self.r1, self.a0, self.a1)
+        let inner = arc_points(self, self.r0, self.a1, self.a0)
+        points.append(inner)
+        let mut loops = List<List<(f64, f64)>>.new()
+        loops.push(points)
+        loops
+    }
+}
+
+priv fn outer_radius(w: f64, h: f64): Option<f64> {
+    let radius = w.min(h) / 2.0 - MARGIN
+    if radius >= MIN_RADIUS {
+        Option.Some(radius)
+    } else {
+        Option.None
+    }
+}
+
+/// Arcs narrower than this are not laid out: `min_cell` pixels of arc on the
+/// outermost ring.
+priv fn min_angle(radius: f64, opts: &RenderOptions): f64 {
+    (opts.min_cell.max(0.5) as f64) / radius
+}
+
+/// Angle of the offset (`dx`, `dy`) from the centre: 0 at 12 o'clock,
+/// clockwise, in `0..TAU`.
+priv fn angle_of(dx: f64, dy: f64): f64 {
+    let a0 = dx.atan2(-dy)
+    let a1 = if a0 < 0.0 { a0 + TAU } else { a0 }
+    if a1 >= TAU {
+        0.0
+    } else {
+        a1
+    }
+}
+
+/// Split the arc `a0..a1` of `node` between its visible children, largest
+/// first. `f` gets each child index with its start and end angle and returns
+/// whether to go on. Children whose arc would be under `min` are not
+/// reported (they are sorted by size, so the walk stops at the first one).
+priv fn child_spans<F: FnMut(usize, f64, f64): bool>(
+    tree: &Tree,
+    node: &Node,
+    a0: f64,
+    a1: f64,
+    min_ang: f64,
+    opts: &RenderOptions,
+    f_in: F,
+) {
+    let mut f = f_in
+    let children = tree.children(node)
+    let span = a1 - a0
+
+    if !opts.use_disk && !has_hidden_special(children, opts.show_free, opts.show_unknown) {
+        let total = node_size(node, false)
+        if total == 0 {
+            return
+        }
+        let mut acc: u64 = 0
+        let mut start = a0
+        for (i, c) in children.iter().enumerate() {
+            let size = c.size
+            if size == 0 {
+                return
+            }
+            if span * ((size as f64) / (total as f64)) < min_ang {
+                return
+            }
+            acc = acc.saturating_add(size)
+            let end = if acc >= total { a1 } else { a0 + span * ((acc as f64) / (total as f64)) }
+            if end > start && !f(i, start, end) {
+                return
+            }
+            if acc >= total {
+                return
+            }
+            start = end
+        }
+        return
+    }
+
+    let mut entries = List<(usize, u64)>.new()
+    for (i, c) in children.iter().enumerate() {
+        if is_visible(&c, opts.show_free, opts.show_unknown) {
+            let size = node_size(&c, opts.use_disk)
+            if size > 0 {
+                entries.push((i, size))
+            }
+        }
+    }
+    if opts.use_disk {
+        entries.sort_by(|a: &(usize, u64), b: &(usize, u64)|: Ordering { b.1.cmp(&a.1) })
+    }
+    let mut total: u64 = 0
+    for e in entries.iter() {
+        total += e.1
+    }
+    if total == 0 {
+        return
+    }
+    let mut acc: u64 = 0
+    let mut start = a0
+    for e in entries.iter() {
+        let i = e.0
+        let size = e.1
+        if span * ((size as f64) / (total as f64)) < min_ang {
+            return
+        }
+        acc = acc.saturating_add(size)
+        let end = if acc >= total { a1 } else { a0 + span * ((acc as f64) / (total as f64)) }
+        if end > start && !f(i, start, end) {
+            return
+        }
+        if acc >= total {
+            return
+        }
+        start = end
+    }
+}
+
+/// The laid-out children of `node` as `(child index, start, end)`.
+priv fn visible_children(
+    tree: &Tree,
+    node: &Node,
+    a0: f64,
+    a1: f64,
+    min_ang: f64,
+    opts: &RenderOptions,
+): List<(usize, f64, f64)> {
+    let mut out = List<(usize, f64, f64)>.new()
+    child_spans(tree, node, a0, a1, min_ang, opts, |i: usize, c0: f64, c1: f64|: bool {
+        out.push((i, c0, c1))
+        true
+    })
+    out
+}
+
+priv fn visible_rings_go(
+    tree: &Tree,
+    node: &Node,
+    a0: f64,
+    a1: f64,
+    depth: u32,
+    min_ang: f64,
+    opts: &RenderOptions,
+    deepest: &mut u32,
+) {
+    let children = tree.children(node)
+    child_spans(tree, node, a0, a1, min_ang, opts, |i: usize, c0: f64, c1: f64|: bool {
+        if depth > *deepest {
+            *deepest = depth
+        }
+        if depth < MAX_RINGS && children[i].is_dir() {
+            visible_rings_go(tree, &children[i], c0, c1, depth + 1, min_ang, opts, deepest)
+        }
+        *deepest < MAX_RINGS
+    })
+}
+
+/// How many rings the tree under `root` fills, up to `MAX_RINGS`.
+priv fn visible_rings(tree: &Tree, root: &Node, min_ang: f64, opts: &RenderOptions): u32 {
+    let mut deepest: u32 = 0
+    visible_rings_go(tree, root, 0.0, TAU, 1, min_ang, opts, &mut deepest)
+    if deepest < 1 {
+        1
+    } else {
+        deepest
+    }
+}
+
+/// The ring geometry for the subtree under `root` drawn into `w`×`h`
+/// pixels, or `None` when the area is too small to draw anything.
+fn geometry(tree: &Tree, root: &Node, w: f64, h: f64, opts: &RenderOptions): Option<Geometry> {
+    let Option.Some(radius) = outer_radius(w, h) else {
+        return Option.None
+    }
+    let rings = visible_rings(tree, root, min_angle(radius, opts), opts)
+    Geometry.new(w, h, rings)
+}
+
+/// Colour of the arc for `node`. A folder takes the colour of its largest
+/// file, like a treemap cell too small to subdivide.
+priv fn segment_color(
+    tree: &Tree,
+    node: &Node,
+    owner: u16,
+    opts: &RenderOptions,
+    change: Option<&ScanDiff>,
+): [f64; 3] {
+    let ext = tree.dominant_ext(node)
+    let color = shade_node(tree, node, ext, opts, change)
+    if is_dimmed(tree, ext, owner, opts) {
+        dim_color(color)
+    } else {
+        color
+    }
+}
+
+/// One drawn arc: its angles and base colour.
+priv struct Arc : Copy, Clone {
+    a0: f64,
+    a1: f64,
+    c0: f64,
+    c1: f64,
+    c2: f64,
+}
+
+priv fn collect_arcs(
+    tree: &Tree,
+    node: &Node,
+    a0: f64,
+    a1: f64,
+    depth: u32,
+    min_ang: f64,
+    opts: &RenderOptions,
+    change: Option<&ScanDiff>,
+    rings: &mut List<List<Arc>>,
+) {
+    let children = tree.children(node)
+    child_spans(tree, node, a0, a1, min_ang, opts, |i: usize, c0: f64, c1: f64|: bool {
+        let child = children[i]
+        let owner = tree.child_owner(node, i)
+        let color = segment_color(tree, &child, owner, opts, change)
+        rings[(depth as usize) - 1].push(Arc {
+            a0: c0,
+            a1: c1,
+            c0: color[0],
+            c1: color[1],
+            c2: color[2],
+        })
+        if depth < MAX_RINGS && child.is_dir() {
+            collect_arcs(tree, &child, c0, c1, depth + 1, min_ang, opts, change, rings)
+        }
+        true
+    })
+}
+
+/// First index where `arc.a1 > theta`, or `arcs.len()` if none.
+priv fn find_arc(arcs: [Arc], theta: f64): usize {
+    let mut lo: usize = 0
+    let mut hi: usize = arcs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if arcs[mid].a1 <= theta {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn render_rows_into(
+    canvas: &Canvas,
+    y_start: usize,
+    y_end: usize,
+    g: &Geometry,
+    rings: [List<Arc>],
+    bg: [f64; 3],
+    centre: [f64; 3],
+    shade: f64,
+) {
+    let ring_count = rings.len()
+    for iy in y_start..y_end {
+        let dy = (iy as f64) + 0.5 - g.cy
+        if dy.abs() >= g.radius {
+            continue
+        }
+        let half = (g.radius * g.radius - dy * dy).sqrt()
+        let x_lo_f = (g.cx - half).floor()
+        let x_lo = if x_lo_f < 0.0 { 0 as usize } else { x_lo_f as usize }
+        let x_hi_f = (g.cx + half).ceil()
+        let x_hi_u = if x_hi_f < 0.0 { 0 as usize } else { x_hi_f as usize }
+        let x_hi = x_hi_u.min(canvas.width)
+        let row = canvas.row(iy)
+        let mut ix = x_lo
+        while ix < x_hi {
+            let dx = (ix as f64) + 0.5 - g.cx
+            let r = (dx * dx + dy * dy).sqrt()
+            if r >= g.radius {
+                ix += 1
+                continue
+            }
+            let mut r8: f64 = 0.0
+            let mut g8: f64 = 0.0
+            let mut b8: f64 = 0.0
+            let mut line: f64 = 0.0
+            if r < g.hole {
+                r8 = centre[0]
+                g8 = centre[1]
+                b8 = centre[2]
+                line = 1.0 - (g.hole - r) / LINE
+            } else {
+                let raw_ring = ((r - g.hole) / g.ring) as usize
+                let ring_ix = if raw_ring < ring_count { raw_ring } else { ring_count - 1 }
+                let theta = angle_of(dx, dy)
+                let arcs = rings[ring_ix].as_slice()
+                let k = find_arc(arcs, theta)
+                if k >= arcs.len() || arcs[k].a0 > theta {
+                    ix += 1
+                    continue
+                }
+                let arc = arcs[k]
+                let r0 = g.hole + (ring_ix as f64) * g.ring
+                let edge_dist = (r - r0).min(r0 + g.ring - r)
+                line = 1.0 - edge_dist / LINE
+                if arc.a1 - arc.a0 < TAU - 1e-9 {
+                    let width = (arc.a1 - arc.a0) * r
+                    let side = (theta - arc.a0).min(arc.a1 - theta) * r
+                    let side_w = LINE.min(width * 0.25)
+                    let side_line = 1.0 - side / side_w
+                    line = line.max(side_line)
+                }
+                let t = (r - r0) / g.ring
+                let light = 1.0 + shade * (0.18 - 0.36 * t)
+                r8 = arc.c0 * light
+                g8 = arc.c1 * light
+                b8 = arc.c2 * light
+            }
+            let la = line.clamp(0.0, 1.0) * LINE_ALPHA
+            normalize(&mut r8, &mut g8, &mut b8)
+            row.set(
+                ix,
+                (r8 + (bg[0] - r8) * la).clamp(0.0, 255.0) as u8,
+                (g8 + (bg[1] - g8) * la).clamp(0.0, 255.0) as u8,
+                (b8 + (bg[2] - b8) * la).clamp(0.0, 255.0) as u8,
+            )
+            ix += 1
+        }
+    }
+}
+
+/// Render the subtree under `root` as a sunburst into a `w`×`h` RGBA8 buffer.
+/// `change` is the comparison used by `ColorMode.Change`. With `opts.cushion`
+/// each ring is shaded from its inner to its outer edge; `opts.borders` has no
+/// effect because arcs are always separated by a hairline.
+fn render(
+    tree: &Tree,
+    root: &Node,
+    w_u32: u32,
+    h_u32: u32,
+    background: [u8; 3],
+    opts: &RenderOptions,
+    change: Option<&ScanDiff>,
+): List<u8> {
+    render_picture(tree, root, w_u32, h_u32, background, opts, change, true)
+}
+
+/// `render`, on one worker unless `parallel`. The picture is the same either
+/// way.
+priv fn render_picture(
+    tree: &Tree,
+    root: &Node,
+    w_u32: u32,
+    h_u32: u32,
+    background: [u8; 3],
+    opts: &RenderOptions,
+    change: Option<&ScanDiff>,
+    parallel: bool,
+): List<u8> {
+    let w = w_u32 as usize
+    let h = h_u32 as usize
+    let total_pixels = w * h
+    if total_pixels == 0 {
+        return List<u8>.new()
+    }
+    let mut picture = plain_picture(w, h, background)
+    let canvas = Canvas.new(&mut picture, w, h)
+    let Option.Some(radius) = outer_radius(w as f64, h as f64) else {
+        return picture
+    }
+    let mut rings = List<List<Arc>>.with_capacity(MAX_RINGS as usize)
+    for _ in 0..(MAX_RINGS as usize) {
+        rings.push(List<Arc>.new())
+    }
+    collect_arcs(tree, root, 0.0, TAU, 1, min_angle(radius, opts), opts, change, &mut rings)
+    while rings.len() > 1 && rings[rings.len() - 1].is_empty() {
+        let _ = rings.pop()
+    }
+    let Option.Some(g) = Geometry.new(w as f64, h as f64, rings.len() as u32) else {
+        return picture
+    }
+
+    let bg: [f64; 3] = [background[0] as f64, background[1] as f64, background[2] as f64]
+    let centre: [f64; 3] = [
+        bg[0] + (128.0 - bg[0]) * 0.25,
+        bg[1] + (128.0 - bg[1]) * 0.25,
+        bg[2] + (128.0 - bg[2]) * 0.25,
+    ]
+    let shade: f64 = if opts.cushion { opts.cushion_strength.clamp(0.0, 2.0) as f64 } else { 0.0 }
+    let rings_ref = rings.as_slice()
+    let mut parts = if parallel && total_pixels > 4096 { strips(h) } else { List.from([(0 as usize, h)]) }
+    parts.par_iter_mut().with_max_len(1).for_each(|part: &mut (usize, usize)| {
+            let (from, to) = *part
+            render_rows_into(&canvas, from, to, &g, rings_ref, bg, centre, shade)
+        })
+    picture
+}
+
+/// The node under pixel (`x`, `y`): the arc there, or an empty path (the
+/// root) on the centre disc. The path is relative to `root`. Returns `None`
+/// outside the disc and on gaps where nothing is drawn; hidden pseudo-items
+/// are never returned.
+fn hit_test(
+    tree: &Tree,
+    root: &Node,
+    w: f64,
+    h: f64,
+    x: f64,
+    y: f64,
+    opts: &RenderOptions,
+): Option<NodePath> {
+    let Option.Some(g) = geometry(tree, root, w, h, opts) else {
+        return Option.None
+    }
+    let dx = x - g.cx
+    let dy = y - g.cy
+    let r = (dx * dx + dy * dy).sqrt()
+    if r >= g.radius {
+        return Option.None
+    }
+    if r < g.hole {
+        return Option.Some(List<u32>.new())
+    }
+    let raw_ring = (((r - g.hole) / g.ring) as u32) + 1
+    let ring = if raw_ring < g.rings { raw_ring } else { g.rings }
+    let theta = angle_of(dx, dy)
+    let min_ang = min_angle(g.radius, opts)
+    let mut node = *root
+    let mut a0: f64 = 0.0
+    let mut a1: f64 = TAU
+    let mut path = List<u32>.with_capacity(ring as usize)
+    for _ in 0..ring {
+        if !node.is_dir() {
+            return Option.None
+        }
+        let mut found: Option<(usize, f64, f64)> = Option.None
+        child_spans(tree, &node, a0, a1, min_ang, opts, |i: usize, c0: f64, c1: f64|: bool {
+            if theta >= c0 && theta < c1 {
+                found = Option.Some((i, c0, c1))
+            }
+            c1 <= theta
+        })
+        let Option.Some((i, c0, c1)) = found else {
+            return Option.None
+        }
+        path.push(i as u32)
+        node = tree.children(&node)[i]
+        a0 = c0
+        a1 = c1
+    }
+    Option.Some(path)
+}
+
+/// The segment of the node at `path` (relative to `root`): the centre disc
+/// for an empty path. A node that is too deep or too small to have an arc of
+/// its own gets the arc of its closest drawn ancestor, so a selection always
+/// has something to outline. Returns `None` for hidden pseudo-items.
+fn segment_of(
+    tree: &Tree,
+    root: &Node,
+    w: f64,
+    h: f64,
+    path: [u32],
+    opts: &RenderOptions,
+): Option<Segment> {
+    let Option.Some(g) = geometry(tree, root, w, h, opts) else {
+        return Option.None
+    }
+    let min_ang = min_angle(g.radius, opts)
+    let mut node = *root
+    let mut a0: f64 = 0.0
+    let mut a1: f64 = TAU
+    let mut depth: u32 = 0
+    for want in path {
+        let kids = tree.children(&node)
+        let want_ix = want as usize
+        if want_ix >= kids.len() {
+            return Option.None
+        }
+        let child = kids[want_ix]
+        if !is_visible(&child, opts.show_free, opts.show_unknown) {
+            return Option.None
+        }
+        if depth == g.rings {
+            break
+        }
+        let mut found: Option<(f64, f64)> = Option.None
+        child_spans(tree, &node, a0, a1, min_ang, opts, |i: usize, c0: f64, c1: f64|: bool {
+            if i == want_ix {
+                found = Option.Some((c0, c1))
+            }
+            found.is_none()
+        })
+        let Option.Some((c0, c1)) = found else {
+            break
+        }
+        a0 = c0
+        a1 = c1
+        node = child
+        depth += 1
+    }
+    let (r0, r1) = g.ring_bounds(depth)
+    Option.Some(Segment {
+        depth: depth,
+        a0: a0,
+        a1: a1,
+        r0: r0,
+        r1: r1,
+        cx: g.cx,
+        cy: g.cy,
+    })
+}
+
+priv fn path_with(prefix: [u32], i: usize): NodePath {
+    let mut out = List<u32>.with_capacity(prefix.len() + 1)
+    out.extend_from_slice(prefix)
+    out.push(i as u32)
+    out
+}
+
+/// The arc to move to from the one at `from` (relative to `root`), for
+/// keyboard navigation. Left and right walk round the ring (anticlockwise /
+/// clockwise) to the next sibling, carrying on into the parent's neighbour
+/// at the end of a folder and wrapping round on the first ring. Down steps
+/// outwards into the largest child, up steps back in to the parent. An empty
+/// `from` (or one that is not drawn) yields the largest arc of the first
+/// ring. Returns `None` when there is nowhere to go.
+fn neighbor(
+    tree: &Tree,
+    root: &Node,
+    w: f64,
+    h: f64,
+    from: [u32],
+    dir: Direction,
+    opts: &RenderOptions,
+): Option<NodePath> {
+    let Option.Some(g) = geometry(tree, root, w, h, opts) else {
+        return Option.None
+    }
+    let min_ang = min_angle(g.radius, opts)
+    let mut levels = List<List<(usize, f64, f64)>>.new()
+    let mut path = List<u32>.new()
+    let mut node = *root
+    let mut a0: f64 = 0.0
+    let mut a1: f64 = TAU
+    while (path.len() as u32) < g.rings && node.is_dir() {
+        let cells = visible_children(tree, &node, a0, a1, min_ang, opts)
+        let mut next_opt: Option<(usize, f64, f64)> = Option.None
+        if path.len() < from.len() {
+            let want = from[path.len()] as usize
+            for c in cells.iter() {
+                if c.0 == want {
+                    next_opt = Option.Some(c)
+                    break
+                }
+            }
+        }
+        levels.push(cells)
+        let Option.Some((i, c0, c1)) = next_opt else {
+            break
+        }
+        path.push(i as u32)
+        node = tree.children(&node)[i]
+        a0 = c0
+        a1 = c1
+    }
+    if path.is_empty() {
+        if levels.is_empty() || levels[0].is_empty() {
+            return Option.None
+        }
+        let empty: [u32; 0] = []
+        return Option.Some(path_with(empty[0..0], levels[0][0].0))
+    }
+    match dir {
+        Direction.Down => {
+            let d = path.len()
+            if d >= levels.len() || levels[d].is_empty() {
+                Option.None
+            } else {
+                Option.Some(path_with(path.as_slice(), levels[d][0].0))
+            }
+        }
+        Direction.Up => {
+            if path.len() > 1 {
+                let mut out = List<u32>.with_capacity(path.len() - 1)
+                out.extend_from_slice(path.as_slice()[0..path.len() - 1])
+                Option.Some(out)
+            } else {
+                Option.None
+            }
+        }
+        Direction.Left | Direction.Right => {
+            let mut level = path.len()
+            while level > 0 {
+                level -= 1
+                let siblings = levels[level].as_slice()
+                let want = path[level] as usize
+                let mut pos_opt: Option<usize> = Option.None
+                for (ix, c) in siblings.iter().enumerate() {
+                    if c.0 == want {
+                        pos_opt = Option.Some(ix)
+                        break
+                    }
+                }
+                let Option.Some(pos) = pos_opt else {
+                    return Option.None
+                }
+                let n = siblings.len()
+                let mut next_pos: Option<usize> = match dir {
+                    Direction.Right => {
+                        if pos + 1 < n {
+                            Option.Some(pos + 1)
+                        } else {
+                            Option.None
+                        }
+                    }
+                    _ => {
+                        if pos > 0 {
+                            Option.Some(pos - 1)
+                        } else {
+                            Option.None
+                        }
+                    }
+                }
+                if next_pos.is_none() && level == 0 && n > 1 {
+                    next_pos = if dir == Direction.Right { Option.Some(0 as usize) } else { Option.Some(n - 1) }
+                }
+                if let Option.Some(np) = next_pos {
+                    return Option.Some(path_with(path.as_slice()[0..level], siblings[np].0))
+                }
+            }
+            Option.None
+        }
+    }
+}
+
+// --- Tests -------------------------------------------------------------------
+
+priv const TW: f64 = 400.0
+priv const TH: f64 = 300.0
+
+priv fn test_opts(): RenderOptions {
+    let mut o = RenderOptions.default()
+    o.now = 1700000000
+    o
+}
+
+priv fn tree_of(root_in: fastdir_core.model.DirBuilder, arena_in: fastdir_core.model.Arena): Tree {
+    let mut arena = arena_in
+    let root_node = root_in.commit(&mut arena)
+    Tree.new(fastdir_core.model.Subtree.new(arena, "root", root_node), path.Path.new("/root"))
+}
+
+priv fn flat(): Tree {
+    let mut root = fastdir_core.model.DirBuilder.new(0)
+    root.add_file("big.bin", 6, 6, 0)
+    root.add_file("small.txt", 4, 4, 0)
+    tree_of(root, fastdir_core.model.Arena.new())
+}
+
+priv fn nested(): Tree {
+    let mut arena = fastdir_core.model.Arena.new()
+    let mut deep = fastdir_core.model.DirBuilder.new(0)
+    deep.add_file("c.bin", 10, 10, 0)
+    let mut sub = fastdir_core.model.DirBuilder.new(0)
+    sub.add_file("a.bin", 30, 30, 0)
+    sub.add_file("b.txt", 20, 20, 0)
+    sub.add_dir("deep", deep.commit(&mut arena))
+    let mut root = fastdir_core.model.DirBuilder.new(0)
+    root.add_dir("sub", sub.commit(&mut arena))
+    root.add_file("top.bin", 40, 40, 0)
+    tree_of(root, arena)
+}
+
+priv fn seg(tree: &Tree, p: [u32]): Segment {
+    segment_of(tree, tree.root(), TW, TH, p, &test_opts()).unwrap()
+}
+
+priv fn middle(s: &Segment): (f64, f64) {
+    s.point((s.a0 + s.a1) / 2.0, (s.r0 + s.r1) / 2.0)
+}
+
+priv fn pixel(buf: [u8], x: usize, y: usize): (u8, u8, u8) {
+    let i = (y * (TW as usize) + x) * 4
+    (buf[i], buf[i + 1], buf[i + 2])
+}
+
+priv fn all_opaque_sb(buf: [u8]): bool {
+    let mut i: usize = 3
+    while i < buf.len() {
+        if buf[i] != 255 {
+            return false
+        }
+        i += 4
+    }
+    true
+}
+
+test "sunburst: angles_are_proportional_to_size_and_fill_the_circle" {
+    let tree = flat()
+    let p0: [u32; 1] = [0]
+    let p1: [u32; 1] = [1]
+    let big = seg(&tree, p0[0..1])
+    let small = seg(&tree, p1[0..1])
+    assert_eq(big.a0, 0.0)?
+    assert((big.a1 - TAU * 0.6).abs() < 1e-9)?
+    assert_eq(small.a0, big.a1)?
+    assert_eq(small.a1, TAU)?
+    assert_eq(big.depth, 1 as u32)?
+    assert_eq(small.depth, 1 as u32)?
+}
+
+test "sunburst: rings_follow_the_tree_depth" {
+    let ft = flat()
+    let g1 = geometry(&ft, ft.root(), TW, TH, &test_opts()).unwrap()
+    assert_eq(g1.rings, 1 as u32)?
+    let tree = nested()
+    let g = geometry(&tree, tree.root(), TW, TH, &test_opts()).unwrap()
+    assert_eq(g.rings, 3 as u32)?
+    assert_eq(g.radius, 150.0 - MARGIN)?
+    assert((g.hole + g.ring * 3.0 - g.radius).abs() < 1e-9)?
+    assert_eq(g.ring_bounds(0), (0.0, g.hole))?
+    assert_eq(g.ring_bounds(1).0, g.hole)?
+    assert_eq(g.ring_bounds(2).0, g.ring_bounds(1).1)?
+}
+
+test "sunburst: children_stay_inside_their_parents_arc" {
+    let tree = nested()
+    let p0: [u32; 1] = [0]
+    let p00: [u32; 2] = [0, 0]
+    let p02: [u32; 2] = [0, 2]
+    let p020: [u32; 3] = [0, 2, 0]
+    let sub = seg(&tree, p0[0..1])
+    let a = seg(&tree, p00[0..2])
+    let deep = seg(&tree, p02[0..2])
+    let c = seg(&tree, p020[0..3])
+    assert_eq(a.a0, sub.a0)?
+    assert_eq(deep.a1, sub.a1)?
+    assert_eq(c.a0, deep.a0)?
+    assert_eq(c.a1, deep.a1)?
+    assert_eq(a.depth, 2 as u32)?
+    assert_eq(deep.depth, 2 as u32)?
+    assert_eq(c.depth, 3 as u32)?
+    assert_eq(c.r0, deep.r1)?
+}
+
+test "sunburst: hit_test_finds_every_drawn_segment" {
+    let tree = nested()
+    let o = test_opts()
+    let paths: [List<u32>; 7] = [
+        List<u32>.new(),
+        List.from([0 as u32]),
+        List.from([1 as u32]),
+        List.from([0 as u32, 0 as u32]),
+        List.from([0 as u32, 1 as u32]),
+        List.from([0 as u32, 2 as u32]),
+        List.from([0 as u32, 2 as u32, 0 as u32]),
+    ]
+    for p in paths.iter() {
+        let s = seg(&tree, p.as_slice())
+        let (x, y) = middle(&s)
+        assert(s.contains(x, y))?
+        assert_eq(hit_test(&tree, tree.root(), TW, TH, x, y, &o), Option.Some(p.clone()))?
+    }
+}
+
+test "sunburst: hit_test_misses_outside_the_disc_and_on_gaps" {
+    let tree = nested()
+    let o = test_opts()
+    assert(hit_test(&tree, tree.root(), TW, TH, 1.0, 1.0, &o).is_none())?
+    assert(hit_test(&tree, tree.root(), TW, TH, TW / 2.0, 1.0, &o).is_none())?
+    let p1: [u32; 1] = [1]
+    let top = seg(&tree, p1[0..1])
+    let (x, y) = top.point((top.a0 + top.a1) / 2.0, top.r1 + 5.0)
+    assert(hit_test(&tree, tree.root(), TW, TH, x, y, &o).is_none())?
+    assert(hit_test(&tree, tree.root(), 20.0, 20.0, 10.0, 10.0, &o).is_none())?
+    let empty: [u32; 0] = []
+    assert(segment_of(&tree, tree.root(), 20.0, 20.0, empty[0..0], &o).is_none())?
+}
+
+test "sunburst: hidden_pseudo_items_take_no_angle" {
+    let mut root = DirBuilder.new(0)
+    root.add_special(NodeKind.FreeSpace, "<Free space>", 60, 60, 0)
+    root.add_file("a.bin", 30, 30, 0)
+    root.add_file("b.bin", 10, 10, 0)
+    let tree = tree_of(root, fastdir_core.model.Arena.new())
+    let mut free_ix: u32 = 0
+    let mut file_ix: u32 = 0
+    for (i, c) in tree.children(tree.root()).iter().enumerate() {
+        if c.kind() == NodeKind.FreeSpace {
+            free_ix = i as u32
+        } else if c.size == 30 {
+            file_ix = i as u32
+        }
+    }
+    let pfree: [u32; 1] = [free_ix]
+    let pfile: [u32; 1] = [file_ix]
+    let hidden = test_opts()
+    assert(segment_of(&tree, tree.root(), TW, TH, pfree[0..1], &hidden).is_none())?
+    let s1 = segment_of(&tree, tree.root(), TW, TH, pfile[0..1], &hidden).unwrap()
+    assert(((s1.a1 - s1.a0) - TAU * 0.75).abs() < 1e-9)?
+
+    let mut shown = test_opts()
+    shown.show_free = true
+    let s2 = segment_of(&tree, tree.root(), TW, TH, pfree[0..1], &shown).unwrap()
+    assert(((s2.a1 - s2.a0) - TAU * 0.6).abs() < 1e-9)?
+    let s3 = segment_of(&tree, tree.root(), TW, TH, pfile[0..1], &shown).unwrap()
+    assert(((s3.a1 - s3.a0) - TAU * 0.3).abs() < 1e-9)?
+}
+
+test "sunburst: disk_size_metric_reorders_and_resizes" {
+    let mut root = fastdir_core.model.DirBuilder.new(0)
+    root.add_file("sparse.bin", 90, 10, 0)
+    root.add_file("dense.bin", 10, 30, 0)
+    let tree = tree_of(root, fastdir_core.model.Arena.new())
+    let mut disk = test_opts()
+    disk.use_disk = true
+    let p1: [u32; 1] = [1]
+    let dense = segment_of(&tree, tree.root(), TW, TH, p1[0..1], &disk).unwrap()
+    assert_eq(dense.a0, 0.0)?
+    assert((dense.a1 - TAU * 0.75).abs() < 1e-9)?
+    let (x, y) = middle(&dense)
+    assert_eq(hit_test(&tree, tree.root(), TW, TH, x, y, &disk), Option.Some(List.from([1 as u32])))?
+}
+
+test "sunburst: tiny_arcs_are_dropped_and_fall_back_to_the_parent" {
+    let mut root = fastdir_core.model.DirBuilder.new(0)
+    root.add_file("huge.bin", 1000000, 1000000, 0)
+    root.add_file("speck.txt", 1, 1, 0)
+    let tree = tree_of(root, fastdir_core.model.Arena.new())
+    let empty: [u32; 0] = []
+    let p0: [u32; 1] = [0]
+    let p1: [u32; 1] = [1]
+    let centre = seg(&tree, empty[0..0])
+    assert_eq(seg(&tree, p1[0..1]), centre)?
+    let huge = seg(&tree, p0[0..1])
+    let (x, y) = huge.point(TAU - 1e-7, (huge.r0 + huge.r1) / 2.0)
+    assert(hit_test(&tree, tree.root(), TW, TH, x, y, &test_opts()).is_none())?
+}
+
+test "sunburst: deeper_levels_than_max_rings_use_the_last_ring" {
+    let mut arena = fastdir_core.model.Arena.new()
+    let mut dir = fastdir_core.model.DirBuilder.new(0)
+    dir.add_file("leaf.bin", 10, 10, 0)
+    for i in 0..12 {
+        let mut parent = fastdir_core.model.DirBuilder.new(0)
+        parent.add_dir("d{i}", dir.commit(&mut arena))
+        dir = parent
+    }
+    let tree = tree_of(dir, arena)
+    let g = geometry(&tree, tree.root(), TW, TH, &test_opts()).unwrap()
+    assert_eq(g.rings, MAX_RINGS)?
+    let p13: [u32; 13] = [0; 13]
+    let deep = seg(&tree, p13[0..13])
+    assert_eq(deep.depth, MAX_RINGS)?
+    assert((deep.r1 - g.radius).abs() < 1e-9)?
+    let (x, y) = middle(&deep)
+    let mut expected = List<u32>.with_capacity(MAX_RINGS as usize)
+    for _ in 0..(MAX_RINGS as usize) {
+        expected.push(0)
+    }
+    assert_eq(hit_test(&tree, tree.root(), TW, TH, x, y, &test_opts()), Option.Some(expected))?
+}
+
+test "sunburst: render_paints_arcs_centre_and_leaves_the_rest" {
+    let tree = nested()
+    let bg: [u8; 3] = [10, 20, 30]
+    let bg_t: (u8, u8, u8) = (10, 20, 30)
+    let mut flat_opts = test_opts()
+    flat_opts.cushion = false
+    let buf = render(&tree, tree.root(), TW as u32, TH as u32, bg, &flat_opts, Option.None)
+    assert_eq(buf.len(), (TW as usize) * (TH as usize) * 4)?
+    assert(all_opaque_sb(buf.as_slice()))?
+    assert_eq(pixel(buf.as_slice(), 0, 0), bg_t)?
+    assert_ne(pixel(buf.as_slice(), 200, 150), bg_t)?
+
+    let p0: [u32; 1] = [0]
+    let p1: [u32; 1] = [1]
+    let p00: [u32; 2] = [0, 0]
+    let p01: [u32; 2] = [0, 1]
+    let (x1, y1) = middle(&seg(&tree, p1[0..1]))
+    let (x00, y00) = middle(&seg(&tree, p00[0..2]))
+    let (x01, y01) = middle(&seg(&tree, p01[0..2]))
+    let (x0, y0) = middle(&seg(&tree, p0[0..1]))
+    assert_ne(pixel(buf.as_slice(), x1 as usize, y1 as usize), bg_t)?
+    assert_eq(pixel(buf.as_slice(), x1 as usize, y1 as usize), pixel(buf.as_slice(), x00 as usize, y00 as usize))?
+    assert_ne(pixel(buf.as_slice(), x00 as usize, y00 as usize), pixel(buf.as_slice(), x01 as usize, y01 as usize))?
+    assert_eq(pixel(buf.as_slice(), x0 as usize, y0 as usize), pixel(buf.as_slice(), x00 as usize, y00 as usize))?
+
+    let top = seg(&tree, p1[0..1])
+    let (xo, yo) = top.point((top.a0 + top.a1) / 2.0, top.r1 + top.r1 - top.r0)
+    assert_eq(pixel(buf.as_slice(), xo as usize, yo as usize), bg_t)?
+}
+
+test "sunburst: render_matches_hit_test_everywhere" {
+    let tree = nested()
+    let bg: [u8; 3] = [1, 2, 3]
+    let bg_t: (u8, u8, u8) = (1, 2, 3)
+    let o = test_opts()
+    let buf = render(&tree, tree.root(), TW as u32, TH as u32, bg, &o, Option.None)
+    let mut y: usize = 0
+    while y < (TH as usize) {
+        let mut x: usize = 0
+        while x < (TW as usize) {
+            let fx = (x as f64) + 0.5
+            let fy = (y as f64) + 0.5
+            match hit_test(&tree, tree.root(), TW, TH, fx, fy, &o) {
+                Option.None => assert_eq(pixel(buf.as_slice(), x, y), bg_t)?,
+                Option.Some(p) => {
+                    let s = segment_of(&tree, tree.root(), TW, TH, p.as_slice(), &o).unwrap()
+                    assert(s.contains(fx, fy))?
+                }
+            }
+            x += 3
+        }
+        y += 3
+    }
+}
+
+test "sunburst: highlight_dims_the_other_segments" {
+    let tree = nested()
+    let bg: [u8; 3] = [0, 0, 0]
+    let mut base = test_opts()
+    base.cushion = false
+    let bin = tree.children(tree.root())[1].ext
+    let mut lit = base
+    lit.highlight = Option.Some(bin)
+    let plain = render(&tree, tree.root(), TW as u32, TH as u32, bg, &base, Option.None)
+    let dimmed = render(&tree, tree.root(), TW as u32, TH as u32, bg, &lit, Option.None)
+    let p1: [u32; 1] = [1]
+    let p01: [u32; 2] = [0, 1]
+    let (x1, y1) = middle(&seg(&tree, p1[0..1]))
+    let (x01, y01) = middle(&seg(&tree, p01[0..2]))
+    assert_eq(pixel(plain.as_slice(), x1 as usize, y1 as usize), pixel(dimmed.as_slice(), x1 as usize, y1 as usize))?
+    assert_ne(
+        pixel(plain.as_slice(), x01 as usize, y01 as usize),
+        pixel(dimmed.as_slice(), x01 as usize, y01 as usize),
+    )?
+    let mut age = base
+    age.color_mode = ColorMode.Age
+    let mut age_lit = age
+    age_lit.highlight = Option.Some(bin)
+    assert_eq(
+        render(&tree, tree.root(), TW as u32, TH as u32, bg, &age, Option.None),
+        render(&tree, tree.root(), TW as u32, TH as u32, bg, &age_lit, Option.None),
+    )?
+}
+
+test "sunburst: cushion_shades_each_ring_from_bright_to_dark" {
+    let tree = flat()
+    let buf = render(&tree, tree.root(), TW as u32, TH as u32, [0, 0, 0], &test_opts(), Option.None)
+    let p0: [u32; 1] = [0]
+    let s = seg(&tree, p0[0..1])
+    let mid = (s.a0 + s.a1) / 2.0
+    let (xi, yi) = s.point(mid, s.r0 + 4.0)
+    let (xo, yo) = s.point(mid, s.r1 - 4.0)
+    let pi = pixel(buf.as_slice(), xi as usize, yi as usize)
+    let po = pixel(buf.as_slice(), xo as usize, yo as usize)
+    let si = (pi.0 as u32) + (pi.1 as u32) + (pi.2 as u32)
+    let so = (po.0 as u32) + (po.1 as u32) + (po.2 as u32)
+    assert(si > so)?
+}
+
+test "sunburst: neighbor_walks_round_the_ring_and_between_rings" {
+    let tree = nested()
+    let o = test_opts()
+    let empty: [u32; 0] = []
+    let p0: [u32; 1] = [0]
+    let p1: [u32; 1] = [1]
+    let p00: [u32; 2] = [0, 0]
+    let p02: [u32; 2] = [0, 2]
+    let p020: [u32; 3] = [0, 2, 0]
+    assert_eq(
+        neighbor(&tree, tree.root(), TW, TH, empty[0..0], Direction.Down, &o),
+        Option.Some(List.from([0 as u32])),
+    )?
+    assert_eq(neighbor(&tree, tree.root(), TW, TH, p0[0..1], Direction.Right, &o), Option.Some(List.from([1 as u32])))?
+    assert_eq(neighbor(&tree, tree.root(), TW, TH, p1[0..1], Direction.Right, &o), Option.Some(List.from([0 as u32])))?
+    assert_eq(neighbor(&tree, tree.root(), TW, TH, p0[0..1], Direction.Left, &o), Option.Some(List.from([1 as u32])))?
+    assert_eq(
+        neighbor(&tree, tree.root(), TW, TH, p0[0..1], Direction.Down, &o),
+        Option.Some(List.from([0 as u32, 0 as u32])),
+    )?
+    assert_eq(neighbor(&tree, tree.root(), TW, TH, p00[0..2], Direction.Up, &o), Option.Some(List.from([0 as u32])))?
+    assert(neighbor(&tree, tree.root(), TW, TH, p0[0..1], Direction.Up, &o).is_none())?
+    assert(neighbor(&tree, tree.root(), TW, TH, p1[0..1], Direction.Down, &o).is_none())?
+    assert_eq(
+        neighbor(&tree, tree.root(), TW, TH, p00[0..2], Direction.Right, &o),
+        Option.Some(List.from([0 as u32, 1 as u32])),
+    )?
+    assert_eq(neighbor(&tree, tree.root(), TW, TH, p02[0..2], Direction.Right, &o), Option.Some(List.from([1 as u32])))?
+    assert_eq(neighbor(&tree, tree.root(), TW, TH, p00[0..2], Direction.Left, &o), Option.Some(List.from([1 as u32])))?
+    assert_eq(
+        neighbor(&tree, tree.root(), TW, TH, p020[0..3], Direction.Left, &o),
+        Option.Some(List.from([0 as u32, 1 as u32])),
+    )?
+}
+
+test "sunburst: outline_closes_around_the_segment" {
+    let tree = nested()
+    let p0: [u32; 1] = [0]
+    let arc = seg(&tree, p0[0..1])
+    let loops = arc.outline()
+    assert_eq(loops.len(), 1)?
+    for pt in loops[0].iter() {
+        let dx = pt.0 - arc.cx
+        let dy = pt.1 - arc.cy
+        let d = (dx * dx + dy * dy).sqrt()
+        assert((d - arc.r0).abs() < 1e-6 || (d - arc.r1).abs() < 1e-6)?
+    }
+    assert_eq(loops[0][0], arc.point(arc.a0, arc.r1))?
+
+    let empty: [u32; 0] = []
+    assert_eq(seg(&tree, empty[0..0]).outline().len(), 1)?
+    let mut root = fastdir_core.model.DirBuilder.new(0)
+    root.add_file("only.bin", 5, 5, 0)
+    let single = tree_of(root, fastdir_core.model.Arena.new())
+    let ring = seg(&single, p0[0..1])
+    assert(ring.is_full())?
+    assert_eq(ring.outline().len(), 2)?
+}
+
+test "sunburst: empty_folder_still_has_a_centre" {
+    let tree = tree_of(fastdir_core.model.DirBuilder.new(0), fastdir_core.model.Arena.new())
+    let o = test_opts()
+    assert_eq(geometry(&tree, tree.root(), TW, TH, &o).unwrap().rings, 1 as u32)?
+    assert_eq(hit_test(&tree, tree.root(), TW, TH, TW / 2.0, TH / 2.0, &o), Option.Some(List<u32>.new()))?
+    let empty: [u32; 0] = []
+    assert(neighbor(&tree, tree.root(), TW, TH, empty[0..0], Direction.Down, &o).is_none())?
+    let buf = render(&tree, tree.root(), TW as u32, TH as u32, [0, 0, 0], &o, Option.None)
+    let black: (u8, u8, u8) = (0, 0, 0)
+    assert_ne(pixel(buf.as_slice(), 200, 150), black)?
+}
+
+test "sunburst: parallel_render_matches_single_threaded_output" {
+    let tree = nested()
+    let o = test_opts()
+    let par = render(&tree, tree.root(), TW as u32, TH as u32, [10, 20, 30], &o, Option.None)
+    let seq = render_picture(&tree, tree.root(), TW as u32, TH as u32, [10, 20, 30], &o, Option.None, false)
+    assert_eq(par, seq)?
+}

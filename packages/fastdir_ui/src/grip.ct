@@ -1,0 +1,239 @@
+/// The dividers between the panels, with the grip that grows under the pointer.
+
+use std.time
+
+use radish.{CursorIcon, DisplayList, Element, Input, Rect}
+use radish.events.EventHandler
+
+use app.Msg
+use kit.{Painter, leaf}
+use paint.{Ui, round_down_half}
+use scroll.clock
+
+/// How long the grip takes to change.
+priv const CHANGE_MS: f64 = 120.0
+priv const THICK: f64 = 3.0
+
+/// How far the pointer has gone with a divider.
+enum Hold : Copy, Clone, Eq, Debug {
+    Idle,
+    Hovered,
+    Pressed,
+    Dragged,
+}
+
+Hold {
+    /// Length and opacity of the grip.
+    priv fn look(self): (f64, f64) {
+        match self {
+            Hold.Idle => (0.0, 0.0),
+            Hold.Hovered => (20.0, 0.35),
+            Hold.Pressed => (28.0, 0.6),
+            Hold.Dragged => (44.0, 0.9),
+        }
+    }
+
+    priv fn active(self): bool {
+        self == Hold.Pressed || self == Hold.Dragged
+    }
+}
+
+/// The grip of one divider on its way from one look to the next.
+struct Grip : Copy, Clone, Debug {
+    hold: Hold,
+    before: Hold,
+    from: (f64, f64),
+    since: u64,
+    lasts: f64,
+    /// How much of the full time a change back may take: a change that is cut short goes back as
+    /// quickly as it came.
+    share: f64,
+}
+
+Grip {
+    fn new(): Grip {
+        Grip {
+            hold: Hold.Idle,
+            before: Hold.Idle,
+            from: (0.0, 0.0),
+            since: 0,
+            lasts: 0.0,
+            share: 1.0,
+        }
+    }
+
+    priv fn progress(&self, now: u64): f64 {
+        if self.lasts <= 0.0 {
+            return 1.0
+        }
+        bezier((now.saturating_sub(self.since) as f64 / self.lasts).min(1.0), 0.2, 0.0, 0.0, 1.0)
+    }
+
+    /// Length and opacity at a moment.
+    fn look(&self, now: u64): (f64, f64) {
+        let t = self.progress(now)
+        let (length, strength) = self.hold.look()
+        (self.from.0 + (length - self.from.0) * t, self.from.1 + (strength - self.from.1) * t)
+    }
+
+    fn turn(&mut self, to: Hold, now: u64, still: bool) {
+        if to == self.hold {
+            return
+        }
+        let t = self.progress(now)
+        self.share = if to == self.before { (t * self.share + 1.0 - self.share).clamp(0.0, 1.0) } else { 1.0 }
+        self.from = self.look(now)
+        // Cut short, the look between the two is where the next change starts.
+        self.before = self.hold
+        self.hold = to
+        self.since = now
+        self.lasts = if still { 0.0 } else { CHANGE_MS * self.share }
+    }
+
+    fn moving(&self, now: u64): bool {
+        self.lasts > now.saturating_sub(self.since) as f64
+    }
+}
+
+/// A CSS `cubic-bezier` curve.
+fn bezier(x: f64, x1: f64, y1: f64, x2: f64, y2: f64): f64 {
+    if x <= 0.0 || x >= 1.0 {
+        return x.clamp(0.0, 1.0)
+    }
+    let axis = |t: f64, a: f64, b: f64|: f64 {
+        let u = 1.0 - t
+        3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+    }
+    let (mut lo, mut hi) = (0.0, 1.0)
+    for _ in 0..20 {
+        let mid = (lo + hi) / 2.0
+        if axis(mid, x1, x2) < x {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    axis((lo + hi) / 2.0, y1, y2)
+}
+
+Ui {
+    fn grip(&self, key: str): Grip {
+        let name = key.to_string()
+        self.grips.get().lock(|all| match all.get(&name) {
+                Option.Some(found) => *found,
+                Option.None => Grip.new(),
+            })
+    }
+
+    priv fn change_grip(&self, key: str, change: Fn(&mut Grip)) {
+        let mut grip = self.grip(key)
+        change(&mut grip)
+        self.grips.get().lock(|all| all.insert(key.to_string(), grip))
+    }
+
+    /// Whether a grip is changing its look.
+    fn grips_move(&self, now: u64): bool {
+        self.grips.get().lock(|all| {
+                for (_, g) in all.iter() {
+                    if g.moving(now) {
+                        return true
+                    }
+                }
+                false
+            })
+    }
+
+    /// The hairline between two panels with its nine-pixel grab band. `moved` turns the pointer
+    /// position along the axis into a message; `still` leaves out the animation.
+    fn divider_band(
+        &self,
+        key: str,
+        across: bool,
+        length: f64,
+        still: bool,
+        done: Msg,
+        moved: Fn(f64): Msg,
+    ): Element<Msg> {
+        let ui = (*self).clone()
+        let name = key.to_string()
+        let paint: Painter = |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+            if across {
+                ui.rule(f, r.x, r.y + 4.0, r.width, ui.c.border)
+            } else {
+                ui.rule_down(f, r.x + 4.0, r.y, r.height, ui.c.border)
+            }
+            let (long, strength) = ui.grip(name).look(clock())
+            if long <= 0.5 {
+                return
+            }
+            let color = (ui.c.muted_fg & 0xffffff00) | (strength.clamp(0.0, 1.0) * 255.0).round() as u32
+            // On whole device pixels, like everything GPUI places.
+            let dpi = f.device_scale()
+            let long = ui.px(long)
+            let thick = ui.px(THICK)
+            let round = thick.min(long) / 2.0
+            let back = ui.px(1.0)
+            if across {
+                let x = round_down_half((r.x + (r.width - long) / 2.0) * dpi) / dpi
+                f.rect(x, round_down_half((r.y + 4.0) * dpi) / dpi - back, long, thick, round, color)
+            } else {
+                let y = round_down_half((r.y + (r.height - long) / 2.0) * dpi) / dpi
+                f.rect(round_down_half((r.x + 4.0) * dpi) / dpi - back, y, thick, long, round, color)
+            }
+        }
+        let mut el = if across { leaf(length, 9.0, paint) } else { leaf(9.0, length, paint) }
+        let state = (*self).clone()
+        let id = key.to_string()
+        let handler: Fn(Input, Rect): Option<Msg> = |input: Input, r: Rect|: Option<Msg> {
+            let now = clock()
+            let to = |hold: Hold| state.change_grip(id, |g: &mut Grip| g.turn(hold, now, still))
+            let held = state.grip(id).hold
+            match input {
+                Input.Enter => {
+                    if !held.active() {
+                        to(Hold.Hovered)
+                    }
+                    Option.Some(Msg.Noop)
+                }
+                Input.Leave => {
+                    if !held.active() {
+                        to(Hold.Idle)
+                    }
+                    Option.Some(Msg.Noop)
+                }
+                Input.Down(_, _) => {
+                    to(Hold.Pressed)
+                    Option.Some(Msg.Noop)
+                }
+                Input.Drag(x, y) => {
+                    to(Hold.Dragged)
+                    Option.Some(moved(if across { y } else { x }))
+                }
+                Input.Up(x, y) => {
+                    let inside = x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+                    to(if inside { Hold.Hovered } else { Hold.Idle })
+                    Option.Some(done.clone())
+                }
+                _ => Option.None,
+            }
+        }
+        el.event_handler = Option.Some(EventHandler.Bounds(handler))
+        el.key(key).cursor(if across { CursorIcon.ResizeNS } else { CursorIcon.ResizeEW })
+    }
+}
+
+test "a grip grows, and goes back as quickly as it came" {
+    let mut g = Grip.new()
+    g.turn(Hold.Hovered, 1000, false)
+    assert(g.moving(1050))?
+    assert_eq(g.look(1120), (20.0, 0.35))?
+    assert(!g.moving(1120))?
+    g.turn(Hold.Dragged, 2000, false)
+    let (half, _) = g.look(2020)
+    assert(half > 20.0 && half < 44.0)?
+    g.turn(Hold.Hovered, 2020, false)
+    assert(g.lasts < 120.0)?
+    assert_eq(g.look(2020).0, half)?
+    g.turn(Hold.Idle, 3000, true)
+    assert_eq(g.look(3000), (0.0, 0.0))?
+}

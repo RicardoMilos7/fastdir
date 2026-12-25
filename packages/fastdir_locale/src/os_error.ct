@@ -1,0 +1,25 @@
+/// Error text the way the system words it.
+
+use std.io.IoError
+
+/// What the system says about `e`, such as `The system cannot find the path specified. (os error 3)`.
+/// Errors without a system code keep their own text. The path is left out: callers name it themselves.
+fn io_text(e: &IoError): String {
+    match e.os_code() {
+        Option.Some(code) => os_text(code),
+        Option.None => "{e}",
+    }
+}
+
+/// Error `code` as text, such as `Access is denied. (os error 5)`.
+fn os_text(code: i32): String {
+    "{io.os_message(code)} (os error {code})"
+}
+
+test "io errors carry the system's message" {
+    let e = io.read_to_string("no such file here").err() orelse panic("the file exists")
+    let text = io_text(&e)
+    assert(text.ends_with(" (os error 2)"))?
+    assert(!text.contains("no such file here"))?
+    assert_eq(io_text(&IoError.UnexpectedEof), String.from("unexpected end of input"))?
+}

@@ -1,0 +1,696 @@
+/// The "Duplicates" tab: finding byte-identical files, listing them by group, and freeing the
+/// wasted space by recycling the extra copies or replacing them with hard links.
+///
+/// The copy to keep is the selected row of a group (the first copy when the group header itself is
+/// selected). Everything else in that group is what the two actions act on.
+
+use ops.{PendingKind, failure_list, name_of, total_size}
+use std.fs
+use std.path
+
+use fastdir_core.duplicates
+use fastdir_core.duplicates.{DuplicateOptions, DuplicateProgress, DuplicateReport}
+use fastdir_core.fsops
+use fastdir_core.model.{NodePath, Subtree, Tree}
+use fastdir_settings.SortColumn
+use radish.{DisplayList, Element, Input, Kind, Rect}
+use radish.events.EventHandler
+
+use app.{FastDir, Msg, act}
+use colors.over
+use icon.Icon
+use kit.{Btn, Look, Size, leaf, tall}
+use lists.{COL_DATE, COL_SIZE, Cell, Head, ListTab, NameCell, ROW_H, RowLook, cell, plain_row}
+use overlay.Alert
+use paint.{At, REGULAR, SEMIBOLD, TextStyle, Ui}
+use scroll.{Place, clock}
+use select.Target
+use voice.plain
+
+/// One row of the duplicates list.
+enum DupRow : Copy, Clone, Eq, Debug {
+    /// Header of the group at this index in the report.
+    Group(usize),
+    File(usize, usize),
+}
+
+/// State of the Duplicates tab.
+struct Duplicates {
+    /// The search that is running.
+    progress: Option<Shared<DuplicateProgress>>,
+    report: Option<DuplicateReport>,
+    rows: List<DupRow>,
+    selected: Option<usize>,
+}
+
+/// What to do with the copies that are not kept.
+enum Dedupe : Copy, Clone, Eq, Debug {
+    Recycle,
+    HardLink,
+}
+
+Duplicates {
+    fn new(): Duplicates {
+        Duplicates { progress: Option.None, report: Option.None, rows: List<DupRow>.new(), selected: Option.None }
+    }
+
+    priv fn rebuild_rows(&mut self) {
+        self.rows.clear()
+        if let Option.Some(report) = self.report {
+            for g in 0..report.groups.len() {
+                self.rows.push(DupRow.Group(g))
+                for f in 0..report.groups[g].files.len() {
+                    self.rows.push(DupRow.File(g, f))
+                }
+            }
+        }
+        if let Option.Some(ix) = self.selected {
+            self.selected = if self.rows.is_empty() { Option.None } else { Option.Some(ix.min(self.rows.len() - 1)) }
+        }
+    }
+
+    /// The group and copy that the actions keep.
+    fn keep(&self): Option<(usize, usize)> {
+        let ix = self.selected orelse return Option.None
+        if ix >= self.rows.len() {
+            return Option.None
+        }
+        match self.rows[ix] {
+            DupRow.Group(g) => Option.Some((g, 0)),
+            DupRow.File(g, f) => Option.Some((g, f)),
+        }
+    }
+
+    /// Path of the copy that the actions keep.
+    priv fn keep_path(&self): Option<path.Path> {
+        let (g, f) = self.keep() orelse return Option.None
+        match self.report {
+            Option.Some(r) if g < r.groups.len() && f < r.groups[g].files.len() => {
+                Option.Some(r.groups[g].files[f].path.clone())
+            }
+            _ => Option.None,
+        }
+    }
+}
+
+FastDir {
+    /// Forget the results: the tree they describe is gone.
+    fn reset_duplicates(&mut self) {
+        self.cancel_duplicate_search()
+        self.dups = Duplicates.new()
+        if self.tab == ListTab.Duplicates {
+            self.tab = ListTab.Tree
+        }
+    }
+
+    /// Hash the files of the current scan in the background.
+    fn start_duplicate_search(&mut self) {
+        if !self.is_ready() || self.dups.progress.is_some() {
+            return
+        }
+        let tree = self.tree.clone() orelse return
+        let progress = Shared.new(DuplicateProgress.new())
+        self.dups.progress = Option.Some(progress.clone())
+        self.dups.report = Option.None
+        self.dups.rows.clear()
+        self.dups.selected = Option.None
+        let source = tree.clone()
+        let mine = progress.clone()
+        self.work(
+            || {
+                let options = DuplicateOptions.default()
+                let wanted = &options
+                // Only hold the tree lock while listing candidates; hashing can take minutes and must
+                // not block file operations.
+                let found = source.get().read(|t: &Tree| {
+                        let root: List<u32> = List.new()
+                        duplicates.collect(t, root.as_slice(), wanted)
+                    })
+                duplicates.find_candidates(found, &options, mine)
+            },
+            |app: &mut FastDir, report: DuplicateReport| app.finish_duplicate_search(report, &tree, &progress),
+        )
+    }
+
+    priv fn finish_duplicate_search(
+        &mut self,
+        report: DuplicateReport,
+        tree: &Shared<RwLock<Tree>>,
+        progress: &Shared<DuplicateProgress>,
+    ) {
+        // A newer search, a reset or a different tree replaced this one.
+        let current = match self.dups.progress {
+            Option.Some(p) => Shared.ptr_eq(&p, progress),
+            Option.None => false,
+        }
+        let same_tree = match self.tree {
+            Option.Some(t) => Shared.ptr_eq(&t, tree),
+            Option.None => false,
+        }
+        if !current || !same_tree {
+            return
+        }
+        self.dups.progress = Option.None
+        if report.cancelled {
+            return
+        }
+        let errors = report.hash_errors
+        self.dups.report = Option.Some(report)
+        self.dups.selected = Option.Some(0)
+        // Files may have been deleted or moved while hashing.
+        self.prune_duplicates()
+        self.ui.scroll_home("dups-rows")
+        if errors > 0 {
+            let text = self.tr_fmt("dups.unreadable", [("n", self.count(errors))])
+            self.notify_warning("", text)
+        }
+    }
+
+    fn cancel_duplicate_search(&mut self) {
+        if let Option.Some(p) = self.dups.progress {
+            p.get().set_cancelled(true)
+        }
+    }
+
+    /// Drop copies that left the tree (deleted, moved) or became hard links, and groups left with a
+    /// single copy. Called whenever the tree changes.
+    fn prune_duplicates(&mut self) {
+        let tree = self.tree.clone() orelse return
+        let keep = self.dups.keep_path()
+        let mut report = self.dups.report.take() orelse return
+        let gone = &mut report
+        tree.get().read(|t: &Tree| gone.retain_files(|file: &duplicates.DuplicateFile|: bool {
+                let at = t.find(&file.path) orelse return false
+                match t.get(at.as_slice()) {
+                    Option.Some(node) => !node.hard_link(),
+                    Option.None => false,
+                }
+            }))
+        self.dups.report = Option.Some(report)
+        self.dups.rebuild_rows()
+        // Follow the selected copy to its new row.
+        let want = keep orelse return
+        let mut found: Option<usize> = Option.None
+        if let Option.Some(r) = self.dups.report {
+            for ix in 0..self.dups.rows.len() {
+                if let DupRow.File(g, f) = self.dups.rows[ix] {
+                    if r.groups[g].files[f].path == want {
+                        found = Option.Some(ix)
+                        break
+                    }
+                }
+            }
+        }
+        if found.is_some() {
+            self.dups.selected = found
+        }
+    }
+
+    /// The node of the selected copy, for the treemap and file operations.
+    fn selected_dup_path(&self): Option<NodePath> {
+        let ix = self.dups.selected orelse return Option.None
+        if ix >= self.dups.rows.len() {
+            return Option.None
+        }
+        let (g, f) = match self.dups.rows[ix] {
+            DupRow.File(g, f) => (g, f),
+            DupRow.Group(_) => return Option.None,
+        }
+        let tree = self.tree.clone() orelse return Option.None
+        match self.dups.report {
+            Option.Some(r) => {
+                let file = &r.groups[g].files[f].path
+                tree.get().read(|t: &Tree| t.find(file))
+            }
+            Option.None => Option.None,
+        }
+    }
+
+    fn select_dup_row(&mut self, ix: usize) {
+        let count = self.dups.rows.len()
+        if count == 0 {
+            return
+        }
+        let ix = ix.min(count - 1)
+        self.dups.selected = Option.Some(ix)
+        self.leave_treemap()
+        self.marked.clear()
+        self.anchor = Option.None
+        self.ui.reveal("dups-rows", ix, self.ui.s(ROW_H), count, Place.Top)
+    }
+
+    /// Enter on a copy: show it in the directory tree.
+    fn reveal_dup_row(&mut self) {
+        if let Option.Some(at) = self.selected_dup_path() {
+            self.reveal_from_list(at)
+        }
+    }
+
+    /// The kept copy and the other copies of the selected group as targets.
+    priv fn dedupe_targets(&self): Option<(String, List<Target>)> {
+        let (g, keep) = self.dups.keep() orelse return Option.None
+        let tree = self.tree.clone() orelse return Option.None
+        let report = match self.dups.report {
+            Option.Some(r) => &r,
+            Option.None => return Option.None,
+        }
+        let group = &report.groups[g]
+        let targets = tree.get().read(|t: &Tree| {
+                let mut out = List<Target>.new()
+                for i in 0..group.files.len() {
+                    if i == keep {
+                        continue
+                    }
+                    let file = &group.files[i].path
+                    let at = t.find(file) orelse continue
+                    let node = t.get(at.as_slice()) orelse continue
+                    let size = node.size
+                    out.push(Target { path: at, fs: file.as_str().to_string(), is_dir: false, size, items: 1 })
+                }
+                out
+            })
+        if targets.is_empty() {
+            return Option.None
+        }
+        Option.Some((group.files[keep].path.as_str().to_string(), targets))
+    }
+
+    /// Ask, then recycle or hard-link the copies the selection does not keep.
+    priv fn confirm_dedupe(&mut self, action: Dedupe) {
+        if self.is_refreshing() {
+            return
+        }
+        let (keep, targets) = self.dedupe_targets() orelse return
+        if !self.targets_on_disk(&targets) || (self.saved.is_some() && !path.Path.new(keep).exists()) {
+            self.notify_saved_missing()
+            return
+        }
+        let n = self.count(targets.len() as u64)
+        let size = self.bytes(total_size(&targets))
+        let trash = self.trash_name()
+        let (title, about, ok) = match action {
+            Dedupe.Recycle => (
+                self.tr_fmt("dups.confirm_recycle_title", [("n", n.clone()), ("trash", trash.clone())]),
+                self.tr_fmt("dups.confirm_recycle", [
+                    ("keep", keep.clone()),
+                    ("n", n),
+                    ("size", size),
+                    ("trash", trash.clone()),
+                ]),
+                self.tr_fmt("dlg.title_recycle", [("trash", trash)]),
+            ),
+            Dedupe.HardLink => (
+                self.tr_fmt("dups.confirm_link_title", [("n", n.clone())]),
+                self.tr_fmt("dups.confirm_link", [("keep", keep.clone()), ("n", n), ("size", size)]),
+                self.tr("dups.ok_link"),
+            ),
+        }
+        let alert = Alert { title, about, ok, danger: true, cancel: self.tr("action.cancel") }
+        self.ask(alert, act(|app: &mut FastDir| {
+                let targets = targets.clone()
+                match action {
+                    Dedupe.Recycle => app.run_delete(targets, false),
+                    Dedupe.HardLink => {
+                        let label = app.tr_fmt("dups.op_linking", [("n", app.count(targets.len() as u64))])
+                        app.enqueue(targets, PendingKind.HardLink { keep: keep.clone() }, label)
+                    }
+                }
+            }))
+    }
+
+    /// Replace each target with a hard link to `keep`, then turn the replaced nodes into hard-link
+    /// nodes in place (no rescan).
+    fn start_hard_link(&mut self, targets: List<Target>, keep: String) {
+        let label = self.tr_fmt("dups.op_linking", [("n", self.count(targets.len() as u64))])
+        let progress = self.begin_op(label, targets.len() as u64, total_size(&targets), false)
+        self.work(
+            || {
+                let (mut items, mut bytes): (u64, u64) = (0, 0)
+                let mut done = List<(String, u64)>.new()
+                let mut failed = List<(String, String)>.new()
+                for t in targets.into_iter() {
+                    if progress.get().is_cancelled() {
+                        break
+                    }
+                    match fsops.replace_with_hard_link(keep, t.fs) {
+                        Result.Ok(_) => done.push((t.fs.clone(), t.size)),
+                        Result.Err(e) => failed.push((t.fs.clone(), e)),
+                    }
+                    items += 1
+                    bytes += t.size
+                    progress.get().reach(items, bytes)
+                }
+                (done, failed)
+            },
+            |app: &mut FastDir, res: (List<(String, u64)>, List<(String, String)>)| app.finish_hard_link(res.0, res.1),
+        )
+    }
+
+    priv fn finish_hard_link(&mut self, done: List<(String, u64)>, failed: List<(String, String)>) {
+        let _ = self.end_op()
+        let mut cursor: Option<String> = Option.None
+        if let Option.Some(at) = self.selected_tree_path() {
+            if let Option.Some(tree) = self.tree.clone() {
+                cursor = tree.get().read(|t: &Tree| match t.fs_path(at.as_slice()) {
+                        Option.Some(p) => Option.Some(p.as_str().to_string()),
+                        Option.None => Option.None,
+                    })
+            }
+        }
+        let mut freed: u64 = 0
+        for (fs, size) in done.iter() {
+            if self.mark_hard_link(fs) {
+                freed += size
+            }
+        }
+        if !done.is_empty() {
+            match cursor {
+                Option.Some(fs) => self.tree_changed_keeping_selection(fs, Option.None),
+                Option.None => self.tree_changed(Option.None),
+            }
+            let text = self.tr_fmt("dups.done_link", [
+                ("n", self.count(done.len() as u64)),
+                ("size", self.bytes(freed)),
+            ])
+            self.notify_success("", text)
+        }
+        if !failed.is_empty() {
+            let title = self.tr_fmt("dups.link_failed", [("n", self.count(failed.len() as u64))])
+            let text = failure_list(&failed, self.lang())
+            self.notify_error(title, text)
+        }
+        self.start_next_op()
+    }
+
+    /// Turn the file node at `fs` into a hard link that adds no bytes. Returns whether the node was
+    /// found.
+    priv fn mark_hard_link(&mut self, fs: str): bool {
+        let tree = self.tree.clone() orelse return false
+        let file = path.Path.new(fs)
+        tree.get().write(|t: &mut Tree|: bool {
+                let at = t.find(&file) orelse return false
+                let node = match t.get(at.as_slice()) {
+                    Option.Some(n) => *n,
+                    Option.None => return false,
+                }
+                if at.is_empty() || node.is_dir() || node.hard_link() {
+                    return false
+                }
+                let name = t.name(&node).to_string()
+                // `insert` replaces the child with the same name.
+                t.insert(at[0..at.len() - 1], Subtree.hard_link(name, node.modified())).is_some()
+            })
+    }
+
+    fn duplicates_tab_label(&self): String {
+        match self.dups.report {
+            Option.Some(r) => self.tr_fmt("list.dups_tab_n", [("n", self.count(r.groups.len() as u64))]),
+            Option.None => self.tr("list.dups_tab"),
+        }
+    }
+
+    /// A search button in the middle of an empty tab.
+    fn tab_search(&self, id: str, label: str, start: Fn(&mut FastDir) + Send + Sync): Element<Msg> {
+        self.ui
+            .button(id)
+            .size(Size.Small)
+            .look(Look.Primary)
+            .icon(Icon.Search)
+            .label(self.tr(label))
+            .disabled(!self.is_ready() || self.tree.is_none())
+            .on(act(start))
+            .build()
+    }
+
+    /// The strip above the results of a tab: a summary and buttons at the right.
+    fn tab_bar(&self, width: f64, summary: String, buttons: List<Btn>): Element<Msg> {
+        let ui = &self.ui
+        let space = ui.s(8.0)
+        let mut stack = Element<Msg>.new(Kind.Stack)
+        let mut built = List<Element<Msg>>.new()
+        let mut inner = ui.line_height(ui.s(12.0))
+        let mut right = space
+        for b in buttons.into_iter() {
+            let el = b.build()
+            inner = inner.max(tall(&el))
+            right += el.preferred_width + space
+            built.push(el)
+        }
+        let height = inner + 2.0 * ui.s(4.0) + ui.hair()
+        let back = (*ui).clone()
+        let text = summary.clone()
+        let room = (width - space - right).max(0.0)
+        stack.children.push(plain(leaf(width, height, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                    back.rule_below(f, r, back.c.border)
+                    let line = Rect.new(r.x + space, r.y + back.s(4.0), room, inner)
+                    let _ = back.text(f, line, text, &back.style(12.0, back.c.foreground, back.c.background))
+                }).named(summary)).at(0.0, 0.0))
+        let mut x = width - right + space
+        for el in built.into_iter() {
+            let w = el.preferred_width
+            let y = ui.s(4.0) + (inner - tall(&el)) / 2.0
+            stack.children.push(el.at(x, y))
+            x += w + space
+        }
+        stack.width(width).height(height)
+    }
+
+    /// A tab's results: its strip, column titles and rows.
+    fn tab_results<F: Fn(usize): Element<Msg>>(
+        &self,
+        width: f64,
+        height: f64,
+        bar: Element<Msg>,
+        heads: List<Head>,
+        key: str,
+        count: usize,
+        row: F,
+    ): Element<Msg> {
+        let ui = &self.ui
+        let top = tall(&bar)
+        let head = self.list_head(
+            width,
+            heads,
+            self.sort,
+            ui.s(8.0),
+            Option.None,
+            |_app: &mut FastDir, _key: SortColumn| {},
+        )
+        let under = (height - top).max(0.0)
+        let rows = ui.list(key, count, ui.s(ROW_H), width, (under - tall(&head)).max(0.0), row)
+        let mut view = Element<Msg>.new(Kind.Stack)
+        view.children.push(bar.at(0.0, 0.0))
+        view.children.push(self.list_table(width, under, head, "", rows).at(0.0, top))
+        view.width(width).height(height)
+    }
+
+    fn duplicates_table(&self, width: f64, height: f64): Element<Msg> {
+        let ui = &self.ui
+        let small = ui.style(12.0, ui.c.muted_fg, ui.c.background)
+        if let Option.Some(p) = self.dups.progress {
+            let room = ui.s(520.0).min(width - 2.0 * ui.s(16.0)).max(0.0)
+            let text = self.tr_fmt("dups.hashing", [
+                ("files", self.count(p.get().files())),
+                ("bytes", self.bytes(p.get().bytes())),
+            ])
+            let each = ui.line_height(small.size)
+            let mut parts = List<Element<Msg>>.new()
+            parts.push(ui.spinner(16.0, ui.c.primary, clock()))
+            parts.push(ui.centered_lines(text, small, room))
+            parts.push(ui.centered(p.get().current_path(), small, room, each))
+            parts.push(
+                ui
+                    .button("dups-cancel")
+                    .size(Size.Small)
+                    .look(Look.Outline)
+                    .label(self.tr("action.cancel"))
+                    .on(act(|app: &mut FastDir| app.cancel_duplicate_search()))
+                    .build(),
+            )
+            return middle(parts, ui.s(8.0), width, height)
+        }
+        let report = match self.dups.report {
+            Option.Some(r) => &r,
+            Option.None => {
+                let room = ui.s(420.0).min(width - 2.0 * ui.s(16.0)).max(0.0)
+                let least = self.bytes(duplicates.DEFAULT_MIN_SIZE)
+                let mut parts = List<Element<Msg>>.new()
+                parts.push(ui.centered_lines(self.tr_fmt("dups.intro", [("size", least)]), small, room))
+                parts.push(self.tab_search("dups-find", "dups.find", |app: &mut FastDir| app.start_duplicate_search()))
+                return middle(parts, ui.s(12.0), width, height)
+            }
+        }
+        if report.groups.is_empty() {
+            let mut parts = List<Element<Msg>>.new()
+            parts.push(ui.centered_lines(self.tr("dups.none"), small, width))
+            parts.push(self.tab_search("dups-again", "dups.again", |app: &mut FastDir| app.start_duplicate_search()))
+            return middle(parts, ui.s(12.0), width, height)
+        }
+        let summary = self.tr_fmt("dups.summary", [
+            ("groups", self.count(report.groups.len() as u64)),
+            ("wasted", self.bytes(report.total_wasted)),
+        ])
+        let can_act = self.dups.keep().is_some() && !self.is_refreshing()
+        let hint = self.tr("dups.keep_hint")
+        let mut buttons = List<Btn>.new()
+        buttons.push(
+            ui
+                .button("dups-recycle")
+                .size(Size.Small)
+                .look(Look.Outline)
+                .icon(Icon.Delete)
+                .label(self.tr_fmt("dups.recycle", [("trash", self.trash_name())]))
+                .tooltip(hint)
+                .disabled(!can_act)
+                .on(act(|app: &mut FastDir| app.confirm_dedupe(Dedupe.Recycle))),
+        )
+        buttons.push(
+            ui
+                .button("dups-link")
+                .size(Size.Small)
+                .look(Look.Outline)
+                .icon(Icon.Copy)
+                .label(self.tr("dups.link"))
+                .tooltip(hint)
+                .disabled(!can_act)
+                .on(act(|app: &mut FastDir| app.confirm_dedupe(Dedupe.HardLink))),
+        )
+        buttons.push(
+            ui
+                .tool("dups-refresh", Icon.Redo, self.tr("dups.again"))
+                .disabled(!self.is_ready())
+                .on(act(|app: &mut FastDir| app.start_duplicate_search())),
+        )
+        let bar = self.tab_bar(width, summary, buttons)
+        let mut heads = List<Head>.new()
+        heads.push(self.wide_head("dups-name", "list.col_name"))
+        heads.push(self.dead_head("dups-size", "list.col_size", ui.s(COL_SIZE), true))
+        heads.push(self.dead_head("dups-date", "list.col_date", ui.s(COL_DATE), true))
+        self.tab_results(width, height, bar, heads, "dups-rows", self.dups.rows.len(), |ix: usize|: Element<Msg> {
+            self.dup_row(report, ix, width)
+        })
+    }
+
+    priv fn dup_row(&self, report: &DuplicateReport, ix: usize, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let c = ui.c
+        let mut cells = List<Cell>.new()
+        let mut notes = List<String>.new()
+        let name = match self.dups.rows[ix] {
+            DupRow.Group(at) => {
+                let g = &report.groups[at]
+                notes.push(self.tr_fmt("dups.group", [
+                        ("n", self.count(g.files.len() as u64)),
+                        ("wasted", self.bytes(g.wasted())),
+                    ]))
+                cells.push(cell(self.bytes(g.size), ui.s(COL_SIZE), c.foreground, SEMIBOLD))
+                cells.push(cell(String.new(), ui.s(COL_DATE), c.foreground))
+                NameCell {
+                    left: ui.s(8.0),
+                    icon: Icon.Copy,
+                    icon_color: c.primary,
+                    text: name_of(g.files[0].path.as_str()),
+                    color: c.foreground,
+                    weight: SEMIBOLD,
+                    notes,
+                    badge: String.new(),
+                    after: " ".to_string(),
+                }
+            }
+            DupRow.File(at, file) => {
+                let f = &report.groups[at].files[file]
+                let kept = self.dups.keep() == Option.Some((at, file))
+                cells.push(cell(self.bytes(report.groups[at].size), ui.s(COL_SIZE), c.foreground))
+                cells.push(cell(self.date(f.modified), ui.s(COL_DATE), c.muted_fg))
+                NameCell {
+                    left: ui.s(26.0),
+                    icon: Icon.File,
+                    icon_color: c.muted_fg,
+                    text: self.display_fs_path(f.path.as_str()),
+                    color: c.foreground,
+                    weight: REGULAR,
+                    notes,
+                    badge: if kept { self.tr("dups.keep") } else { String.new() },
+                    after: " ".to_string(),
+                }
+            }
+        }
+        let head = match self.dups.rows[ix] {
+            DupRow.Group(_) => true,
+            DupRow.File(_, _) => false,
+        }
+        let look = RowLook { odd: false, chosen: self.dups.selected == Option.Some(ix), head }
+        let mut el = self.list_row("dups-row-{ix}", width, look, name, cells, plain_row)
+        el.event_handler = Option.Some(
+            EventHandler.Bounds(pick_row(ix, true, |app: &mut FastDir, ix: usize| app.select_dup_row(ix))),
+        )
+        el
+    }
+}
+
+/// Select a row when either button goes down on it; `menu` opens the item menu too.
+fn pick_row(ix: usize, menu: bool, choose: Fn(&mut FastDir, usize) + Send + Sync): Fn(Input, Rect): Option<Msg> {
+    let choose = Shared.new(choose)
+    let row_ix = ix
+    let with_menu = menu
+    |input: Input, _r: Rect|: Option<Msg> {
+        let ix = row_ix
+        let menu = with_menu
+        let pick = choose.clone()
+        match input {
+            Input.Down(_, _) | Input.ShiftDown(_, _) => Option.Some(act(|app: &mut FastDir| {
+                    app.focus_main()
+                    let go = pick.get()
+                    go(app, ix)
+                })),
+            Input.ContextMenu(x, y) => Option.Some(act(|app: &mut FastDir| {
+                    let go = pick.get()
+                    go(app, ix)
+                    if menu {
+                        app.open_item_menu(x, y)
+                    }
+                })),
+            _ => Option.None,
+        }
+    }
+}
+
+/// Elements stacked in the middle of a box, each centred.
+fn middle(items: List<Element<Msg>>, gap: f64, width: f64, height: f64): Element<Msg> {
+    let mut total = 0.0
+    for el in items.iter() {
+        total += tall(&el)
+    }
+    total += gap * ((items.len().max(1) - 1) as f64)
+    let mut y = ((height - total) / 2.0).max(0.0).floor()
+    let mut view = Element<Msg>.new(Kind.Stack)
+    for el in items.into_iter() {
+        let h = tall(&el)
+        let x = ((width - el.preferred_width) / 2.0).floor()
+        view.children.push(el.at(x, y))
+        y += h + gap
+    }
+    view.width(width).height(height)
+}
+
+Ui {
+    /// Wrapped text with every line centred.
+    fn centered_lines(&self, text: str, style: TextStyle, width: f64): Element<Msg> {
+        let lines = self.wrap_lines(text, &style, width)
+        let each = self.line_height(style.size)
+        let ui = (*self).clone()
+        plain(
+            leaf(
+                width,
+                each * (lines.len().max(1) as f64),
+                |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                    let mut y = r.y
+                    for i in 0..lines.len() {
+                        let _ = ui.text(f, Rect.new(r.x, y, r.width, each), lines[i], &style, At.Center)
+                        y += each
+                    }
+                },
+            ).named(text),
+        )
+    }
+}

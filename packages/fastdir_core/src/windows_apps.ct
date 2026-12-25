@@ -1,0 +1,465 @@
+/// Recover Microsoft Store (MSIX) packages from an unreadable `WindowsApps`
+/// folder.
+///
+/// Without elevation `C:\Program Files\WindowsApps` cannot be listed, so a
+/// scan marks it unreadable and its bytes (often 10 GB or more) end up in
+/// `<Unknown>`. Each package folder inside it can still be opened by its
+/// full path, though, and the package names are in the registry (the current
+/// user's package repository and the all-users store). So after a scan we
+/// look each one up, scan the folders that exist and insert them under
+/// `WindowsApps` as ordinary entries. The folder stays flagged unreadable,
+/// because packages not registered for this machine's users are still
+/// missing.
+
+use std.encoding
+use std.sync.RwLock
+
+use fastdir_locale.wide.{encode_utf16_z}
+
+use model.{Arena, DirBuilder, Subtree, Tree}
+use scanner.{Progress, ScanObserver, ScanOptions, replay, scan_subtree}
+
+/// The folder name Windows keeps Store packages in.
+const WINDOWS_APPS: str = "WindowsApps"
+
+/// A package folder found inside an unreadable `WindowsApps` folder.
+struct PackageDir : Clone, Eq, Debug {
+    /// The `WindowsApps` folder it belongs in.
+    parent: path.Path,
+    /// The package folder itself.
+    path: path.Path,
+}
+
+c {
+    fn RegOpenKeyExW(
+        h_key: CPtr<CVoid>,
+        lp_sub_key: CPtr<u16>,
+        ul_options: u32,
+        sam_desired: u32,
+        phk_result: CPtr<CPtr<CVoid>>,
+    ): u32
+    fn RegEnumKeyExW(
+        h_key: CPtr<CVoid>,
+        dw_index: u32,
+        lp_name: CPtr<u16>,
+        lpcch_name: CPtr<u32>,
+        lp_reserved: CPtr<u32>,
+        lp_class: CPtr<u16>,
+        lpcch_class: CPtr<u32>,
+        lpft_last_write_time: CPtr<CVoid>,
+    ): u32
+    fn RegCloseKey(h_key: CPtr<CVoid>): u32
+}
+
+priv const ERROR_SUCCESS: u32 = 0
+priv const ERROR_NO_MORE_ITEMS: u32 = 259
+priv const KEY_READ: u32 = 131097
+
+/// Names of the direct subkeys of `root_key\subkey`; empty when it cannot be
+/// opened.
+priv fn reg_subkey_names(root_key_raw: usize, subkey: str): List<String> {
+    if target.os != target.Os.Windows {
+        return List<String>.new()
+    }
+    let wide = encode_utf16_z(subkey)
+    let mut key_raw: usize = 0
+    let rc_open = unsafe {
+        let mut h: CPtr<CVoid> = 0 as CPtr<CVoid>
+        let rc = RegOpenKeyExW(
+            root_key_raw as CPtr<CVoid>,
+            &wide[0] as CPtr<u16>,
+            0,
+            KEY_READ,
+            &mut h as CPtr<CPtr<CVoid>>,
+        )
+        key_raw = h as usize
+        rc
+    }
+    if rc_open != ERROR_SUCCESS || key_raw == 0 {
+        return List<String>.new()
+    }
+    let mut out: List<String> = .new()
+    let mut buf: [u16; 256] = [0 as u16; 256]
+    let mut index: u32 = 0
+    loop {
+        let mut len: u32 = 256
+        let rc = unsafe {
+            let null_u32 = 0 as CPtr<u32>
+            let null_w = 0 as CPtr<u16>
+            let null_void = 0 as CPtr<CVoid>
+            RegEnumKeyExW(
+                key_raw as CPtr<CVoid>,
+                index,
+                &mut buf[0] as CPtr<u16>,
+                &mut len as CPtr<u32>,
+                null_u32,
+                null_w,
+                null_u32,
+                null_void,
+            )
+        }
+        if rc == ERROR_NO_MORE_ITEMS {
+            break
+        }
+        if rc == ERROR_SUCCESS {
+            out.push(encoding.from_utf16_lossy(buf[0..(len as usize)]))
+        }
+        index += 1
+    }
+    let _ = unsafe { RegCloseKey(key_raw as CPtr<CVoid>) }
+    out
+}
+
+/// Full names of the packages registered on this machine (installed for
+/// the current user or provisioned for all users), sorted and de-duplicated.
+/// Each is the name of a folder under `WindowsApps`. Empty off Windows.
+fn installed_package_names(): List<String> {
+    if target.os != target.Os.Windows {
+        return List<String>.new()
+    }
+    // Sign-extended 64-bit pseudo-handles on Windows x64:
+    // HKEY_CURRENT_USER  = (HKEY)(LONG_PTR)(LONG)0x80000001
+    // HKEY_LOCAL_MACHINE = (HKEY)(LONG_PTR)(LONG)0x80000002
+    let hkcu_i: isize = -2147483647
+    let hklm_i: isize = -2147483646
+    let hkcu = hkcu_i as usize
+    let hklm = hklm_i as usize
+    let user_repo = r#"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"#
+    let all_users = r#"SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Applications"#
+
+    let mut seen = Set<String>.new()
+    let mut out: List<String> = .new()
+    for n in reg_subkey_names(hkcu, user_repo).into_iter() {
+        if is_plain_name(n) && seen.insert(n.clone()) {
+            out.push(n)
+        }
+    }
+    for n in reg_subkey_names(hklm, all_users).into_iter() {
+        if is_plain_name(n) && seen.insert(n.clone()) {
+            out.push(n)
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Whether `name` is a single path component (never `..` or a path).
+priv fn is_plain_name(name: str): bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains("\\")
+        && !name.contains("/")
+        && !name.contains(":")
+}
+
+/// The unreadable `WindowsApps` folders in `tree`, as file-system paths.
+fn unreadable_windows_apps(tree: &Tree): List<path.Path> {
+    let mut out: List<path.Path> = .new()
+    for p in tree.unreadable_dirs().iter() {
+        if let Option.Some(node) = tree.get(p.as_slice()) {
+            if tree.name(node).bytes().eq_ignore_ascii_case(WINDOWS_APPS.bytes()) {
+                if let Option.Some(fs_p) = tree.fs_path(p.as_slice()) {
+                    out.push(fs_p)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The package folders named in `names` that exist inside the unreadable
+/// `WindowsApps` folders of `tree` and are not in the tree yet.
+fn package_dirs(tree: &Tree, names: [String]): List<PackageDir> {
+    let mut out: List<PackageDir> = .new()
+    for parent in unreadable_windows_apps(tree).into_iter() {
+        let mut present = Set<String>.new()
+        if let Option.Some(at) = tree.find(&parent) {
+            if let Option.Some(node) = tree.get(at.as_slice()) {
+                for c in tree.children(node) {
+                    present.insert(tree.name(&c).to_lowercase())
+                }
+            }
+        }
+        for name in names {
+            if !is_plain_name(name) {
+                continue
+            }
+            let lower = name.to_lowercase()
+            if present.contains(&lower) {
+                continue
+            }
+            let full = parent.join(name)
+            let is_dir = match fs.metadata(full.as_str()) {
+                Result.Ok(m) => m.is_dir(),
+                Result.Err(_) => false,
+            }
+            if is_dir {
+                out.push(PackageDir {
+                    parent: parent.clone(),
+                    path: full,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Scan each package folder. Stops early (returning what it has) once
+/// `progress` is cancelled. Does not touch any tree, so it can run without
+/// holding a lock on a live one.
+fn scan_packages(dirs: [PackageDir], options: &ScanOptions, progress: &Progress): List<(path.Path, Subtree)> {
+    let mut out: List<(path.Path, Subtree)> = .with_capacity(dirs.len())
+    for dir in dirs {
+        if progress.cancelled() {
+            break
+        }
+        let cur_path = dir.path.as_str()
+        progress.current.lock(|cur: &mut String| {
+            cur.clear()
+            cur.push_str(cur_path)
+        })
+        out.push((dir.parent.clone(), scan_subtree(&dir.path, options)))
+    }
+    out
+}
+
+/// Insert scanned packages under their `WindowsApps` folders. Returns how
+/// many were inserted. Call this before `attach_volume_info`: on a drive
+/// scan an insert is taken from `<Free space>`, while these bytes belong to
+/// `<Unknown>`.
+fn insert_packages(tree: &mut Tree, scanned: List<(path.Path, Subtree)>): usize {
+    let mut inserted: usize = 0
+    for (parent, sub) in scanned.into_iter() {
+        let Option.Some(at) = tree.find(&parent) else {
+            continue
+        }
+        if tree.insert(at.as_slice(), sub).is_some() {
+            inserted += 1
+        }
+    }
+    inserted
+}
+
+/// Find, scan and insert every registered package folder hidden in an
+/// unreadable `WindowsApps` folder of `tree`. Returns how many were added.
+fn recover_packages(tree: &mut Tree, options: &ScanOptions, progress: &Progress): usize {
+    let names = installed_package_names()
+    let dirs = package_dirs(&*tree, names.as_slice())
+    if dirs.is_empty() {
+        return 0
+    }
+    let scanned = scan_packages(dirs.as_slice(), options, progress)
+    let inserted = insert_packages(tree, scanned)
+    if inserted > 0 {
+        tree.rebuild_extensions()
+    }
+    inserted
+}
+
+priv fn path_starts_with_root(p: &path.Path, root: &path.Path): bool {
+    let pc = p.components()
+    let rc = root.components()
+    if pc.len() < rc.len() {
+        return false
+    }
+    let win = target.os == target.Os.Windows
+    for i in 0..rc.len() {
+        if win {
+            if !pc[i].as_str().bytes().eq_ignore_ascii_case(rc[i].as_str().bytes()) {
+                return false
+            }
+        } else if pc[i] != rc[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// `recover_packages` for a scan that streamed its entries to `observer`:
+/// every recovered package is reported, and so is every folder from its
+/// `WindowsApps` up to the scan root again, since their totals grew.
+fn recover_packages_observed<O: ScanObserver>(
+    tree: &mut Tree,
+    options: &ScanOptions,
+    progress: &Progress,
+    observer: &O,
+): usize {
+    let names = installed_package_names()
+    let dirs = package_dirs(&*tree, names.as_slice())
+    if dirs.is_empty() {
+        return 0
+    }
+    let scanned = scan_packages(dirs.as_slice(), options, progress)
+    let done_count = scanned.len()
+    let mut paths: List<path.Path> = .with_capacity(done_count)
+    for i in 0..done_count {
+        paths.push(dirs[i].path.clone())
+    }
+    let inserted = insert_packages(tree, scanned)
+    if inserted == 0 {
+        return 0
+    }
+    tree.rebuild_extensions()
+    for p in paths.iter() {
+        if let Option.Some(at) = tree.find(&p) {
+            replay(&*tree, at.as_slice(), observer)
+        }
+    }
+    // Collect unique ancestor folders up to `tree.root_path`, deepest first.
+    let mut seen = Set<String>.new()
+    let mut changed: List<(usize, path.Path)> = .new()
+    for p in paths.iter() {
+        let mut dir_opt = p.parent()
+        while let Option.Some(d) = dir_opt {
+            if !path_starts_with_root(&d, &tree.root_path) {
+                break
+            }
+            let key = d.as_str().to_string()
+            if seen.insert(key) {
+                let depth = d.components().len()
+                changed.push((depth, d.clone()))
+            }
+            dir_opt = d.parent()
+        }
+    }
+    changed.sort_by(|a: &(usize, path.Path), b: &(usize, path.Path)|: Ordering { b.0.cmp(&a.0) })
+    for item in changed.iter() {
+        if let Option.Some(at) = tree.find(&item.1) {
+            if let Option.Some(node) = tree.get(at.as_slice()) {
+                observer.dir_done(&item.1, node, tree.owner_name(tree.owner_at(at.as_slice())))
+            }
+        }
+    }
+    inserted
+}
+
+/// `recover_packages` for a tree the UI reads while the scan runs: the
+/// packages are scanned without holding the lock, which is only taken for
+/// the lookup and the inserts.
+fn recover_packages_live(live: &RwLock<Tree>, options: &ScanOptions, progress: &Progress): usize {
+    let dirs = live.read(|tree: &Tree|: List<PackageDir> {
+        if unreadable_windows_apps(tree).is_empty() {
+            return List<PackageDir>.new()
+        }
+        let names = installed_package_names()
+        package_dirs(tree, names.as_slice())
+    })
+    if dirs.is_empty() {
+        return 0
+    }
+    let mut pending: Option<List<(path.Path, Subtree)>> = Option.Some(scan_packages(dirs.as_slice(), options, progress))
+    live.write(|tree: &mut Tree|: usize {
+        let Option.Some(scanned) = mem.take(&mut pending) else {
+            return 0
+        }
+        let inserted = insert_packages(tree, scanned)
+        if inserted > 0 {
+            tree.rebuild_extensions()
+        }
+        inserted
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn locked_tree(root: &path.Path): Tree {
+    let mut arena = Arena.new()
+    let mut apps = DirBuilder.new(0)
+    apps.set_error()
+    let apps_node = apps.commit(&mut arena)
+    let mut pf = DirBuilder.new(0)
+    pf.add_dir(WINDOWS_APPS, apps_node)
+    pf.add_file("other.txt", 7, 7, 0)
+    let pf_node = pf.commit(&mut arena)
+    let mut top = DirBuilder.new(0)
+    top.add_dir("Program Files", pf_node)
+    let top_node = top.commit(&mut arena)
+    Tree.new(Subtree.new(arena, root.as_str(), top_node), (*root).clone())
+}
+
+priv fn temp_root(tag: str): path.Path {
+    let base = match env.get("TEMP") {
+        Option.Some(v) => v,
+        Option.None => match env.get("TMPDIR") {
+            Option.Some(v) => v,
+            Option.None => String.from("."),
+        }
+    }
+    let dir = path.Path.new(base).join("fastdir-winapps-{tag}-{time.SystemTime.now().unix_nanos()}")
+    let _ = fs.remove_dir_all(dir.as_str())
+    dir
+}
+
+priv fn write_zeros(p: &path.Path, len: usize) {
+    let mut buf: List<u8> = .with_capacity(len)
+    for _ in 0..len {
+        buf.push(0 as u8)
+    }
+    let _ = fs.write(p.as_str(), buf.as_slice())
+}
+
+test "plain_names_only" {
+    assert(is_plain_name("Microsoft.App_1.0.0.0_x64__8wekyb3d8bbwe"))?
+    assert(!is_plain_name(".."))?
+    assert(!is_plain_name("a\\b"))?
+    assert(!is_plain_name("a/b"))?
+    assert(!is_plain_name("C:"))?
+    assert(!is_plain_name(""))?
+    return Result.Ok(())
+}
+
+test "registered_packages_are_scanned_into_windows_apps" {
+    let root = temp_root("recover")
+    let apps = root.join("Program Files").join(WINDOWS_APPS)
+    let pkg = apps.join("Vendor.App_1.0.0.0_x64__abc")
+    let _ = fs.create_dir_all(pkg.join("Assets").as_str())
+    write_zeros(&pkg.join("app.exe"), 1000)
+    write_zeros(&pkg.join("Assets").join("logo.png"), 300)
+
+    let mut tree = locked_tree(&root)
+    let unreadable = unreadable_windows_apps(&tree)
+    assert_eq(unreadable.len(), 1 as usize)?
+    assert_eq(unreadable[0], apps)?
+
+    let names = List.from([
+        String.from("Vendor.App_1.0.0.0_x64__abc"),
+        String.from("Not.Installed_1.0.0.0_x64__xyz"),
+        String.from(".."),
+    ])
+    let dirs = package_dirs(&tree, names.as_slice())
+    assert_eq(dirs.len(), 1 as usize)?
+    assert_eq(dirs[0].parent, apps)?
+    assert_eq(dirs[0].path, pkg)?
+
+    let scanned = scan_packages(dirs.as_slice(), &ScanOptions.new(), &Progress.new())
+    assert_eq(insert_packages(&mut tree, scanned), 1 as usize)?
+
+    let apps_at = tree.find(&apps).unwrap()
+    let apps_node = tree.get(apps_at.as_slice()).unwrap()
+    assert_eq(apps_node.size, 1300 as u64)?
+    assert_eq(apps_node.files, 2 as u32)?
+    assert(apps_node.error())?
+    assert_eq(tree.root().size, 1307 as u64)?
+    assert(tree.find(&pkg.join("Assets").join("logo.png")).is_some())?
+    assert(package_dirs(&tree, names.as_slice()).is_empty())?
+
+    let _ = fs.remove_dir_all(root.as_str())
+    return Result.Ok(())
+}
+
+test "readable_windows_apps_is_left_alone" {
+    let root = temp_root("readable")
+    let mut arena = Arena.new()
+    let apps_node = DirBuilder.new(0).commit(&mut arena)
+    let mut top = DirBuilder.new(0)
+    top.add_dir(WINDOWS_APPS, apps_node)
+    let top_node = top.commit(&mut arena)
+    let tree = Tree.new(Subtree.new(arena, "r", top_node), root)
+    assert(unreadable_windows_apps(&tree).is_empty())?
+    let names = List.from([String.from("x")])
+    assert(package_dirs(&tree, names.as_slice()).is_empty())?
+    return Result.Ok(())
+}

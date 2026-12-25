@@ -1,0 +1,63 @@
+/// `Ctrl+C` handling: the first press asks the scan to stop cleanly (the
+/// progress thread forwards it to the scanner's cancel flag); a second press
+/// falls back to the default behaviour and ends the process.
+
+use std.atomic.AtomicBool
+
+priv static INTERRUPTED: AtomicBool = AtomicBool.new(false)
+priv static INSTALLED: AtomicBool = AtomicBool.new(false)
+
+priv const CTRL_C_EVENT: u32 = 0
+priv const CTRL_BREAK_EVENT: u32 = 1
+
+c {
+    fn SetConsoleCtrlHandler(handler: CPtr<CVoid>, add: i32): i32
+}
+
+/// Whether `Ctrl+C` was pressed since the handler was installed.
+fn interrupted(): bool {
+    INTERRUPTED.load()
+}
+
+/// Mark as interrupted (returns whether it was already set).
+fn set_interrupted(): bool {
+    INTERRUPTED.swap(true)
+}
+
+/// Reset the interrupt flag (useful in tests).
+fn reset() {
+    INTERRUPTED.store(false)
+}
+
+c fn console_ctrl_handler(event: u32): i32 {
+    if event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT {
+        return 0
+    }
+    // Already asked once: let the default handler terminate us.
+    if set_interrupted() {
+        return 0
+    }
+    1
+}
+
+/// Install the handler (idempotent).
+fn install() {
+    if INSTALLED.swap(true) {
+        return
+    }
+    if target.os == target.Os.Windows {
+        unsafe {
+            let _ = SetConsoleCtrlHandler(console_ctrl_handler as CPtr<CVoid>, 1)
+        }
+    }
+}
+
+test "signal: reset and set_interrupted track state" {
+    reset()
+    assert(!interrupted())?
+    assert(!set_interrupted())?
+    assert(interrupted())?
+    assert(set_interrupted())?
+    reset()
+    assert(!interrupted())?
+}

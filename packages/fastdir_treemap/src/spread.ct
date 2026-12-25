@@ -1,0 +1,88 @@
+//! Drawing a picture on several workers, each of which paints its own strip of rows.
+
+use std.task
+
+/// The RGBA8 pixels of a picture that several workers draw at once. Each one
+/// writes only the rows of its own strip, so no pixel has two writers.
+struct Canvas : Copy, Clone {
+    address: usize,
+    width: usize,
+    height: usize,
+}
+
+Canvas {
+    /// The caller keeps the list, unchanged in length, while the canvas is used.
+    fn new(picture: &mut List<u8>, width: usize, height: usize): Canvas {
+        assert(picture.len() == width * height * 4 && width * height > 0)
+        Canvas {
+            address: unsafe { &mut picture[0] as CPtr<u8> as usize },
+            width: width,
+            height: height,
+        }
+    }
+
+    /// Row `y`, to write pixels into.
+    fn row(&self, y: usize): Row {
+        assert(y < self.height)
+        Row { address: self.address + y * self.width * 4, width: self.width }
+    }
+}
+
+/// One row of a `Canvas`.
+struct Row : Copy, Clone {
+    address: usize,
+    width: usize,
+}
+
+Row {
+    /// Write the opaque pixel `x`.
+    fn set(&self, x: usize, r: u8, g: u8, b: u8) {
+        assert(x < self.width)
+        let pixel = (r as u32) | (g as u32) << 8 | (b as u32) << 16 | 0xFF00_0000
+        // SAFETY: `x` is below the width and `Canvas.row` checked the row, so the four bytes are
+        // in the list; its block is aligned for any scalar.
+        unsafe { *((self.address as CPtr<u32>) + x) = pixel }
+    }
+
+    /// Paint the pixels `from..to` in one opaque colour.
+    fn fill(&self, from: usize, to: usize, color: [u8; 3]) {
+        for x in from..to {
+            self.set(x, color[0], color[1], color[2])
+        }
+    }
+}
+
+/// A picture of RGBA8 pixels in one opaque colour.
+fn plain_picture(width: usize, height: usize, color: [u8; 3]): List<u8> {
+    let mut row = List<u8>.with_capacity(width * 4)
+    for _ in 0..width {
+        row.push(color[0])
+        row.push(color[1])
+        row.push(color[2])
+        row.push(255)
+    }
+    // Whole rows are copied at once.
+    let mut picture = List<u8>.with_capacity(width * height * 4)
+    for _ in 0..height {
+        picture.extend_from_slice(row.as_slice())
+    }
+    picture
+}
+
+/// How many rows of a picture of height `h` one part of the work covers.
+fn strip_height(h: usize): usize {
+    let strips = (task.workers() * 4).min(64).min(h).max(1)
+    (h + strips - 1) / strips
+}
+
+/// The strips of a picture of height `h`: the first row of each and the row after its last.
+fn strips(h: usize): List<(usize, usize)> {
+    let step = strip_height(h)
+    let mut out = List<(usize, usize)>.new()
+    let mut y: usize = 0
+    while y < h {
+        out.push((y, (y + step).min(h)))
+        y += step
+    }
+    out
+}

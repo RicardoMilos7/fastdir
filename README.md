@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>A blazing fast disk usage analyzer for Windows, in the spirit of WinDirStat and WizTree.</b><br>
-  Written in Rust with <a href="https://gpui-kit.com">GPUI Kit</a> (GPUI Fast backend).
+  Written in <a href="https://ricardomilos7.github.io/carrot/">Carrot</a> with Radish UI.
 </p>
 
 ---
@@ -227,7 +227,7 @@ Download the latest release from the
 | File | |
 |---|---|
 | `FastDir-<version>-setup-x64.exe` | Installer: Start menu shortcut, optional desktop icon and Explorer context menu, uninstaller. Installs per-user by default (no admin prompt). |
-| `FastDir-<version>-portable-x64.zip` | Just the executables (`FastDir.exe` and the console `fastdir-cli.exe`), no installation needed. |
+| `FastDir-<version>-portable-x64.zip` | Just the executables (`FastDir.exe` and the console `fastdir-cli.exe`) and the library for screen readers, no installation needed. |
 
 ### Linux
 
@@ -245,8 +245,8 @@ application menu entry, an icon and AppStream metadata. x86_64 only for now.
 
 FastDir never replaces a binary that a package manager installed: for
 `.deb`, `.rpm`, AUR and Nix installs the update notification tells you to
-update from your package manager instead. It renders through Vulkan, so a
-Vulkan driver is needed (Mesa's `mesa-vulkan-drivers` on most distributions).
+update from your package manager instead. It needs glibc 2.39 or newer
+(Ubuntu 24.04, Debian 13, Fedora 40) and no GPU driver.
 Flathub ([#114](https://github.com/enekocm7/fastdir/issues/114)), Snap
 ([#115](https://github.com/enekocm7/fastdir/issues/115)), Alpine
 ([#116](https://github.com/enekocm7/fastdir/issues/116)), nixpkgs
@@ -949,8 +949,10 @@ as the app. Per-call `scan_path` arguments add to or override it. Without
 - **Tab / Shift+Tab** move between the search box, the list and the
   treemap. Dialogs trap focus, close with Esc and give focus back to where
   it was.
-- **Screen readers** (NVDA, Narrator, VoiceOver, Orca) work through GPUI's
-  AccessKit integration. Toolbar buttons have names, list rows expose name,
+- **Screen readers** (NVDA, Narrator, VoiceOver, Orca) work through
+  [AccessKit](https://accesskit.dev), the `accesskit` library beside the
+  program (FastDir runs without it, but screen readers then see an empty
+  window). Buttons, switches, fields, tabs and dialogs have names and roles, list rows expose name,
   size and share plus their level / expanded / selected state, the status
   bar is a status region, and a live region announces "scan started", the
   scan summary and each selected item.
@@ -964,89 +966,86 @@ as the app. Per-call `scan_path` arguments add to or override it. Without
 
 ## Building from source
 
-Requirements: a recent Rust toolchain (edition 2024) and, on Windows, the MSVC
-build tools.
+FastDir is written in [Carrot](https://github.com/RicardoMilos7/carrot) with its
+UI toolkit Radish. It needs a Carrot newer than 0.12.1 (until the next release
+is out, build the compiler from its `main` branch).
 
 ```sh
-cargo run --release
+carrot run . --release
 ```
 
-The application icon is generated at build time: `build.rs` rasterizes
-[`assets/logo.svg`](assets/logo.svg) into a multi-size `.ico` and embeds it
-in the executable.
+The compiler embeds the icon ([`assets/fastdir.ico`](assets/fastdir.ico)), the
+manifest and the version information named in [`carrot.toml`](carrot.toml).
+
+For screen reader support in a local build, fetch the library beside the program:
+
+```sh
+packaging/accesskit.sh windows target/carrot/release/bin    # or linux, macos
+```
 
 ### Project layout
 
-FastDir is a Cargo workspace. The root crate is a thin binary; all reusable
-logic lives in focused sub-crates so it can be built and tested without GPUI:
+FastDir is a Carrot workspace. The root package is a thin binary; all reusable
+logic lives in focused packages so it can be built and tested without the UI:
 
-| Crate | Contents |
+| Package | Contents |
 |---|---|
-| `fastdir` (root) | `src/main.rs` (GUI, or the CLI for subcommands), `build.rs` (icon / resource embedding) |
-| `crates/fastdir-core` | Tree model, parallel scanner, drives, file-system ops, formatting |
-| `crates/fastdir-treemap` | Squarified cushion layout, sunburst layout, hit-testing and CPU rendering |
-| `crates/fastdir-updater` | Release check, verified download and self-update |
-| `crates/fastdir-settings` | Persisted settings (`config.toml`) |
-| `crates/fastdir-ui` | GPUI window, list/treemap panels, dialogs and menus |
-| `crates/fastdir-cli` | Headless CLI (`fastdir-cli` binary), agent JSON schema and MCP server |
+| `fastdir` (root) | `src/main.ct` (GUI, or the CLI for subcommands) |
+| `packages/fastdir_core` | Tree model, parallel scanner, drives, file-system ops, formatting |
+| `packages/fastdir_treemap` | Squarified cushion layout, sunburst layout, hit-testing and CPU rendering |
+| `packages/fastdir_updater` | Release check, verified download and self-update |
+| `packages/fastdir_settings` | Persisted settings (`config.toml`) |
+| `packages/fastdir_locale` | Translations, number and date formatting |
+| `packages/fastdir_ui` | Radish window, list/treemap panels, dialogs and menus |
+| `packages/fastdir_cli` | Headless CLI (`fastdir_cli` binary, shipped as `fastdir-cli`), agent JSON schema and MCP server |
 
 Dependency direction is `ui -> treemap -> core`, `ui -> updater` and
-`ui -> settings`; `cli -> core`. Only `fastdir-ui` depends on GPUI.
+`ui -> settings`; `cli -> core`. Only `fastdir_ui` depends on Radish.
 
-Run the GUI-free test suite with:
+Run the tests of every package, which also check for memory leaks, with:
 
 ```sh
-cargo test -p fastdir-core -p fastdir-treemap -p fastdir-updater -p fastdir-settings -p fastdir-cli
+carrot test --workspace
 ```
 
 ### Benchmarks
 
-Scanner, tree-building and treemap benchmarks use
-[criterion](https://github.com/bheisler/criterion.rs) and work on Windows,
-Linux and macOS:
+Scanner, tree-building, MFT and treemap benchmarks work on Windows, Linux and
+macOS:
 
 ```sh
-cargo bench -p fastdir-core       # scan (default, exclusions, 1 vs all threads), arena build, sorting
-cargo bench -p fastdir-treemap    # squarify layout for 1k / 10k / 100k nodes, CPU render, sunburst render / hit test
+carrot bench packages/fastdir_core --bench scanner       # scan (default, exclusions, 1 vs all threads), arena build, sorting, MFT parse and build
+carrot bench packages/fastdir_treemap --bench treemap    # squarify layout for 1k / 10k / 100k nodes, CPU render, sunburst render / hit test
 ```
 
 The scan benchmarks use a synthetic tree (200k files, 20k directories, a few
-huge folders, fixed seed) that is generated once in `target/fastdir-bench-tree`
-and reused; delete that folder to regenerate it. Throughput is reported in
-items per second next to the time. Run on an otherwise idle machine; these are
+huge folders, fixed seed) that is generated once in `fastdir-bench-tree` in the
+temporary folder, or in the folder named by `FASTDIR_BENCH_TREE`, and reused;
+delete that folder to regenerate it. Run on an otherwise idle machine; these are
 **warm-cache** numbers.
 
 To check a change against a baseline:
 
 ```sh
 git checkout main
-cargo bench -p fastdir-core -- --save-baseline main
+carrot bench packages/fastdir_core --bench scanner --save-baseline main
 git checkout my-branch
-cargo bench -p fastdir-core -- --baseline main
+carrot bench packages/fastdir_core --bench scanner --baseline main
 ```
 
 For a **cold-cache** run before a release, scan a real folder after dropping the
 OS file cache: reboot (or on Linux `sync; echo 3 | sudo tee /proc/sys/vm/drop_caches`,
 on macOS `sudo purge`), then run
-`cargo run --release -p fastdir-cli -- scan <path>` once and note the time.
+`carrot run -p fastdir_cli --release -- scan <path>` once and note the time.
 Subsequent runs are warm.
-
-### Faster local builds
-
-On Windows, `.cargo/config.toml` links with `rust-lld` (ships with rustup), and
-debug builds keep only line tables for workspace crates and no debug info for
-dependencies, which keeps incremental rebuilds to a few seconds. On a nightly
-toolchain, the `cargo bn` / `rn` / `cn` / `tn` aliases (build / run / check /
-test) also turn on the parallel frontend and shared generics
-(`.cargo/nightly.toml`). Pick one style and stick to it, because switching
-rustflags rebuilds everything.
 
 ### Building the installer locally
 
 Install [Inno Setup 6](https://jrsoftware.org/isinfo.php), then:
 
 ```powershell
-cargo build --release
+carrot build --release
+bash packaging/accesskit.sh windows    # Git Bash
 & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=0.4.1 installer\fastdir.iss
 ```
 

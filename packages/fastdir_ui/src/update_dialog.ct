@@ -1,0 +1,330 @@
+/// The update flow: a background check on startup, "Update now" with a progress dialog, release
+/// notes and "Skip this version".
+
+use std.path.Path
+
+use fastdir_core.format
+use fastdir_core.history.now_unix
+use fastdir_locale.{io_text}
+use fastdir_settings.{UpdateChannel, UpdateFrequency}
+use fastdir_updater as updater
+use fastdir_updater.{DownloadProgress, InstallKind, Release, UpdateError}
+use radish.{Effect, Element}
+
+use app.{FastDir, Msg, WindowAsk, act}
+use kit.{Look, tall, vflex}
+use overlay.{Alert, Dialog, Tone}
+use scroll.clock
+
+FastDir {
+    /// Runs once per launch: reports a finished update and starts the automatic check when it is due.
+    fn startup_update_tasks(&mut self) {
+        let current = updater.CURRENT_VERSION
+        let before = self.settings.updates.last_run_version.clone()
+        if before != Option.Some(current.to_string()) {
+            self.settings.updates.last_run_version = Option.Some(current.to_string())
+            self.settings.save()
+            if let Option.Some(old) = before {
+                if updater.is_newer(old, current) {
+                    let title = self.tr("upd.updated_title")
+                    let text = self.tr_fmt("upd.updated_body", [("current", current)])
+                    self.notify_success(title, text)
+                }
+            }
+        }
+        if self.settings.updates.auto_check && self.update_check_due() {
+            self.check_for_updates(false)
+        }
+    }
+
+    /// Whether the automatic check is due under the configured frequency.
+    priv fn update_check_due(&self): bool {
+        let hours: i64 = match self.settings.updates.last_check {
+            Option.Some(last) => (now_unix() - last).max(0) / 3600,
+            Option.None => return true,
+        }
+        match self.settings.updates.frequency {
+            UpdateFrequency.Start => true,
+            UpdateFrequency.Daily => hours >= 24,
+            UpdateFrequency.Weekly => hours >= 24 * 7,
+        }
+    }
+
+    /// Manual checks report errors and "you're up to date"; automatic ones stay silent unless there
+    /// is something to install.
+    fn check_for_updates(&mut self, manual: bool) {
+        if self.checking || self.updating {
+            return
+        }
+        self.checking = true
+        // Any check counts for daily and weekly pacing.
+        self.settings.updates.last_check = Option.Some(now_unix())
+        self.settings.save()
+        let channel = match self.settings.updates.channel {
+            UpdateChannel.Stable => updater.Channel.Stable,
+            UpdateChannel.Prerelease => updater.Channel.Prerelease,
+        }
+        self.work(|| updater.fetch_channel(channel), |app: &mut FastDir, found: Result<Option<Release>, UpdateError>| {
+            app.checking = false
+            app.on_check_result(found, manual)
+        })
+    }
+
+    priv fn on_check_result(&mut self, found: Result<Option<Release>, UpdateError>, manual: bool) {
+        let mut release: Option<Release> = Option.None
+        match found {
+            Result.Ok(r) => if let Option.Some(r) = r {
+                if r.is_newer_than_current() {
+                    release = Option.Some(r)
+                }
+            }
+            Result.Err(e) => {
+                if manual {
+                    let title = self.tr("upd.check_fail_title")
+                    let text = self.tr_fmt("upd.check_fail_body", [("error", "{e}")])
+                    self.notify_error(title, text)
+                }
+                return
+            }
+        }
+        let release = match release {
+            Option.Some(r) => r,
+            Option.None => {
+                if manual {
+                    let title = self.tr("upd.uptodate_title")
+                    let text = self.tr_fmt("upd.uptodate_body", [("version", updater.CURRENT_VERSION)])
+                    self.notify_success(title, text)
+                }
+                return
+            }
+        }
+        let version = "{release.version}"
+        // A skip only applies to that exact version; a newer release clears it.
+        let skipped = self.settings.updates.skipped_version == Option.Some(version.clone())
+        if !skipped && self.settings.updates.skipped_version.is_some() {
+            self.settings.updates.skipped_version = Option.None
+            self.settings.save()
+        }
+        if skipped && !manual {
+            return
+        }
+        self.available = Option.Some(Shared.new(release))
+        self.notify_available(version)
+    }
+
+    priv fn notify_available(&mut self, version: str) {
+        let title = self.tr("upd.avail_title")
+        let mut text = self.tr_fmt("upd.avail_body", [("version", version), ("current", updater.CURRENT_VERSION)])
+        // No "Update now" for installs FastDir must not replace itself.
+        if let Option.Some(hint) = self.no_self_update_hint(updater.detect_kind()) {
+            text.push_str("\n")
+            text.push_str(hint)
+            self.notify_info(title, text)
+            return
+        }
+        let label = self.tr("upd.update_now")
+        self.notify_with(Tone.Info, title, text, label, act(|app: &mut FastDir| app.start_update()))
+    }
+
+    /// What to tell the user instead of updating, for installs FastDir does not update itself.
+    priv fn no_self_update_hint(&self, kind: InstallKind): Option<String> {
+        match kind {
+            InstallKind.PackageManager => Option.Some(self.tr("upd.use_package_manager")),
+            InstallKind.Manual => Option.Some(self.tr("upd.manual_download")),
+            _ => Option.None,
+        }
+    }
+
+    fn show_release_notes(&mut self) {
+        let release = self.available.clone() orelse return
+        let notes = if release.get().notes.trim().is_empty() {
+            self.tr("upd.no_notes")
+        } else {
+            release.get().notes.clone()
+        }
+        let title = self.tr_fmt("upd.notes_title", [("version", "{release.get().version}")])
+        self.open_dialog(
+            Dialog
+                .new(title, 640.0)
+                .body(|app: &FastDir, w: f64|: Element<Msg> {
+                    let ui = &app.ui
+                    let text = ui.paragraph(notes, ui.style(14.0, ui.c.foreground, ui.c.background), w)
+                    let whole = tall(&text)
+                    ui.scroll_box("release-notes", text, w, whole).width(w).height(whole.min(ui.s(380.0)))
+                })
+                .footer(|app: &FastDir, w: f64| {
+                    let ui = &app.ui
+                    app.buttons(w, List.from([
+                            ui
+                                .button("notes-close")
+                                .look(Look.Outline)
+                                .label(app.tr("action.close"))
+                                .on(act(|app: &mut FastDir| app.close_dialog())),
+                            ui
+                                .button("notes-update")
+                                .look(Look.Primary)
+                                .label(app.tr("upd.update_now"))
+                                .on(act(|app: &mut FastDir| {
+                                        app.close_dialog()
+                                        app.start_update()
+                                    })),
+                        ]))
+                }),
+        )
+    }
+
+    fn skip_update(&mut self) {
+        let release = self.available.take() orelse return
+        let version = "{release.get().version}"
+        self.settings.updates.skipped_version = Option.Some(version.clone())
+        self.settings.save()
+        let title = self.tr("upd.skip_title")
+        let text = self.tr_fmt("upd.skip_body", [("version", version)])
+        self.notify_info(title, text)
+    }
+
+    fn toggle_auto_update_check(&mut self) {
+        self.settings.updates.auto_check = !self.settings.updates.auto_check
+        self.settings.save()
+    }
+
+    /// Download and verify the update with a progress dialog.
+    fn start_update(&mut self) {
+        if self.updating {
+            return
+        }
+        let release = self.available.clone() orelse return
+        let kind = updater.detect_kind()
+        if let Option.Some(hint) = self.no_self_update_hint(kind) {
+            // Never touch files a package manager owns; point there instead.
+            let title = self.tr("upd.avail_title")
+            self.notify_info(title, hint)
+            return
+        }
+        if release.get().asset_for(kind).is_none() {
+            let (title, text) = (self.tr("upd.fail_title"), self.tr("upd.no_asset"))
+            self.notify_error(title, text)
+            return
+        }
+        self.updating = true
+        let progress = Shared.new(DownloadProgress.new())
+        let version = "{release.get().version}"
+        let (shown, stop) = (progress.clone(), progress.clone())
+        let title = self.tr("upd.updating_title")
+        self.open_dialog(
+            Dialog
+                .new(title, 460.0)
+                .body(|app: &FastDir, w: f64| app.download_body(shown.get(), version, w))
+                .footer(|app: &FastDir, w: f64| {
+                    let flag = stop.clone()
+                    app.buttons(w, List.from([
+                            app.ui
+                                .button("update-cancel")
+                                .look(Look.Outline)
+                                .label(app.tr("action.cancel"))
+                                .on(act(|app: &mut FastDir| {
+                                        flag.get().cancel.store(true)
+                                        app.close_dialog()
+                                    })),
+                        ]))
+                })
+                .fixed(),
+        )
+        self.run(Effect<Msg>.every("update", 100, Msg.Noop))
+        let (source, told) = (release.clone(), progress.clone())
+        self.work(
+            || updater.download(source.get(), kind, told.get()),
+            |app: &mut FastDir, done: Result<Path, UpdateError>| {
+                app.finish_download(done, progress.get().cancel.load(), "{release.get().version}", kind)
+            },
+        )
+    }
+
+    priv fn download_body(&self, progress: &DownloadProgress, version: str, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let bg = ui.c.background
+        let (done, total) = (progress.downloaded.load(), progress.total.load())
+        let detail = if total > 0 {
+            self.tr_fmt("upd.progress", [("done", format.bytes(done)), ("total", format.bytes(total))])
+        } else {
+            format.bytes(done)
+        }
+        let part: Option<f64> = match progress.percent() {
+            Option.Some(p) => Option.Some(p as f64),
+            Option.None => {
+                ui.animate(16)
+                Option.None
+            }
+        }
+        vflex(List.from([
+                ui.paragraph(
+                    self.tr_fmt("upd.downloading", [("version", version)]),
+                    ui.style(14.0, ui.c.foreground, bg),
+                    width,
+                ),
+                ui.progress(part, 8.0, ui.c.primary, bg, clock()),
+                ui.paragraph(detail, ui.style(12.0, ui.c.muted_fg, bg), width),
+            ]), ui.s(8.0))
+    }
+
+    priv fn finish_download(
+        &mut self,
+        done: Result<Path, UpdateError>,
+        cancelled: bool,
+        version: str,
+        kind: InstallKind,
+    ) {
+        self.updating = false
+        self.cancel_timer("update")
+        // The Cancel button already closed the dialog.
+        if !cancelled {
+            self.close_dialog()
+        }
+        let mut stopped = cancelled
+        let mut file: Option<Path> = Option.None
+        match done {
+            Result.Ok(p) => file = Option.Some(p),
+            Result.Err(UpdateError.Cancelled) => stopped = true,
+            Result.Err(e) => if !cancelled {
+                let title = self.tr("upd.fail_title")
+                self.notify_error(title, "{e}")
+                return
+            }
+        }
+        if stopped {
+            updater.discard_downloads()
+            let text = self.tr("upd.cancelled_body")
+            self.notify_info("", text)
+            return
+        }
+        let ready = file orelse return
+        if self.is_scanning() || self.is_busy() {
+            let alert = Alert {
+                title: self.tr("upd.restart_title"),
+                about: self.tr_fmt("upd.restart_body", [("version", version)]),
+                ok: self.tr("upd.restart_now"),
+                danger: false,
+                cancel: self.tr("upd.later"),
+            }
+            self.ask(
+                alert,
+                act(|app: &mut FastDir| app.apply_update(&ready, kind)),
+                act(|_app: &mut FastDir| { updater.discard_downloads() }),
+            )
+        } else {
+            self.apply_update(&ready, kind)
+        }
+    }
+
+    priv fn apply_update(&mut self, file: &Path, kind: InstallKind) {
+        match updater.apply(file, kind) {
+            Result.Ok(_) => self.window_ask = WindowAsk.Close,
+            Result.Err(e) => {
+                updater.discard_downloads()
+                let title = self.tr("upd.fail_title")
+                let text = self.tr_fmt("upd.install_fail", [("error", "{e}")])
+                self.notify_error(title, text)
+            }
+        }
+    }
+}

@@ -1,0 +1,758 @@
+/// Cleanup suggestions: well-known places where disk space can be reclaimed
+/// with little risk.
+///
+/// `suggest` looks at a scanned `Tree` (no file is opened) and lists:
+///
+/// * temp folders and browser caches, whose *contents* can go;
+/// * `node_modules` folders, and Cargo `target` folders (a `target` next to a
+///   `Cargo.toml`), which build tools recreate;
+/// * the Windows Update download cache and `Windows.old`;
+/// * entries of the Downloads folder that have not been touched for a while.
+///
+/// Where those places are is described by `KnownLocations`: `KnownLocations.detect`
+/// fills it in for the current user and platform, tests build it by hand.
+/// Only locations that are part of the scan are reported, so sizes come
+/// straight from the tree and deleting a suggestion updates the tree in place.
+///
+/// Nothing here deletes anything: callers turn a `Suggestion` into the
+/// delete / recycle operations they already have, after asking the user.
+
+use model.{Node, NodePath, Tree}
+
+/// Downloads untouched for this many days count as stale by default.
+const DEFAULT_STALE_DAYS: u32 = 90
+
+/// Suggestions smaller than this are not worth listing by default.
+const DEFAULT_MIN_SIZE: u64 = 1024 * 1024
+
+priv const SECS_PER_DAY: i64 = 24 * 60 * 60
+
+/// What kind of reclaimable space a suggestion is.
+enum CleanupKind : Copy, Clone, Eq, Hash, Debug {
+    /// A temp folder: its contents are disposable.
+    Temp,
+    /// A browser's on-disk cache.
+    BrowserCache,
+    /// A `node_modules` folder (`npm install` recreates it).
+    NodeModules,
+    /// A Cargo `target` folder (`cargo build` recreates it).
+    BuildTarget,
+    /// Downloaded Windows Update packages that were already installed.
+    WindowsUpdate,
+    /// The previous Windows installation kept after an upgrade.
+    WindowsOld,
+    /// Old files and folders in the Downloads folder.
+    StaleDownloads,
+}
+
+const ALL_CLEANUP_KINDS: [CleanupKind; 7] = [
+    CleanupKind.Temp,
+    CleanupKind.BrowserCache,
+    CleanupKind.NodeModules,
+    CleanupKind.BuildTarget,
+    CleanupKind.WindowsUpdate,
+    CleanupKind.WindowsOld,
+    CleanupKind.StaleDownloads,
+]
+
+CleanupKind {
+    fn all(): [CleanupKind; 7] {
+        ALL_CLEANUP_KINDS
+    }
+
+    /// Stable machine-readable name.
+    fn id(self): str {
+        match self {
+            CleanupKind.Temp => "temp",
+            CleanupKind.BrowserCache => "browser_cache",
+            CleanupKind.NodeModules => "node_modules",
+            CleanupKind.BuildTarget => "build_target",
+            CleanupKind.WindowsUpdate => "windows_update",
+            CleanupKind.WindowsOld => "windows_old",
+            CleanupKind.StaleDownloads => "stale_downloads",
+        }
+    }
+}
+
+/// One file or folder a suggestion would remove.
+struct CleanupTarget : Clone, Debug, Eq {
+    path: path.Path,
+    is_dir: bool,
+    /// Bytes it accounts for in the scan.
+    size: u64,
+    /// Files and folders it stands for, itself included.
+    items: u64,
+}
+
+/// A place to free space, with what removing it would delete.
+struct Suggestion : Clone, Debug, Eq {
+    kind: CleanupKind,
+    /// The folder the suggestion is about. For `CleanupKind.Temp` and
+    /// friends this folder itself is kept and only its contents go.
+    location: path.Path,
+    /// What gets deleted: the contents of `location`, `location` itself, or
+    /// the stale entries inside it.
+    targets: List<CleanupTarget>,
+    /// Total bytes of `targets`.
+    size: u64,
+    /// Total items of `targets`.
+    items: u64,
+}
+
+Suggestion {
+    /// Keep only the targets for which `keep` returns true, letting it update
+    /// a target's size and item count, and recompute the totals. Used after
+    /// files were deleted or moved, so the suggestion keeps describing what
+    /// is still there.
+    fn retain_targets<F: FnMut(&mut CleanupTarget): bool>(&mut self, f: F) {
+        let mut keep = f
+        let mut kept = List<CleanupTarget>.with_capacity(self.targets.len())
+        let mut size: u64 = 0
+        let mut items: u64 = 0
+        for t in self.targets.iter() {
+            let mut copy = t.clone()
+            let ok = keep(&mut copy)
+            if ok {
+                size += copy.size
+                items += copy.items
+                kept.push(copy)
+            }
+        }
+        self.targets = kept
+        self.size = size
+        self.items = items
+    }
+}
+
+/// The well-known folders to look for. Every list may be empty.
+struct KnownLocations : Clone, Debug, Default {
+    /// Folders whose contents are disposable.
+    temp: List<path.Path>,
+    /// Browser cache folders (contents are disposable).
+    browser_caches: List<path.Path>,
+    /// Windows Update download cache folders (contents are disposable).
+    windows_update: List<path.Path>,
+    /// `Windows.old` folders (removed as a whole).
+    windows_old: List<path.Path>,
+    /// Downloads folders (only stale entries are suggested).
+    downloads: List<path.Path>,
+}
+
+priv fn env_path(name: str): Option<path.Path> {
+    match env.get(name) {
+        Option.Some(v) => {
+            if v.is_empty() {
+                Option.None
+            } else {
+                Option.Some(path.Path.new(v))
+            }
+        }
+        Option.None => Option.None,
+    }
+}
+
+priv fn dedupe_paths(paths: &mut List<path.Path>) {
+    let mut seen = Set<String>.new()
+    let mut out = List<path.Path>.with_capacity(paths.len())
+    for p in paths.iter() {
+        let key = p.as_str().to_lowercase()
+        if !seen.contains(&key) {
+            seen.insert(key)
+            out.push(p.clone())
+        }
+    }
+    *paths = out
+}
+
+/// Cache folders of every profile of Chromium-based browsers.
+priv fn chromium_caches(user_data: [path.Path]): List<path.Path> {
+    let mut out = List<path.Path>.new()
+    for base in user_data {
+        let Result.Ok(entries) = fs.read_dir(base.as_str()) else {
+            continue
+        }
+        for name in entries.iter() {
+            if name != "Default" && !name.starts_with("Profile ") {
+                continue
+            }
+            let profile_dir = base.join(name.as_str())
+            for cache in ["Cache", "Code Cache", "GPUCache"].iter() {
+                out.push(profile_dir.join(cache))
+            }
+        }
+    }
+    out
+}
+
+/// `cache2` folders of Firefox profiles.
+priv fn firefox_caches(profiles: &path.Path): List<path.Path> {
+    let mut out = List<path.Path>.new()
+    let Result.Ok(entries) = fs.read_dir(profiles.as_str()) else {
+        return out
+    }
+    for name in entries.iter() {
+        out.push(profiles.join(name.as_str()).join("cache2"))
+    }
+    out
+}
+
+KnownLocations {
+    fn new(): KnownLocations {
+        KnownLocations {
+            temp: List<path.Path>.new(),
+            browser_caches: List<path.Path>.new(),
+            windows_update: List<path.Path>.new(),
+            windows_old: List<path.Path>.new(),
+            downloads: List<path.Path>.new(),
+        }
+    }
+
+    /// The locations for the current user and platform. Looks at the
+    /// environment and lists browser profile folders; it does not scan.
+    fn detect(): KnownLocations {
+        let mut known = KnownLocations.new()
+        let temp_env = if target.os == target.Os.Windows {
+            match env_path("TEMP") {
+                Option.Some(p) => Option.Some(p),
+                Option.None => env_path("TMP"),
+            }
+        } else {
+            match env_path("TMPDIR") {
+                Option.Some(p) => Option.Some(p),
+                Option.None => Option.Some(path.Path.new("/tmp")),
+            }
+        }
+        if let Option.Some(t) = temp_env {
+            known.temp.push(t)
+        }
+        let home = match env_path("USERPROFILE") {
+            Option.Some(h) => Option.Some(h),
+            Option.None => env_path("HOME"),
+        }
+        if let Option.Some(h) = home.clone() {
+            known.downloads.push(h.join("Downloads"))
+        }
+        if target.os == target.Os.Windows {
+            let local = env_path("LOCALAPPDATA")
+            let windir = match env_path("WINDIR") {
+                Option.Some(w) => Option.Some(w),
+                Option.None => env_path("SystemRoot"),
+            }
+            if let Option.Some(l) = local {
+                known.temp.push(l.join("Temp"))
+                let bases = [
+                    l.join(r#"Google\Chrome\User Data"#),
+                    l.join(r#"Microsoft\Edge\User Data"#),
+                    l.join(r#"BraveSoftware\Brave-Browser\User Data"#),
+                    l.join(r#"Vivaldi\User Data"#),
+                ]
+                known.browser_caches.append(chromium_caches(bases[0..4]))
+                let ff = l.join(r#"Mozilla\Firefox\Profiles"#)
+                known.browser_caches.append(firefox_caches(&ff))
+            }
+            if let Option.Some(w) = windir.clone() {
+                known.temp.push(w.join("Temp"))
+                known.windows_update.push(w.join(r#"SoftwareDistribution\Download"#))
+            }
+            let system_drive: Option<path.Path> = match env_path("SystemDrive") {
+                Option.Some(d) => Option.Some(path.Path.new("{d.as_str()}\\")),
+                Option.None => match windir {
+                    Option.Some(w) => w.parent(),
+                    Option.None => Option.None,
+                }
+            }
+            if let Option.Some(drive) = system_drive {
+                known.windows_old.push(drive.join("Windows.old"))
+            }
+        } else if let Option.Some(h) = home {
+            let cache = match env_path("XDG_CACHE_HOME") {
+                Option.Some(c) => c,
+                Option.None => h.join(".cache"),
+            }
+            for dir in ["google-chrome", "chromium", "BraveSoftware", "microsoft-edge", "mozilla"].iter() {
+                known.browser_caches.push(cache.join(dir))
+            }
+            let mac = h.join("Library/Caches")
+            for dir in ["Google/Chrome", "Firefox", "com.apple.Safari"].iter() {
+                known.browser_caches.push(mac.join(dir))
+            }
+        }
+        dedupe_paths(&mut known.temp)
+        dedupe_paths(&mut known.browser_caches)
+        known
+    }
+}
+
+/// How `suggest` decides what is worth listing.
+struct CleanupOptions : Clone, Debug {
+    /// Downloads older than this many days are stale.
+    stale_days: u32,
+    /// The current time, seconds since the Unix epoch.
+    now: i64,
+    /// Skip suggestions that would free less than this.
+    min_size: u64,
+}
+
+CleanupOptions : Default {
+    fn default(): CleanupOptions {
+        CleanupOptions {
+            stale_days: DEFAULT_STALE_DAYS,
+            now: time.SystemTime.now().unix_secs(),
+            min_size: DEFAULT_MIN_SIZE,
+        }
+    }
+}
+
+priv fn make_suggestion(kind: CleanupKind, location: path.Path, targets: List<CleanupTarget>): Suggestion {
+    let mut size: u64 = 0
+    let mut items: u64 = 0
+    for t in targets.iter() {
+        size += t.size
+        items += t.items
+    }
+    Suggestion {
+        kind: kind,
+        location: location,
+        targets: targets,
+        size: size,
+        items: items,
+    }
+}
+
+priv fn target_of(tree: &Tree, p: [u32]): Option<CleanupTarget> {
+    let Option.Some(node) = tree.get(p) else {
+        return Option.None
+    }
+    if node.is_special() {
+        return Option.None
+    }
+    let Option.Some(fs_path) = tree.fs_path(p) else {
+        return Option.None
+    }
+    Option.Some(CleanupTarget {
+        path: fs_path,
+        is_dir: node.is_dir(),
+        size: node.size,
+        items: if node.is_dir() { node.items() + 1 } else { 1 },
+    })
+}
+
+priv fn children_where<F: FnMut(&Node): bool>(tree: &Tree, dir: [u32], f: F): List<CleanupTarget> {
+    let mut keep = f
+    let Option.Some(node) = tree.get(dir) else {
+        return List<CleanupTarget>.new()
+    }
+    let mut p = List<u32>.with_capacity(dir.len() + 1)
+    p.extend_from_slice(dir)
+    let mut out = List<CleanupTarget>.new()
+    for (i, child) in tree.children(node).iter().enumerate() {
+        if child.is_special() || !keep(&child) {
+            continue
+        }
+        p.push(i as u32)
+        if let Option.Some(t) = target_of(tree, p.as_slice()) {
+            out.push(t)
+        }
+        let _ = p.pop()
+    }
+    out
+}
+
+priv fn has_file(tree: &Tree, siblings: [Node], name: str): bool {
+    for n in siblings {
+        if !n.is_dir() && tree.name(&n).bytes().eq_ignore_ascii_case(name.bytes()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn path_key(p: [u32]): String {
+    let mut out = String.new()
+    for (i, seg) in p.iter().enumerate() {
+        if i > 0 {
+            out.push('/')
+        }
+        out.push_str("{seg}")
+    }
+    out
+}
+
+priv fn find_project_folders(tree: &Tree, claimed: &Set<String>, out: &mut List<Suggestion>) {
+    let mut stack = List<(Node, NodePath)>.new()
+    stack.push((*tree.root(), List<u32>.new()))
+    while let Option.Some((dir, p)) = stack.pop() {
+        let children = tree.children(&dir)
+        for (i, child) in children.iter().enumerate() {
+            if !child.is_dir() {
+                continue
+            }
+            let mut child_path = p.clone()
+            child_path.push(i as u32)
+            let key = path_key(child_path.as_slice())
+            if claimed.contains(&key) {
+                continue
+            }
+            let name = tree.name(&child)
+            let kind: Option<CleanupKind> = if name.bytes().eq_ignore_ascii_case("node_modules".as_bytes()) {
+                Option.Some(CleanupKind.NodeModules)
+            } else if name == "target" && has_file(tree, children, "Cargo.toml") {
+                Option.Some(CleanupKind.BuildTarget)
+            } else {
+                Option.None
+            }
+            match kind {
+                Option.Some(k) => {
+                    if let Option.Some(t) = target_of(tree, child_path.as_slice()) {
+                        let loc = t.path.clone()
+                        out.push(make_suggestion(k, loc, List.from([t])))
+                    }
+                }
+                Option.None => {
+                    if child.has_children() {
+                        stack.push((child, child_path))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn claim_dir(tree: &Tree, dir: &path.Path, claimed: &mut Set<String>): Option<NodePath> {
+    let Option.Some(p) = tree.find(dir) else {
+        return Option.None
+    }
+    let Option.Some(node) = tree.get(p.as_slice()) else {
+        return Option.None
+    }
+    // The scan root itself is never a cleanup candidate.
+    if node.is_dir() && !p.is_empty() {
+        claimed.insert(path_key(p.as_slice()))
+        Option.Some(p)
+    } else {
+        Option.None
+    }
+}
+
+/// Reclaimable places inside `tree`, biggest first.
+fn suggest(tree: &Tree, known: &KnownLocations, options: &CleanupOptions): List<Suggestion> {
+    let mut out = List<Suggestion>.new()
+    // Known locations are suggested as such; the walk below does not look
+    // inside them again, so nothing is listed twice.
+    let mut claimed = Set<String>.new()
+
+    for dir in known.temp.iter() {
+        if let Option.Some(p) = claim_dir(tree, &dir, &mut claimed) {
+            let targets = children_where(tree, p.as_slice(), |_: &Node|: bool { true })
+            out.push(make_suggestion(CleanupKind.Temp, dir.clone(), targets))
+        }
+    }
+    for dir in known.browser_caches.iter() {
+        if let Option.Some(p) = claim_dir(tree, &dir, &mut claimed) {
+            let targets = children_where(tree, p.as_slice(), |_: &Node|: bool { true })
+            out.push(make_suggestion(CleanupKind.BrowserCache, dir.clone(), targets))
+        }
+    }
+    for dir in known.windows_update.iter() {
+        if let Option.Some(p) = claim_dir(tree, &dir, &mut claimed) {
+            let targets = children_where(tree, p.as_slice(), |_: &Node|: bool { true })
+            out.push(make_suggestion(CleanupKind.WindowsUpdate, dir.clone(), targets))
+        }
+    }
+    for dir in known.windows_old.iter() {
+        if let Option.Some(p) = claim_dir(tree, &dir, &mut claimed) {
+            if let Option.Some(t) = target_of(tree, p.as_slice()) {
+                out.push(make_suggestion(CleanupKind.WindowsOld, dir.clone(), List.from([t])))
+            }
+        }
+    }
+    let cutoff = options.now - (options.stale_days as i64) * SECS_PER_DAY
+    for dir in known.downloads.iter() {
+        if let Option.Some(p) = claim_dir(tree, &dir, &mut claimed) {
+            let targets = children_where(tree, p.as_slice(), |node: &Node|: bool {
+                node.modified() > 0 && node.modified() < cutoff
+            })
+            out.push(make_suggestion(CleanupKind.StaleDownloads, dir.clone(), targets))
+        }
+    }
+
+    find_project_folders(tree, &claimed, &mut out)
+
+    let mut filtered = List<Suggestion>.with_capacity(out.len())
+    for s in out.into_iter() {
+        if !s.targets.is_empty() && s.size > 0 && s.size >= options.min_size {
+            filtered.push(s)
+        }
+    }
+    filtered.sort_by(|a: &Suggestion, b: &Suggestion|: Ordering {
+        let ord = b.size.cmp(&a.size)
+        if ord != Ordering.Equal {
+            ord
+        } else {
+            a.location.as_str().cmp(&b.location.as_str())
+        }
+    })
+    filtered
+}
+
+// --- Tests -------------------------------------------------------------------
+
+priv const TEST_NOW: i64 = 1800000000
+priv const TEST_DAY: i64 = SECS_PER_DAY
+priv const TEST_MB: u64 = 1024 * 1024
+
+priv fn sample_cleanup_tree(): Tree {
+    let mut arena = model.Arena.new()
+    let mut tc = model.DirBuilder.new(TEST_NOW)
+    tc.add_file("b.tmp", 3 * TEST_MB, 3 * TEST_MB, TEST_NOW)
+    let tc_n = tc.commit(&mut arena)
+    let mut temp = model.DirBuilder.new(TEST_NOW)
+    temp.add_file("a.tmp", 2 * TEST_MB, 2 * TEST_MB, TEST_NOW)
+    temp.add_dir("cache", tc_n)
+    let temp_n = temp.commit(&mut arena)
+
+    let mut dl = model.DirBuilder.new(TEST_NOW)
+    dl.add_file("old.iso", 10 * TEST_MB, 10 * TEST_MB, TEST_NOW - 200 * TEST_DAY)
+    dl.add_file("new.zip", 4 * TEST_MB, 4 * TEST_MB, TEST_NOW - TEST_DAY)
+    let dl_n = dl.commit(&mut arena)
+
+    let mut dbg = model.DirBuilder.new(TEST_NOW)
+    dbg.add_file("debug.bin", 20 * TEST_MB, 20 * TEST_MB, TEST_NOW)
+    let dbg_n = dbg.commit(&mut arena)
+
+    let mut nm = model.DirBuilder.new(TEST_NOW)
+    nm.add_file("x.js", 6 * TEST_MB, 6 * TEST_MB, TEST_NOW)
+    let nm_n = nm.commit(&mut arena)
+
+    let mut web = model.DirBuilder.new(TEST_NOW)
+    web.add_dir("node_modules", nm_n)
+    let web_n = web.commit(&mut arena)
+
+    let mut proj = model.DirBuilder.new(TEST_NOW)
+    proj.add_file("Cargo.toml", 100, 4096, TEST_NOW)
+    proj.add_dir("target", dbg_n)
+    proj.add_dir("web", web_n)
+    let proj_n = proj.commit(&mut arena)
+
+    let mut lt = model.DirBuilder.new(TEST_NOW)
+    lt.add_file("y.bin", 7 * TEST_MB, 7 * TEST_MB, TEST_NOW)
+    let lt_n = lt.commit(&mut arena)
+
+    let mut lone = model.DirBuilder.new(TEST_NOW)
+    lone.add_dir("target", lt_n)
+    let lone_n = lone.commit(&mut arena)
+
+    let mut root = model.DirBuilder.new(TEST_NOW)
+    root.add_dir("Temp", temp_n)
+    root.add_dir("Downloads", dl_n)
+    root.add_dir("proj", proj_n)
+    root.add_dir("lone", lone_n)
+    let root_n = root.commit(&mut arena)
+    Tree.new(model.Subtree.new(arena, "root", root_n), path.Path.new("/root"))
+}
+
+priv fn sample_known(): KnownLocations {
+    let mut k = KnownLocations.new()
+    k.temp.push(path.Path.new("/root/Temp"))
+    k.downloads.push(path.Path.new("/root/Downloads"))
+    k
+}
+
+priv fn sample_opts(): CleanupOptions {
+    CleanupOptions {
+        stale_days: 90,
+        now: TEST_NOW,
+        min_size: 1,
+    }
+}
+
+priv fn filter_by_kind(list: [Suggestion], kind: CleanupKind): List<Suggestion> {
+    let mut out = List<Suggestion>.new()
+    for s in list {
+        if s.kind == kind {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+test "cleanup: lists_every_kind_biggest_first" {
+    let list = suggest(&sample_cleanup_tree(), &sample_known(), &sample_opts())
+    assert_eq(list.len(), 4)?
+    assert_eq(list[0].kind, CleanupKind.BuildTarget)?
+    assert_eq(list[1].kind, CleanupKind.StaleDownloads)?
+    assert_eq(list[2].kind, CleanupKind.NodeModules)?
+    assert_eq(list[3].kind, CleanupKind.Temp)?
+    assert_eq(list[0].size, 20 * TEST_MB)?
+    assert_eq(list[1].size, 10 * TEST_MB)?
+    assert_eq(list[2].size, 6 * TEST_MB)?
+    assert_eq(list[3].size, 5 * TEST_MB)?
+    return Result.Ok(())
+}
+
+priv fn test_same_path(a: &path.Path, b: &path.Path): bool {
+    a.as_str().replace("\\", "/").bytes().eq_ignore_ascii_case(b.as_str().replace("\\", "/").bytes())
+}
+
+test "cleanup: temp_suggests_its_contents_not_the_folder" {
+    let list = suggest(&sample_cleanup_tree(), &sample_known(), &sample_opts())
+    let temps = filter_by_kind(list.as_slice(), CleanupKind.Temp)
+    assert_eq(temps.len(), 1)?
+    let temp = &temps[0]
+    assert(test_same_path(&temp.location, &path.Path.new("/root/Temp")))?
+    assert_eq(temp.targets.len(), 2)?
+    let mut saw_a = false
+    let mut saw_cache = false
+    let mut saw_root = false
+    for t in temp.targets.iter() {
+        if test_same_path(&t.path, &path.Path.new("/root/Temp/a.tmp")) {
+            saw_a = true
+        }
+        if test_same_path(&t.path, &path.Path.new("/root/Temp/cache")) {
+            saw_cache = true
+        }
+        if test_same_path(&t.path, &path.Path.new("/root/Temp")) {
+            saw_root = true
+        }
+    }
+    assert(saw_a && saw_cache && !saw_root)?
+    assert_eq(temp.items, 3 as u64)?
+    return Result.Ok(())
+}
+
+test "cleanup: downloads_only_stale_entries" {
+    let list = suggest(&sample_cleanup_tree(), &sample_known(), &sample_opts())
+    let dls = filter_by_kind(list.as_slice(), CleanupKind.StaleDownloads)
+    assert_eq(dls.len(), 1)?
+    assert_eq(dls[0].targets.len(), 1)?
+    assert(test_same_path(&dls[0].targets[0].path, &path.Path.new("/root/Downloads/old.iso")))?
+
+    let mut strict = sample_opts()
+    strict.stale_days = 365
+    let strict_list = suggest(&sample_cleanup_tree(), &sample_known(), &strict)
+    assert(filter_by_kind(strict_list.as_slice(), CleanupKind.StaleDownloads).is_empty())?
+    return Result.Ok(())
+}
+
+test "cleanup: cargo_target_needs_a_cargo_toml_next_to_it" {
+    let list = suggest(&sample_cleanup_tree(), &sample_known(), &sample_opts())
+    let targets = filter_by_kind(list.as_slice(), CleanupKind.BuildTarget)
+    assert_eq(targets.len(), 1)?
+    assert(test_same_path(&targets[0].location, &path.Path.new("/root/proj/target")))?
+    assert(targets[0].targets[0].is_dir)?
+    for s in list.iter() {
+        assert(!test_same_path(&s.location, &path.Path.new("/root/lone/target")))?
+    }
+    return Result.Ok(())
+}
+
+test "cleanup: node_modules_found_at_any_depth" {
+    let list = suggest(&sample_cleanup_tree(), &sample_known(), &sample_opts())
+    let found = filter_by_kind(list.as_slice(), CleanupKind.NodeModules)
+    assert_eq(found.len(), 1)?
+    assert(test_same_path(&found[0].location, &path.Path.new("/root/proj/web/node_modules")))?
+    return Result.Ok(())
+}
+
+test "cleanup: known_locations_are_not_searched_again" {
+    let mut arena = model.Arena.new()
+    let mut nm = model.DirBuilder.new(TEST_NOW)
+    nm.add_file("z.js", 2 * TEST_MB, 2 * TEST_MB, TEST_NOW)
+    let nm_n = nm.commit(&mut arena)
+    let mut temp = model.DirBuilder.new(TEST_NOW)
+    temp.add_dir("node_modules", nm_n)
+    let temp_n = temp.commit(&mut arena)
+    let mut root = model.DirBuilder.new(TEST_NOW)
+    root.add_dir("Temp", temp_n)
+    let root_n = root.commit(&mut arena)
+    let tree = Tree.new(model.Subtree.new(arena, "root", root_n), path.Path.new("/root"))
+    let list = suggest(&tree, &sample_known(), &sample_opts())
+    assert_eq(list.len(), 1)?
+    assert_eq(list[0].kind, CleanupKind.Temp)?
+    return Result.Ok(())
+}
+
+test "cleanup: locations_outside_the_scan_are_skipped" {
+    let mut known = KnownLocations.new()
+    known.temp.push(path.Path.new("/elsewhere/Temp"))
+    let list = suggest(&sample_cleanup_tree(), &known, &sample_opts())
+    assert(filter_by_kind(list.as_slice(), CleanupKind.Temp).is_empty())?
+    return Result.Ok(())
+}
+
+test "cleanup: small_suggestions_are_dropped" {
+    let mut opts = sample_opts()
+    opts.min_size = 8 * TEST_MB
+    let list = suggest(&sample_cleanup_tree(), &sample_known(), &opts)
+    for s in list.iter() {
+        assert(s.size >= 8 * TEST_MB)?
+    }
+    assert_eq(list.len(), 2)?
+    return Result.Ok(())
+}
+
+test "cleanup: scan_root_is_never_a_candidate" {
+    let mut known = KnownLocations.new()
+    known.temp.push(path.Path.new("/root"))
+    let list = suggest(&sample_cleanup_tree(), &known, &sample_opts())
+    assert(filter_by_kind(list.as_slice(), CleanupKind.Temp).is_empty())?
+    return Result.Ok(())
+}
+
+test "cleanup: windows_old_is_removed_as_a_whole" {
+    let mut arena = model.Arena.new()
+    let mut old = model.DirBuilder.new(TEST_NOW)
+    old.add_file("big.dat", 9 * TEST_MB, 9 * TEST_MB, TEST_NOW)
+    let old_n = old.commit(&mut arena)
+    let mut root = model.DirBuilder.new(TEST_NOW)
+    root.add_dir("Windows.old", old_n)
+    let root_n = root.commit(&mut arena)
+    let tree = Tree.new(model.Subtree.new(arena, "root", root_n), path.Path.new("/root"))
+    let mut known = KnownLocations.new()
+    known.windows_old.push(path.Path.new("/root/Windows.old"))
+    let list = suggest(&tree, &known, &sample_opts())
+    assert_eq(list.len(), 1)?
+    assert_eq(list[0].kind, CleanupKind.WindowsOld)?
+    assert_eq(list[0].targets.len(), 1)?
+    assert(test_same_path(&list[0].targets[0].path, &path.Path.new("/root/Windows.old")))?
+    return Result.Ok(())
+}
+
+test "cleanup: retain_targets_recomputes_totals" {
+    let mut list = suggest(&sample_cleanup_tree(), &sample_known(), &sample_opts())
+    let mut idx: usize = 0
+    for (i, s) in list.iter().enumerate() {
+        if s.kind == CleanupKind.Temp {
+            idx = i
+            break
+        }
+    }
+    let before = list[idx].size
+    list[idx].retain_targets(|t: &mut CleanupTarget|: bool { t.path.as_str().ends_with("a.tmp") })
+    assert_eq(list[idx].targets.len(), 1)?
+    assert_eq(list[idx].size, 2 * TEST_MB)?
+    assert_eq(list[idx].items, 1 as u64)?
+    assert(list[idx].size < before)?
+    list[idx].retain_targets(|_: &mut CleanupTarget|: bool { false })
+    assert_eq(list[idx].size, 0 as u64)?
+    assert_eq(list[idx].items, 0 as u64)?
+    return Result.Ok(())
+}
+
+test "cleanup: detect_does_not_panic_and_finds_a_temp_folder" {
+    let known = KnownLocations.detect()
+    assert(!known.temp.is_empty())?
+    return Result.Ok(())
+}
+
+test "cleanup: kind_ids_match_contract" {
+    assert_eq(CleanupKind.Temp.id(), "temp")?
+    assert_eq(CleanupKind.BrowserCache.id(), "browser_cache")?
+    assert_eq(CleanupKind.NodeModules.id(), "node_modules")?
+    assert_eq(CleanupKind.BuildTarget.id(), "build_target")?
+    assert_eq(CleanupKind.WindowsUpdate.id(), "windows_update")?
+    assert_eq(CleanupKind.WindowsOld.id(), "windows_old")?
+    assert_eq(CleanupKind.StaleDownloads.id(), "stale_downloads")?
+    assert_eq(CleanupKind.all().len(), 7)?
+    return Result.Ok(())
+}

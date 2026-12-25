@@ -1,0 +1,141 @@
+/// Writing JSON text straight from a tree, without a document in between.
+
+use std.io
+use std.rw.Write
+use std.time
+
+/// How the text is laid out, and the buffer it is collected in before it is written.
+struct Page {
+    buf: String,
+    pretty: bool,
+}
+
+/// Text to collect before a write.
+const PAGE: usize = 65536
+
+Page {
+    fn new(pretty: bool): Page {
+        Page { buf: String.with_capacity(PAGE + 4096), pretty }
+    }
+
+    /// Start a line `depth` levels in. Compact text has none.
+    fn line(&mut self, depth: usize) {
+        if self.pretty {
+            self.buf.push('\n')
+            push_indent(&mut self.buf, depth)
+        }
+    }
+
+    /// Start a member of an object. Every one but the first follows a comma.
+    fn key(&mut self, name: str, depth: usize, first: bool = false) {
+        if !first {
+            self.buf.push(',')
+        }
+        self.line(depth)
+        self.buf.push('"')
+        self.buf.push_str(name)
+        self.buf.push_str(if self.pretty { "\": " } else { "\":" })
+    }
+
+    fn text(&mut self, name: str, value: str, depth: usize, first: bool = false) {
+        self.key(name, depth, first: first)
+        push_json_str(&mut self.buf, value)
+    }
+
+    fn number(&mut self, name: str, value: u64, depth: usize, first: bool = false) {
+        self.key(name, depth, first: first)
+        push_number(&mut self.buf, value)
+    }
+
+    fn signed(&mut self, name: str, value: i64, depth: usize) {
+        self.key(name, depth)
+        self.buf.push_str("{value}")
+    }
+
+    fn flag(&mut self, name: str, value: bool, depth: usize) {
+        self.key(name, depth)
+        self.buf.push_str(if value { "true" } else { "false" })
+    }
+
+    fn spill<W: Write>(&mut self, out: &mut W, over: usize): Result<(), io.IoError> {
+        if self.buf.len() > over {
+            out.write_all(self.buf.as_bytes())?
+            self.buf.clear()
+        }
+        Result.Ok(())
+    }
+}
+
+fn push_indent(out: &mut String, depth: usize) {
+    for _ in 0..(depth * 2) {
+        out.push(' ')
+    }
+}
+
+fn push_json_str(out: &mut String, s: str) {
+    out.push('"')
+    let bytes = s.as_bytes()
+    // Text without anything to escape goes over in one piece.
+    let mut from: usize = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 32 && b != 34 && b != 92 {
+            continue
+        }
+        out.push_str(s[from..i])
+        from = i + 1
+        match b {
+            34 => out.push_str("\\\""),
+            92 => out.push_str("\\\\"),
+            10 => out.push_str("\\n"),
+            13 => out.push_str("\\r"),
+            9 => out.push_str("\\t"),
+            8 => out.push_str("\\b"),
+            12 => out.push_str("\\f"),
+            _ => out.push_str("\\u00{b:02x}"),
+        }
+    }
+    out.push_str(s[from..bytes.len()])
+    out.push('"')
+}
+
+/// Append a number without a string in between.
+fn push_number(out: &mut String, value: u64) {
+    if value >= 10 {
+        push_number(out, value / 10)
+    }
+    out.push((48 + (value % 10) as u8) as char)
+}
+
+/// Append a Unix time as ISO-8601 UTC, or `null` when it is unknown.
+fn push_json_time(out: &mut String, unix: i64) {
+    if unix <= 0 {
+        out.push_str("null")
+        return
+    }
+    let dt = time.DateTime.from_unix_secs(unix)
+    out.push('"')
+    push_padded(out, dt.year as u64, 4)
+    out.push('-')
+    push_padded(out, dt.month as u64, 2)
+    out.push('-')
+    push_padded(out, dt.day as u64, 2)
+    out.push('T')
+    push_padded(out, dt.hour as u64, 2)
+    out.push(':')
+    push_padded(out, dt.minute as u64, 2)
+    out.push(':')
+    push_padded(out, dt.second as u64, 2)
+    out.push_str("Z\"")
+}
+
+priv fn push_padded(out: &mut String, value: u64, digits: u32) {
+    let mut least: u64 = 1
+    for _ in 1..digits {
+        least *= 10
+        if value < least {
+            out.push('0')
+        }
+    }
+    push_number(out, value)
+}

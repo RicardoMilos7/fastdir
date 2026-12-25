@@ -1,0 +1,89 @@
+use std.env
+use std.fs
+use std.path.Path
+
+/// What screen readers are told about the painted controls.
+///
+/// A painted control has no kind of its own that Radish could read a role from, so it says itself what it is.
+
+use radish.{DisplayList, Element, Input, Kind, Limits, Rect, Role, Semantic, Widget, WidgetInfo, WidgetState, custom}
+
+use app.Msg
+
+/// AccessKit, which Radish talks to screen readers through. The version is the one it is written for.
+const LIBRARY: str = if target.os == target.Os.Windows {
+    "accesskit-0.24.0.dll"
+} else if target.os == target.Os.MacOs {
+    "libaccesskit-0.24.0.dylib"
+} else {
+    "libaccesskit-0.24.0.so"
+}
+
+/// Point Radish at the copy that came with FastDir, and at nothing else. FastDir may run as administrator, so the
+/// system must not pick a library from anywhere else.
+fn use_own_library() {
+    let exe = env.current_exe() orelse return
+    let folder = Path.new(exe).parent() orelse return
+    let mut path = folder.join(LIBRARY)
+    if target.os != target.Os.Windows {
+        // Where the Linux packages put it.
+        let packaged = folder.join("../lib/fastdir").join(LIBRARY)
+        if fs.exists(packaged.as_str()) {
+            path = packaged
+        }
+    }
+    let _ = env.set("CARROT_ACCESSKIT_LIBRARY", path.as_str())
+}
+
+/// Carries a description into Radish, which makes the semantic hint of an element from it.
+priv struct Told {
+    role: Role,
+    selected: Option<bool>,
+    checked: Option<bool>,
+    acts: bool,
+}
+
+Told : Widget<Msg> {
+    fn measure(&self, _limits: Limits): (f64, f64) {
+        (0.0, 0.0)
+    }
+
+    fn layout(&self, area: Rect): Rect {
+        area
+    }
+
+    fn paint(&self, _frame: &mut DisplayList, _area: Rect, _state: WidgetState) {}
+
+    fn event(&self, _input: Input): Option<Msg> {
+        Option.None
+    }
+
+    fn accessibility(&self): WidgetInfo {
+        let mut info = WidgetInfo.new("")
+        info.role = self.role
+        info.selected = self.selected
+        info.checked = self.checked
+        info.can_activate = self.acts
+        info
+    }
+}
+
+/// Give a painted element its role and state. `acts` says that it answers `Input.Activate`.
+fn spoken(
+    el: Element<Msg>,
+    role: Role,
+    selected: Option<bool> = Option.None,
+    checked: Option<bool> = Option.None,
+    acts: bool = false,
+): Element<Msg> {
+    let told = custom<Told, Msg>(Told { role, selected, checked, acts }, Limits.new(0.0, 0.0, 0.0, 0.0))
+    el.semantic(told.semantic_hint)
+}
+
+/// A line of text that is there to be read.
+fn plain(el: Element<Msg>): Element<Msg> {
+    let mut told = spoken(el, Role.Label)
+    // Text is read from the value, not from the name.
+    told.label = told.accessible_name.clone()
+    told
+}

@@ -1,0 +1,12 @@
+[package]
+name = "fastdir_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fastdir_locale.workspace = true
+fastdir_settings.workspace = true
+
+[target.windows.link]
+libs = ["kernel32", "advapi32", "shell32", "user32", "ole32"]

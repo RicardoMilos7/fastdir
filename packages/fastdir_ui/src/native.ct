@@ -1,0 +1,282 @@
+/// The parts of Windows the interface talks to directly: the clipboard and the file dialogs.
+
+use std.cstring
+
+use dwrite.{GUID, filled, release, slot, wide}
+
+c {
+    fn OpenClipboard(owner: CPtr<CVoid>): i32
+    fn EmptyClipboard(): i32
+    fn SetClipboardData(format: u32, data: CPtr<CVoid>): CPtr<CVoid>
+    fn GetClipboardData(format: u32): CPtr<CVoid>
+    fn CloseClipboard(): i32
+    fn GlobalAlloc(flags: u32, bytes: usize): CPtr<CVoid>
+    fn GlobalLock(data: CPtr<CVoid>): CPtr<CVoid>
+    fn GlobalUnlock(data: CPtr<CVoid>): i32
+    fn GlobalFree(data: CPtr<CVoid>): CPtr<CVoid>
+    fn GetForegroundWindow(): CPtr<CVoid>
+    fn MonitorFromRect(area: CPtr<Area>, flags: u32): CPtr<CVoid>
+    fn GetMonitorInfoW(monitor: CPtr<CVoid>, out: CPtr<MonitorInfo>): i32
+    fn FindWindowExW(parent: CPtr<CVoid>, after: CPtr<CVoid>, class: CPtr<u16>, title: CPtr<u16>): CPtr<CVoid>
+    fn GetWindowThreadProcessId(window: CPtr<CVoid>, process: CPtr<u32>): u32
+    fn GetCurrentThreadId(): u32
+    fn GetModuleHandleW(name: CPtr<u16>): CPtr<CVoid>
+    fn GetSystemMetrics(index: i32): i32
+    fn LoadImageW(module: CPtr<CVoid>, name: usize, kind: u32, width: i32, height: i32, flags: u32): CPtr<CVoid>
+    fn SendMessageW(window: CPtr<CVoid>, message: u32, a: usize, b: CPtr<CVoid>): isize
+    fn LoadLibraryW(name: CPtr<u16>): CPtr<u8>
+    fn GetProcAddress(module: CPtr<u8>, name: CPtr<CChar>): CPtr<CVoid>
+}
+
+priv const UNICODE_TEXT: u32 = 13
+priv const MOVEABLE: u32 = 2
+
+/// Give this thread's window titled `title` the icon embedded in the program, which Windows has in the
+/// sizes it asks for. Returns whether the program has one.
+fn use_program_icon(title: str): bool {
+    if target.os != target.Os.Windows {
+        return false
+    }
+    let name = wide(title)
+    unsafe {
+        let mut window = CPtr<CVoid>.null()
+        loop {
+            window = FindWindowExW(CPtr.null(), window, CPtr.null(), (&name[0]) as CPtr<u16>)
+            if window.is_null() {
+                return false
+            }
+            if GetWindowThreadProcessId(window, CPtr.null()) == GetCurrentThreadId() {
+                break
+            }
+        }
+        let program = GetModuleHandleW(CPtr.null())
+        // SM_CXICON for the taskbar, SM_CXSMICON for lists; IMAGE_ICON, LR_SHARED, WM_SETICON.
+        for (which, metric) in [(1, 11), (0, 49)] {
+            let side = GetSystemMetrics(metric)
+            let picture = LoadImageW(program, 1, 1, side, side, 0x8000)
+            if picture.is_null() {
+                return false
+            }
+            let _ = SendMessageW(window, 0x80, which as usize, picture)
+        }
+        true
+    }
+}
+
+/// Put text on the clipboard. Returns whether it worked.
+fn copy_text(text: str): bool {
+    if target.os != target.Os.Windows {
+        return false
+    }
+    let units = wide(text)
+    unsafe {
+        if OpenClipboard(CPtr.null()) == 0 {
+            return false
+        }
+        let _ = EmptyClipboard()
+        let data = GlobalAlloc(MOVEABLE, units.len() * 2)
+        if data.is_null() {
+            let _ = CloseClipboard()
+            return false
+        }
+        let to = GlobalLock(data) as CPtr<u16>
+        for i in 0..units.len() {
+            *(to + i) = units[i]
+        }
+        let _ = GlobalUnlock(data)
+        let done = !SetClipboardData(UNICODE_TEXT, data).is_null()
+        if !done {
+            let _ = GlobalFree(data)
+        }
+        let _ = CloseClipboard()
+        done
+    }
+}
+
+/// The clipboard's text, if it holds any.
+fn paste_text(): Option<String> {
+    if target.os != target.Os.Windows {
+        return Option.None
+    }
+    unsafe {
+        if OpenClipboard(CPtr.null()) == 0 {
+            return Option.None
+        }
+        let data = GetClipboardData(UNICODE_TEXT)
+        let mut out: Option<String> = Option.None
+        if !data.is_null() {
+            let from = GlobalLock(data) as CPtr<u16>
+            if !from.is_null() {
+                out = Option.Some(narrow(from))
+                let _ = GlobalUnlock(data)
+            }
+        }
+        let _ = CloseClipboard()
+        out
+    }
+}
+
+/// Read zero-terminated UTF-16.
+priv unsafe fn narrow(from: CPtr<u16>): String {
+    let mut out = String.new()
+    let mut i: usize = 0
+    loop {
+        let unit = *(from + i) as u32
+        i += 1
+        if unit == 0 {
+            break
+        }
+        let mut code = unit
+        if unit >= 0xd800 && unit < 0xdc00 {
+            let low = *(from + i) as u32
+            if low >= 0xdc00 && low < 0xe000 {
+                code = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00)
+                i += 1
+            }
+        }
+        push_code(&mut out, code)
+    }
+    out
+}
+
+/// Append one code point as UTF-8.
+priv fn push_code(out: &mut String, code: u32) {
+    let mut bytes = List<u8>.new()
+    if code < 0x80 {
+        bytes.push(code as u8)
+    } else if code < 0x800 {
+        bytes.push((0xc0 | (code >> 6)) as u8)
+        bytes.push((0x80 | (code & 63)) as u8)
+    } else if code < 0x10000 {
+        bytes.push((0xe0 | (code >> 12)) as u8)
+        bytes.push((0x80 | ((code >> 6) & 63)) as u8)
+        bytes.push((0x80 | (code & 63)) as u8)
+    } else {
+        bytes.push((0xf0 | (code >> 18)) as u8)
+        bytes.push((0x80 | ((code >> 12) & 63)) as u8)
+        bytes.push((0x80 | ((code >> 6) & 63)) as u8)
+        bytes.push((0x80 | (code & 63)) as u8)
+    }
+    // Half of a surrogate pair is not a character.
+    match str.from_utf8(bytes.as_slice()) {
+        Result.Ok(text) => out.push_str(text),
+        Result.Err(_) => out.push_str("\u{fffd}"),
+    }
+}
+
+/// A rectangle in physical pixels.
+struct Area : C, Copy {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+struct MonitorInfo : C, Copy {
+    size: u32,
+    whole: Area,
+    work: Area,
+    flags: u32,
+}
+
+/// Whether a window placed there would be on one of the screens.
+fn on_screen(x: i32, y: i32, width: i32, height: i32): bool {
+    if target.os != target.Os.Windows {
+        return true
+    }
+    let area = Area { left: x, top: y, right: x + width, bottom: y + height }
+    unsafe { !MonitorFromRect((&area) as CPtr<Area>, 0).is_null() }
+}
+
+/// Where a window of that size sits in the middle of the main screen.
+fn centered(width: i32, height: i32): Option<(i32, i32)> {
+    if target.os != target.Os.Windows {
+        return Option.None
+    }
+    let none = Area { left: 0, top: 0, right: 0, bottom: 0 }
+    let mut info = MonitorInfo { size: 40, whole: none, work: none, flags: 0 }
+    unsafe {
+        let main = MonitorFromRect((&none) as CPtr<Area>, 1)
+        if GetMonitorInfoW(main, (&mut info) as CPtr<MonitorInfo>) == 0 {
+            return Option.None
+        }
+    }
+    let all = info.whole
+    Option.Some(((all.left + all.right - width) / 2, (all.top + all.bottom - height) / 2))
+}
+
+priv const SHOW: usize = 3
+priv const SET_OPTIONS: usize = 9
+priv const SET_OK: usize = 18
+priv const GET_RESULT: usize = 20
+priv const ITEM_NAME: usize = 5
+priv const PICK_FOLDERS: u32 = 0x20
+priv const FILE_MUST_EXIST: u32 = 0x1000
+priv const FILE_SYSTEM_PATH: u32 = 0x80058000
+
+priv unsafe fn entry(library: str, name: str): CPtr<CVoid> {
+    let file = wide(library)
+    let module = LoadLibraryW((&file[0]) as CPtr<u16>)
+    let symbol = cstring.CString.from(name)
+    GetProcAddress(module, symbol.as_ptr())
+}
+
+/// Show the system's dialog for one folder or file and wait for it. Runs on a worker thread.
+/// `button` names the accept button.
+fn pick_path(folders: bool, button: str): Option<String> {
+    if target.os != target.Os.Windows {
+        return Option.None
+    }
+    unsafe {
+        let start = entry("ole32.dll", "CoInitializeEx") as c fn(CPtr<CVoid>, u32): i32
+        let stop = entry("ole32.dll", "CoUninitialize") as c fn(): i32
+        let ready = start(CPtr.null(), 2 | 4) >= 0
+        let out = run_dialog(folders, button)
+        if ready {
+            let _ = stop()
+        }
+        out
+    }
+}
+
+priv unsafe fn run_dialog(folders: bool, button: str): Option<String> {
+    let make = entry("ole32.dll", "CoCreateInstance") as c fn(
+        CPtr<GUID>,
+        CPtr<CVoid>,
+        u32,
+        CPtr<GUID>,
+        CPtr<usize>,
+    ): i32
+    // FileOpenDialog and IFileDialog
+    let class = GUID { a: 0xdc1c5a9c, b: 0xe88a, c: 0x4dde, d: [0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae, 0xf7] }
+    let kind = GUID { a: 0x42f85136, b: 0xdb7e, c: 0x439c, d: [0x85, 0xf1, 0xe4, 0x07, 0x5d, 0x13, 0x5f, 0xc8] }
+    let mut dialog: usize = 0
+    if make((&class) as CPtr<GUID>, CPtr.null(), 1, (&kind) as CPtr<GUID>, (&mut dialog) as CPtr<usize>) < 0
+        || dialog == 0 {
+        return Option.None
+    }
+    let this = dialog as CPtr<CVoid>
+    let options = slot(dialog, SET_OPTIONS) as c fn(CPtr<CVoid>, u32): i32
+    let _ = options(this, FILE_MUST_EXIST | if folders { PICK_FOLDERS } else { 0 })
+    let units = wide(button)
+    let accept = slot(dialog, SET_OK) as c fn(CPtr<CVoid>, CPtr<u16>): i32
+    let _ = accept(this, (&units[0]) as CPtr<u16>)
+    let show = slot(dialog, SHOW) as c fn(CPtr<CVoid>, CPtr<CVoid>): i32
+    let mut out: Option<String> = Option.None
+    if show(this, GetForegroundWindow()) >= 0 {
+        let result = slot(dialog, GET_RESULT) as c fn(CPtr<CVoid>, CPtr<usize>): i32
+        let mut item: usize = 0
+        if result(this, (&mut item) as CPtr<usize>) >= 0 && item != 0 {
+            let display = slot(item, ITEM_NAME) as c fn(CPtr<CVoid>, u32, CPtr<usize>): i32
+            let mut text: usize = 0
+            if display(item as CPtr<CVoid>, FILE_SYSTEM_PATH, (&mut text) as CPtr<usize>) >= 0 && text != 0 {
+                out = Option.Some(narrow(text as CPtr<u16>))
+                let free = entry("ole32.dll", "CoTaskMemFree") as c fn(CPtr<CVoid>): i32
+                let _ = free(text as CPtr<CVoid>)
+            }
+            release(item)
+        }
+    }
+    release(dialog)
+    out
+}

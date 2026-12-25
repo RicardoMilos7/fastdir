@@ -1,0 +1,865 @@
+/// Enumerate mounted volumes with their capacity.
+
+use std.encoding
+
+use fastdir_locale.{io_text}
+use fastdir_locale.wide.{decode_utf16_z}
+
+use elevate.{is_elevated}
+use model.{UnknownBreakdown}
+
+struct Drive : Clone, Debug {
+    path: String,
+    label: String,
+    fs: String,
+    kind: DriveKind,
+    total: u64,
+    free: u64,
+}
+
+enum DriveKind : Copy, Clone, Eq, Debug {
+    Fixed,
+    Removable,
+    Network,
+    Optical,
+    Ram,
+    Unknown,
+}
+
+DriveKind {
+    fn label(self): str {
+        match self {
+            DriveKind.Fixed => "Local Disk",
+            DriveKind.Removable => "Removable",
+            DriveKind.Network => "Network",
+            DriveKind.Optical => "Optical",
+            DriveKind.Ram => "RAM Disk",
+            DriveKind.Unknown => "Drive",
+        }
+    }
+
+    /// Stable id for localization (`fixed`, `removable`, `network`,
+    /// `optical`, `ram`, `unknown`); see `fastdir_locale.drive_kind`.
+    fn id(self): str {
+        match self {
+            DriveKind.Fixed => "fixed",
+            DriveKind.Removable => "removable",
+            DriveKind.Network => "network",
+            DriveKind.Optical => "optical",
+            DriveKind.Ram => "ram",
+            DriveKind.Unknown => "unknown",
+        }
+    }
+}
+
+Drive {
+    fn used(&self): u64 {
+        if self.total >= self.free {
+            self.total - self.free
+        } else {
+            0
+        }
+    }
+
+    fn used_fraction(&self): f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            self.used() as f32 / self.total as f32
+        }
+    }
+
+    fn title(&self): String {
+        self.title_in(self.kind.label())
+    }
+
+    /// Drive title with a pre-localized kind label
+    /// (from `fastdir_locale.drive_kind`).
+    fn title_in(&self, kind_label: str): String {
+        let mut letter = self.path.as_str()
+        while letter.ends_with("\\") {
+            letter = letter[0..(letter.len() - 1)]
+        }
+        if self.label.is_empty() {
+            "{kind_label} ({letter})"
+        } else {
+            "{self.label} ({letter})"
+        }
+    }
+}
+
+priv struct FileTimeWin : C, Copy, Clone {
+    dw_low_date_time: u32,
+    dw_high_date_time: u32,
+}
+
+priv struct Win32FileAttributeData : C, Copy, Clone {
+    dw_file_attributes: u32,
+    ft_creation_time: FileTimeWin,
+    ft_last_access_time: FileTimeWin,
+    ft_last_write_time: FileTimeWin,
+    n_file_size_high: u32,
+    n_file_size_low: u32,
+}
+
+c {
+    fn GetLogicalDriveStringsW(buffer_length: u32, buffer: CPtr<u16>): u32
+    fn GetDriveTypeW(root_path_name: CPtr<u16>): u32
+    fn GetVolumeInformationW(
+        root_path_name: CPtr<u16>,
+        volume_name_buffer: CPtr<u16>,
+        volume_name_size: u32,
+        volume_serial_number: CPtr<u32>,
+        maximum_component_length: CPtr<u32>,
+        file_system_flags: CPtr<u32>,
+        file_system_name_buffer: CPtr<u16>,
+        file_system_name_size: u32,
+    ): i32
+    fn GetDiskFreeSpaceExW(
+        directory_name: CPtr<u16>,
+        free_bytes_available_to_caller: CPtr<u64>,
+        total_number_of_bytes: CPtr<u64>,
+        total_number_of_free_bytes: CPtr<u64>,
+    ): i32
+    fn GetCompressedFileSizeW(lp_file_name: CPtr<u16>, lp_file_size_high: CPtr<u32>): u32
+    fn GetFileAttributesExW(
+        lp_file_name: CPtr<u16>,
+        f_info_level_id: i32,
+        lp_file_information: CPtr<CVoid>,
+    ): i32
+}
+
+/// Enumerate mounted volumes with their capacity.
+fn list(): List<Drive> {
+    if target.os == target.Os.Windows {
+        list_windows()
+    } else {
+        list_unix()
+    }
+}
+
+priv fn list_windows(): List<Drive> {
+    let drive_removable: u32 = 2
+    let drive_fixed: u32 = 3
+    let drive_remote: u32 = 4
+    let drive_cdrom: u32 = 5
+    let drive_ramdisk: u32 = 6
+
+    let mut buf: List<u16> = .with_capacity(512)
+    for _ in 0..512 {
+        buf.push(0 as u16)
+    }
+    let len = unsafe { GetLogicalDriveStringsW(512, &mut buf[0] as CPtr<u16>) } as usize
+    if len == 0 || len > buf.len() {
+        return List<Drive>.new()
+    }
+    let mut out: List<Drive> = .new()
+    let mut start: usize = 0
+    while start < len {
+        let mut end = start
+        while end < len && buf[end] != 0 {
+            end = end + 1
+        }
+        if end == start {
+            start = end + 1
+            continue
+        }
+        let mut root_z: List<u16> = .with_capacity(end - start + 1)
+        for i in start..end {
+            root_z.push(buf[i])
+        }
+        root_z.push(0 as u16)
+        let dtype = unsafe { GetDriveTypeW(&root_z[0] as CPtr<u16>) }
+        let kind = if dtype == drive_fixed {
+            DriveKind.Fixed
+        } else if dtype == drive_removable {
+            DriveKind.Removable
+        } else if dtype == drive_remote {
+            DriveKind.Network
+        } else if dtype == drive_cdrom {
+            DriveKind.Optical
+        } else if dtype == drive_ramdisk {
+            DriveKind.Ram
+        } else {
+            DriveKind.Unknown
+        }
+
+        let mut label_buf: [u16; 261] = [0 as u16; 261]
+        let mut fs_buf: [u16; 261] = [0 as u16; 261]
+        let null_u32 = unsafe { 0 as CPtr<u32> }
+        let has_info =
+            unsafe {
+                GetVolumeInformationW(
+                    &root_z[0] as CPtr<u16>,
+                    &mut label_buf[0] as CPtr<u16>,
+                    261,
+                    null_u32,
+                    null_u32,
+                    null_u32,
+                    &mut fs_buf[0] as CPtr<u16>,
+                    261,
+                )
+            } !=
+            0
+
+        let mut avail: u64 = 0
+        let mut total: u64 = 0
+        let mut free: u64 = 0
+        let has_space =
+            unsafe {
+                GetDiskFreeSpaceExW(
+                    &root_z[0] as CPtr<u16>,
+                    &mut avail as CPtr<u64>,
+                    &mut total as CPtr<u64>,
+                    &mut free as CPtr<u64>,
+                )
+            } !=
+            0
+
+        // Skip empty card readers / optical drives without media.
+        if has_space || has_info {
+            out.push(Drive {
+                path: encoding.from_utf16_lossy(buf.as_slice()[start..end]),
+                label: decode_utf16_z(label_buf[0..261]),
+                fs: decode_utf16_z(fs_buf[0..261]),
+                kind,
+                total,
+                free,
+            })
+        }
+        start = end + 1
+    }
+    out
+}
+
+/// NTFS metadata files at the root of a volume. A directory listing never
+/// returns them, so their bytes would otherwise end up in `<Unknown>`.
+/// `$MFT` (often several GB) can be measured without elevation; the others
+/// need administrator rights and are simply skipped when access is denied.
+/// `$BadClus` is left out on purpose: its logical size is the whole volume.
+const NTFS_METADATA_FILES: [str; 9] = [
+    "$MFT",
+    "$MFTMirr",
+    "$LogFile",
+    "$Bitmap",
+    "$Boot",
+    "$UpCase",
+    "$AttrDef",
+    "$Secure:$SDS",
+    r#"$Extend\$UsnJrnl:$J"#,
+]
+
+priv fn is_volume_root(root: str): bool {
+    let p = path.Path.new(root)
+    p.is_absolute() && p.parent().is_none()
+}
+
+/// Bytes used on disk by the NTFS metadata files of the volume whose root is
+/// `root` (`C:\`): see `NTFS_METADATA_FILES`. `0` when `root` is not a volume
+/// root, the volume is not NTFS, or nothing could be measured, and always `0`
+/// off Windows.
+fn ntfs_metadata_bytes(root: str): u64 {
+    if target.os != target.Os.Windows {
+        return 0
+    }
+    if !is_volume_root(root) {
+        return 0
+    }
+    let invalid_file_size: u32 = 0xFFFFFFFF
+    let info_standard: i32 = 0
+    let mut base = encoding.to_utf16(root)
+    if base.is_empty() || base[base.len() - 1] != 92 {
+        base.push(92 as u16)
+    }
+    let mut sum: u64 = 0
+    for name in NTFS_METADATA_FILES.iter() {
+        let mut full = base.clone()
+        let name_w = encoding.to_utf16(name)
+        for u in name_w {
+            full.push(u)
+        }
+        full.push(0 as u16)
+        // Allocated size first: the change journal is sparse, so its logical
+        // size overstates what it occupies.
+        let mut high: u32 = 0
+        let low = unsafe { GetCompressedFileSizeW(&full[0] as CPtr<u16>, &mut high as CPtr<u32>) }
+        if low != invalid_file_size || high != 0 {
+            sum = sum + (((high as u64) << 32) | (low as u64))
+            continue
+        }
+        let zero_ft = FileTimeWin { dw_low_date_time: 0, dw_high_date_time: 0 }
+        let mut data = Win32FileAttributeData {
+            dw_file_attributes: 0,
+            ft_creation_time: zero_ft,
+            ft_last_access_time: zero_ft,
+            ft_last_write_time: zero_ft,
+            n_file_size_high: 0,
+            n_file_size_low: 0,
+        }
+        let ok =
+            unsafe {
+                GetFileAttributesExW(
+                    &full[0] as CPtr<u16>,
+                    info_standard,
+                    &mut data as CPtr<Win32FileAttributeData> as CPtr<CVoid>,
+                )
+            } !=
+            0
+        if ok {
+            sum = sum + (((data.n_file_size_high as u64) << 32) | (data.n_file_size_low as u64))
+        }
+    }
+    sum
+}
+
+/// The drive letter of a bare volume root (`C:\` -> `'C'`), if `root` is one.
+priv fn drive_letter(root: str): Option<char> {
+    let mut s = root
+    if s.ends_with("\\") || s.ends_with("/") {
+        s = s[0..(s.len() - 1)]
+    }
+    let bytes = s.as_bytes()
+    if bytes.len() != 2 || bytes[1] != 58 {
+        return Option.None
+    }
+    let b = bytes[0]
+    let upper = if b >= 97 && b <= 122 { b - 32 } else if b >= 65 && b <= 90 { b } else { return Option.None }
+    (upper as u32).to_char()
+}
+
+/// The byte count PowerShell printed (the last non-empty line).
+priv fn parse_shadow_output(stdout: str): Option<u64> {
+    let mut last: Option<str> = Option.None
+    for line in stdout.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            last = Option.Some(trimmed)
+        }
+    }
+    match last {
+        Option.Some(s) => u64.parse(s).ok(),
+        Option.None => Option.None,
+    }
+}
+
+/// How long the shadow storage query may take.
+priv const SHADOW_TIMEOUT_SECS: u64 = 20
+
+/// Bytes used by volume shadow copies (restore points) stored on the volume
+/// whose root is `root`, from WMI's `Win32_ShadowStorage.UsedSpace`.
+///
+/// WMI only answers elevated processes, so this returns `Option.None` without
+/// elevation, for a path that is not a drive root, off Windows, or when the
+/// query fails or times out.
+fn shadow_storage_bytes(root: str): Option<u64> {
+    if target.os != target.Os.Windows {
+        return Option.None
+    }
+    if !is_elevated() {
+        return Option.None
+    }
+    let letter = match drive_letter(root) {
+        Option.Some(c) => c,
+        Option.None => return Option.None,
+    }
+    let script = "$ErrorActionPreference='Stop';$v=(Get-CimInstance Win32_Volume -Filter \"DriveLetter='{letter}:'\").DeviceID;$t=[uint64]0;Get-CimInstance Win32_ShadowStorage | Where-Object {{ $_.DiffVolume.DeviceID -eq $v }} | ForEach-Object {{ $t += [uint64]$_.UsedSpace }};$t"
+    let mut cmd = process.Command.new("powershell.exe")
+    cmd.arg("-NoProfile")
+    cmd.arg("-NonInteractive")
+    cmd.arg("-Command")
+    cmd.arg(script)
+    cmd.stdin(process.Stdio.Null)
+    cmd.stdout(process.Stdio.Piped)
+    cmd.stderr(process.Stdio.Null)
+    cmd.creation_flags(process.CREATE_NO_WINDOW)
+    let mut child = match cmd.spawn() {
+        Result.Ok(c) => c,
+        Result.Err(_) => return Option.None,
+    }
+    let start = time.Instant.now()
+    loop {
+        match child.try_wait() {
+            Result.Ok(Option.Some(_)) => break,
+            Result.Ok(Option.None) if start.elapsed().as_secs() < SHADOW_TIMEOUT_SECS => {
+                time.sleep(time.Duration.from_millis(50))
+            }
+            _ => {
+                let _ = child.kill()
+                let _ = child.wait()
+                return Option.None
+            }
+        }
+    }
+    let output = match child.wait_with_output() {
+        Result.Ok(o) => o,
+        Result.Err(_) => return Option.None,
+    }
+    if !output.status.success() {
+        return Option.None
+    }
+    parse_shadow_output(output.stdout)
+}
+
+/// Measure what can be split out of `<Unknown>` for the drive scan of
+/// `root`: NTFS metadata always, shadow copy storage when elevated.
+fn unknown_breakdown(root: str): UnknownBreakdown {
+    let shadow = match shadow_storage_bytes(root) {
+        Option.Some(v) => v,
+        Option.None => 0,
+    }
+    UnknownBreakdown {
+        ntfs_metadata: ntfs_metadata_bytes(root),
+        shadow_copies: shadow,
+    }
+}
+
+/// Open the System Protection settings (restore points and their disk
+/// usage). Nothing is changed or deleted. Does nothing off Windows.
+fn open_system_protection(): Result<(), String> {
+    if target.os == target.Os.Windows {
+        let mut cmd = process.Command.new("SystemPropertiesProtection.exe")
+        match cmd.spawn() {
+            Result.Ok(_) => Result.Ok(()),
+            Result.Err(e) => Result.Err("{io_text(&e)}"),
+        }
+    } else {
+        Result.Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unix implementation
+// ---------------------------------------------------------------------------
+
+priv struct Mount {
+    device: String,
+    mount: String,
+    fstype: String,
+}
+
+priv fn list_unix(): List<Drive> {
+    let mut out: List<Drive> = .new()
+    let all = mounts()
+    for m in all.iter() {
+        if is_pseudo_fstype(m.fstype) || under_pseudo_root(m.mount) || is_hidden_system_volume(m.mount) {
+            continue
+        }
+        if let Option.Some(space) = fs_space_unix(m.mount) {
+            out.push(Drive {
+                label: label_for(m.device, m.mount),
+                kind: classify(m.fstype, m.mount),
+                path: m.mount.clone(),
+                fs: m.fstype.clone(),
+                total: space.0,
+                free: space.1,
+            })
+        }
+    }
+    if out.is_empty() {
+        let root = String.from("/")
+        let space = fs_space_unix(root) orelse (0 as u64, 0 as u64)
+        out.push(Drive {
+            path: root,
+            label: String.from("Root"),
+            fs: String.new(),
+            kind: DriveKind.Fixed,
+            total: space.0,
+            free: space.1,
+        })
+    }
+    out.sort_by(|a: &Drive, b: &Drive|: Ordering {
+        let a_not_root = a.path != "/"
+        let b_not_root = b.path != "/"
+        if a_not_root != b_not_root {
+            if a_not_root {
+                Ordering.Greater
+            } else {
+                Ordering.Less
+            }
+        } else {
+            a.path.cmp(&b.path)
+        }
+    })
+    out
+}
+
+/// Portable POSIX filesystem capacity via `df -P -k <path>`.
+priv fn fs_space_unix(p: str): Option<(u64, u64)> {
+    let mut cmd = process.Command.new("df")
+    cmd.arg("-P")
+    cmd.arg("-k")
+    cmd.arg(p)
+    cmd.stdin(process.Stdio.Null)
+    cmd.stdout(process.Stdio.Piped)
+    cmd.stderr(process.Stdio.Null)
+    let output = match cmd.output() {
+        Result.Ok(o) => o,
+        Result.Err(_) => return Option.None,
+    }
+    if !output.status.success() {
+        return Option.None
+    }
+    let mut lines = output.stdout.lines()
+    let _ = lines.next()
+    let row = match lines.next() {
+        Option.Some(l) => l,
+        Option.None => return Option.None,
+    }
+    let mut parts: List<str> = .new()
+    for part in row.split_whitespace() {
+        parts.push(part)
+    }
+    if parts.len() < 4 {
+        return Option.None
+    }
+    let total_kb = match u64.parse(parts[1]) {
+        Result.Ok(v) => v,
+        Result.Err(_) => return Option.None,
+    }
+    let avail_kb = match u64.parse(parts[3]) {
+        Result.Ok(v) => v,
+        Result.Err(_) => return Option.None,
+    }
+    Option.Some((total_kb * 1024, avail_kb * 1024))
+}
+
+priv fn is_pseudo_fstype(fstype: str): bool {
+    match fstype {
+        "proc"
+            | "sysfs"
+            | "cgroup"
+            | "cgroup2"
+            | "devpts"
+            | "devtmpfs"
+            | "tmpfs"
+            | "debugfs"
+            | "tracefs"
+            | "securityfs"
+            | "configfs"
+            | "selinuxfs"
+            | "fusectl"
+            | "pstore"
+            | "bpf"
+            | "autofs"
+            | "mqueue"
+            | "hugetlbfs"
+            | "binfmt_misc"
+            | "rpc_pipefs"
+            | "nfsd"
+            | "overlay"
+            | "squashfs"
+            | "nsfs"
+            | "devfs"
+            | "procfs"
+            | "kernfs"
+            | "fdescfs"
+            | "fuse.gvfsd-fuse"
+            | "gvfsd-fuse"
+            | "fuse.portal"
+            | "portal" => true,
+        _ => false,
+    }
+}
+
+priv fn under_pseudo_root(mount: str): bool {
+    mount == "/proc"
+        || mount == "/sys"
+        || mount == "/dev"
+        || mount.starts_with("/proc/")
+        || mount.starts_with("/sys/")
+        || mount.starts_with("/dev/")
+}
+
+priv fn is_hidden_system_volume(mount: str): bool {
+    if target.os == target.Os.MacOs {
+        mount.starts_with("/System/Volumes/") && mount != "/System/Volumes/Data"
+    } else {
+        false
+    }
+}
+
+priv fn classify(fstype: str, mount: str): DriveKind {
+    match fstype {
+        "nfs" | "nfs4" | "smbfs" | "cifs" | "smb2" | "afpfs" | "afs" | "ceph" | "fuse.sshfs" => { DriveKind.Network }
+        "iso9660" | "udf" | "cd9660" => DriveKind.Optical,
+        "tmpfs" | "ramfs" => DriveKind.Ram,
+        _ => {
+            if mount.starts_with("/Volumes/")
+                || mount.starts_with("/media/")
+                || mount.starts_with("/run/media/")
+                || mount.starts_with("/mnt/") {
+                DriveKind.Removable
+            } else {
+                DriveKind.Fixed
+            }
+        }
+    }
+}
+
+priv fn label_for(device: str, mount: str): String {
+    if mount == "/" {
+        return String.from("Root")
+    }
+    if let Option.Some(name) = path.Path.new(mount).file_name() {
+        if !name.is_empty() {
+            return name
+        }
+    }
+    let mut last = device
+    for part in device.split("/") {
+        last = part
+    }
+    last.to_string()
+}
+
+priv fn mounts(): List<Mount> {
+    if target.os == target.Os.Linux {
+        let text = match io.read_to_string("/proc/mounts") {
+            Result.Ok(t) => t,
+            Result.Err(_) => io.read_to_string("/etc/mtab") orelse String.new(),
+        }
+        let mut out: List<Mount> = .new()
+        for line in text.lines() {
+            if let Option.Some(m) = parse_mounts_line(line) {
+                let mut seen = false
+                for e in out.iter() {
+                    if e.mount == m.mount {
+                        seen = true
+                        break
+                    }
+                }
+                if !seen {
+                    out.push(m)
+                }
+            }
+        }
+        out
+    } else if target.os == target.Os.MacOs {
+        let mut out: List<Mount> = .new()
+        let mut cmd = process.Command.new("mount")
+        if let Result.Ok(o) = cmd.output() {
+            if o.status.success() {
+                for line in o.stdout.lines() {
+                    // Format: `<device> on <mount> (<fstype>, ...)`
+                    let mut parts = line.split(" on ")
+                    let dev = match parts.next() {
+                        Option.Some(d) => d.trim(),
+                        Option.None => continue,
+                    }
+                    let rest = match parts.next() {
+                        Option.Some(r) => r,
+                        Option.None => continue,
+                    }
+                    if let Option.Some(paren) = rest.find_str(" (") {
+                        let mnt = rest[0..paren].trim()
+                        let after = rest[(paren + 2)..rest.len()]
+                        let fstype = match after.split(",").next() {
+                            Option.Some(t) => t.trim(),
+                            Option.None => "",
+                        }
+                        let mut seen = false
+                        for e in out.iter() {
+                            if e.mount == mnt {
+                                seen = true
+                                break
+                            }
+                        }
+                        if !seen {
+                            out.push(Mount {
+                                device: dev.to_string(),
+                                mount: mnt.to_string(),
+                                fstype: fstype.to_string(),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        out
+    } else {
+        let mut out: List<Mount> = .new()
+        out.push(Mount {
+            device: String.new(),
+            mount: String.from("/"),
+            fstype: String.new(),
+        })
+        out
+    }
+}
+
+priv fn parse_mounts_line(line: str): Option<Mount> {
+    let mut parts = line.split_whitespace()
+    let device = match parts.next() {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    let mount = match parts.next() {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    let fstype = match parts.next() {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    Option.Some(Mount {
+        device: unescape_mnt(device),
+        mount: unescape_mnt(mount),
+        fstype: fstype.to_string(),
+    })
+}
+
+/// Decode the octal escapes `/proc/mounts` uses (`\040` space, `\012`
+/// newline, `\134` backslash, `\011` tab).
+priv fn unescape_mnt(s: str): String {
+    let bytes = s.as_bytes()
+    let mut out = String.with_capacity(s.len())
+    let mut i: usize = 0
+    while i < bytes.len() {
+        if bytes[i] == 92 && i + 3 < bytes.len() {
+            let d1 = bytes[i + 1]
+            let d2 = bytes[i + 2]
+            let d3 = bytes[i + 3]
+            if d1 >= 48 && d1 <= 55 && d2 >= 48 && d2 <= 55 && d3 >= 48 && d3 <= 55 {
+                let code = ((d1 - 48) as u32) * 64 + ((d2 - 48) as u32) * 8 + ((d3 - 48) as u32)
+                if let Option.Some(ch) = code.to_char() {
+                    out.push(ch)
+                    i = i + 4
+                    continue
+                }
+            }
+            out.push('\\')
+            i = i + 1
+        } else {
+            let rest = s[i..s.len()]
+            if let Option.Some(ch) = rest.chars().next() {
+                out.push(ch)
+                i = i + ch.len_utf8()
+            } else {
+                break
+            }
+        }
+    }
+    out
+}
+
+test "drive_letters_are_only_bare_roots" {
+    assert_eq(drive_letter(r#"C:\"#), Option.Some('C'))?
+    assert_eq(drive_letter("d:"), Option.Some('D'))?
+    assert_eq(drive_letter(r#"C:\Users"#), Option.None)?
+    assert_eq(drive_letter("/"), Option.None)?
+    assert_eq(drive_letter(r#"1:\"#), Option.None)?
+    assert_eq(drive_letter("C:'; rm"), Option.None)?
+}
+
+test "shadow_output_takes_the_last_number" {
+    assert_eq(parse_shadow_output("12345\r\n"), Option.Some(12345 as u64))?
+    assert_eq(parse_shadow_output("warning\n\n 42 \n\n"), Option.Some(42 as u64))?
+    assert_eq(parse_shadow_output(""), Option.None)?
+    assert_eq(parse_shadow_output("Access denied"), Option.None)?
+}
+
+test "shadow_storage_needs_a_drive_root" {
+    let tmp = env.get("TEMP") orelse String.from("/tmp")
+    assert_eq(shadow_storage_bytes(tmp), Option.None)?
+}
+
+test "ntfs_metadata_is_only_measured_at_a_volume_root" {
+    let tmp = env.get("TEMP") orelse String.from("/tmp")
+    assert_eq(ntfs_metadata_bytes(tmp), 0 as u64)?
+    assert_eq(ntfs_metadata_bytes("relative"), 0 as u64)?
+}
+
+test "ntfs_metadata_of_the_system_drive_includes_the_mft" {
+    if target.os == target.Os.Windows {
+        if let Option.Some(drive) = env.get("SystemDrive") {
+            let root = "{drive}\\"
+            let drives = list()
+            let mut is_ntfs = false
+            for d in drives.iter() {
+                if d.path == root && slice.bytes_eq_ignore_ascii_case(d.fs.as_bytes(), "NTFS".as_bytes()) {
+                    is_ntfs = true
+                    break
+                }
+            }
+            if is_ntfs {
+                assert(ntfs_metadata_bytes(root) > 0)?
+            }
+        }
+    }
+}
+
+test "list_never_returns_blank_paths" {
+    for d in list().iter() {
+        assert(!d.path.is_empty())?
+    }
+}
+
+test "list_finds_at_least_the_root" {
+    if target.os != target.Os.Windows {
+        let drives = list()
+        assert(!drives.is_empty())?
+        assert_eq(drives[0].path, String.from("/"))?
+    }
+}
+
+test "pseudo_filesystems_are_skipped" {
+    if target.os != target.Os.Windows {
+        let skip: [str; 15] = [
+            "proc",
+            "sysfs",
+            "cgroup",
+            "cgroup2",
+            "devpts",
+            "devtmpfs",
+            "tmpfs",
+            "debugfs",
+            "tracefs",
+            "securityfs",
+            "autofs",
+            "overlay",
+            "squashfs",
+            "nsfs",
+            "devfs",
+        ]
+        for fs_name in skip.iter() {
+            assert(is_pseudo_fstype(fs_name))?
+        }
+        let keep: [str; 9] = ["ext4", "xfs", "btrfs", "apfs", "hfs", "ntfs", "vfat", "zfs", "nfs"]
+        for fs_name in keep.iter() {
+            assert(!is_pseudo_fstype(fs_name))?
+        }
+        assert(under_pseudo_root("/proc/bus"))?
+        assert(under_pseudo_root("/sys"))?
+        assert(!under_pseudo_root("/"))?
+        assert(!under_pseudo_root("/mnt/data"))?
+    }
+}
+
+test "kinds_cover_network_optical_and_removable" {
+    if target.os != target.Os.Windows {
+        assert_eq(classify("nfs", "/mnt/nas"), DriveKind.Network)?
+        assert_eq(classify("cifs", "/mnt/share"), DriveKind.Network)?
+        assert_eq(classify("iso9660", "/media/cd"), DriveKind.Optical)?
+        assert_eq(classify("udf", "/media/dvd"), DriveKind.Optical)?
+        assert_eq(classify("vfat", "/media/usb"), DriveKind.Removable)?
+        assert_eq(classify("exfat", "/run/media/user/disk"), DriveKind.Removable)?
+        assert_eq(classify("ext4", "/"), DriveKind.Fixed)?
+        assert_eq(classify("apfs", "/"), DriveKind.Fixed)?
+        assert_eq(label_for("/dev/sda1", "/"), String.from("Root"))?
+        assert_eq(label_for("/dev/sdb1", "/mnt/data"), String.from("data"))?
+    }
+}
+
+test "mounts_lines_parse_with_octal_escapes" {
+    if target.os == target.Os.Linux {
+        let m = parse_mounts_line("/dev/sda1 / ext4 rw,relatime 0 1").unwrap()
+        assert_eq(m.device, String.from("/dev/sda1"))?
+        assert_eq(m.mount, String.from("/"))?
+        assert_eq(m.fstype, String.from("ext4"))?
+        let m2 = parse_mounts_line(r#"/dev/sdb1 /media/user/My\040Disk exfat rw,nosuid 0 0"#).unwrap()
+        assert_eq(m2.mount, String.from("/media/user/My Disk"))?
+        assert(parse_mounts_line("garbage").is_none())?
+        assert(parse_mounts_line("").is_none())?
+        assert_eq(unescape_mnt(r#"a\134b\011c\012"#), String.from("a\\b\tc\n"))?
+    }
+}

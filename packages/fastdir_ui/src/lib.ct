@@ -1,0 +1,297 @@
+/// The FastDir window: `run` opens it, the modules below hold its panels and dialogs.
+
+use ops
+
+use actions
+use app
+use basket
+use cleanup_tab
+use colors
+use compare
+use compress_dialog
+use context_menu
+use duplicates_tab
+use dwrite
+use export_dialog
+use fields
+use filters
+use grip
+use history_dialog
+use home
+use icon
+use kit
+use lists
+use map_panel
+use native
+use overlay
+use paint
+use saved_scan
+use scroll
+use select
+use settings_dialog
+use status
+use toolbar
+use update_dialog
+use view
+use voice
+
+priv use std.channel.{Channel, TryRecv}
+priv use std.env
+priv use std.process
+
+priv use fastdir_core.integration
+priv use fastdir_core.logo
+priv use fastdir_settings.{Settings, WindowState}
+priv use radish.{
+    App,
+    DesktopAction,
+    Effect,
+    Element,
+    Poll,
+    RenderMode,
+    RunOptions,
+    Runner,
+    Source,
+    WindowHitRegion,
+    WindowHitRole,
+}
+
+priv use app.{FastDir, Msg, TITLE_BAR_H, WindowAsk, act}
+priv use toolbar.CONTROL_W
+
+FastDir : App<Msg> {
+    fn view(&self): Element<Msg> {
+        self.window_view()
+    }
+
+    fn update_effect(&mut self, message: Msg): Effect<Msg> {
+        self.handle(message)
+    }
+}
+
+/// Default and smallest window size, in layout units.
+priv const DEFAULT_SIZE: (f64, f64) = (1440.0, 920.0)
+priv const MIN_SIZE: (f64, f64) = (900.0, 600.0)
+
+/// Width of the invisible resize border.
+priv const RESIZE_EDGE: i32 = 6
+
+/// Folders that later copies of FastDir were started with.
+struct Handover {
+    from: Channel<Option<String>>,
+}
+
+Handover : Source<Msg> {
+    fn poll(&mut self): Poll<Msg> {
+        match self.from.try_recv() {
+            TryRecv.Value(Option.Some(folder)) => { Poll.Ready(act(|app: &mut FastDir| app.open_path_arg(folder))) }
+            // Started without a folder: nothing to open.
+            TryRecv.Value(Option.None) => Poll.Ready(Msg.Noop),
+            TryRecv.Empty => Poll.Pending,
+            TryRecv.Closed => Poll.Closed,
+        }
+    }
+
+    fn poll_every_ms(&self): u64 {
+        250
+    }
+}
+
+/// Open the FastDir window and run it until it is closed.
+fn run() {
+    voice.use_own_library()
+    let settings = Settings.load()
+    let initial = cli_open_path()
+    let mut later: Option<Channel<Option<String>>> = Option.None
+    if settings.integration.single_instance {
+        match integration.try_claim(integration.SINGLE_INSTANCE_PORT) {
+            integration.Claim.Primary(listener) => {
+                let requests = Channel<Option<String>>.unbounded()
+                let _ = integration.serve_requests(listener, requests.clone())
+                later = Option.Some(requests)
+            }
+            integration.Claim.Unavailable => {
+                // Another FastDir owns the port: hand it the folder and get out of the way. If a
+                // stranger holds the port, start normally.
+                let given = initial.clone() orelse String.new()
+                let target: Option<str> = if given.is_empty() { Option.None } else { Option.Some(given.as_str()) }
+                if integration.forward_open_request(integration.SINGLE_INSTANCE_PORT, target).is_ok() {
+                    return
+                }
+            }
+        }
+    }
+    if let Result.Err(e) = open_window(settings, initial, later) {
+        eprintln("FastDir: {e}")
+        process.exit(1)
+    }
+}
+
+priv fn open_window(settings: Settings, initial: Option<String>, later: Option<Channel<Option<String>>>): Result<()> {
+    let saved = settings.window.filter(|w: &WindowState| usable(w))
+    let (width, height) = match saved {
+        Option.Some(w) => (w.width as f64, w.height as f64),
+        Option.None => DEFAULT_SIZE,
+    }
+    let mut model = FastDir.new(settings, true)
+    model.window_changed(width, height, 1.0, false)
+    model.sync_integration()
+    let mut runner = RunOptions<FastDir, Msg>
+        .new("FastDir")
+        .logical_size(width as i32, height as i32)
+        .decorations(false)
+        .render_mode(RenderMode.Auto)
+        .open(model)?
+    let scale = runner.desktop().metrics()?.scale
+    place(&runner, saved, width, height, scale)
+    let _ = runner.desktop().set_minimum_size((MIN_SIZE.0 * scale) as i32, (MIN_SIZE.1 * scale) as i32)
+    if !native.use_program_icon("FastDir") {
+        let _ = runner.desktop().set_icon(64, logo.pixels(64).as_slice())
+    }
+    runner.on_service(|action: DesktopAction|: Option<Msg> {
+        match action {
+            DesktopAction.Files(paths) => Option.Some(act(|app: &mut FastDir| app.open_dropped(&paths))),
+            _ => Option.None,
+        }
+    })
+    runner.program.send(act(|app: &mut FastDir| app.start(initial.clone())))
+    if let Option.Some(from) = later {
+        runner.program.submit(Effect<Msg>.stream("handover", Handover { from }))
+    }
+    event_loop(&mut runner)
+}
+
+/// Pump the window until it closes, keeping the model and the frame in step.
+priv fn event_loop(runner: &mut Runner<FastDir, Msg>): Result<()> {
+    let mut frame: Option<(i32, i32, bool)> = Option.None
+    let mut title = "FastDir".to_string()
+    let mut last = Option<WindowState>.None
+    loop {
+        let m = runner.desktop().metrics()?
+        if m.width > 0 && m.height > 0 {
+            let s = m.state
+            last = Option.Some(WindowState {
+                x: (s.x as f64 / m.scale) as f32,
+                y: (s.y as f64 / m.scale) as f32,
+                // Radish gives the size in layout units already.
+                width: s.width as f32,
+                height: s.height as f32,
+                maximized: s.maximized,
+            })
+            let stamp = (m.width, m.height, s.maximized)
+            if frame != Option.Some(stamp) {
+                frame = Option.Some(stamp)
+                let _ = runner
+                    .desktop()
+                    .set_hit_regions(frame_regions(m.width, m.height, m.scale, s.maximized).as_slice())
+            }
+            let (w, h) = (m.logical_width(), m.logical_height())
+            let now = &runner.program.model
+            let old = (now.width, now.height, now.ui.dpi, now.maximized)
+            if old != (w, h, m.scale, s.maximized) {
+                let (scale, maximized) = (m.scale, s.maximized)
+                runner.program.send(act(|app: &mut FastDir| app.window_changed(w, h, scale, maximized)))
+            }
+        }
+        let dark = runner.theme().is_dark
+        if dark != runner.program.model.system_dark {
+            runner.program.send(act(|app: &mut FastDir| app.system_theme_changed(dark)))
+        }
+        if !runner.step()? {
+            break
+        }
+        if let Option.Some(ms) = runner.program.model.ui.take_wake() {
+            runner.program.submit(Effect<Msg>.debounce("wake", ms, Msg.Noop))
+        }
+        if runner.program.model.title != title {
+            title = runner.program.model.title.clone()
+            let _ = runner.desktop().set_title(title)
+        }
+        let ask = runner.program.model.window_ask
+        runner.program.model.window_ask = WindowAsk.None
+        match ask {
+            WindowAsk.None => {}
+            WindowAsk.Minimize => {
+                let _ = runner.desktop().minimize()
+            }
+            WindowAsk.ToggleMaximize => {
+                let _ = if m.state.maximized { runner.desktop().restore_normal() } else { runner.desktop().maximize() }
+            }
+            WindowAsk.Close => runner.request_close(),
+        }
+    }
+    if let Option.Some(state) = last {
+        runner.program.model.remember_window(state)
+    }
+    Result.Ok(())
+}
+
+/// Saved geometry that still makes a usable window.
+priv fn usable(w: &WindowState): bool {
+    let mut fine = w.width >= MIN_SIZE.0 as f32 && w.height >= MIN_SIZE.1 as f32
+    for v in [w.x, w.y, w.width, w.height] {
+        fine = fine && v.is_finite() && v.abs() < 32000.0
+    }
+    fine
+}
+
+/// Put the window where it was, or in the middle of the screen when that place is gone.
+priv fn place(runner: &Runner<FastDir, Msg>, saved: Option<WindowState>, width: f64, height: f64, scale: f64) {
+    let (w, h) = ((width * scale).round() as i32, (height * scale).round() as i32)
+    let host = runner.desktop()
+    if let Option.Some(s) = saved {
+        let (x, y) = ((s.x as f64 * scale).round() as i32, (s.y as f64 * scale).round() as i32)
+        if native.on_screen(x, y, w, h) {
+            let _ = host.set_position(x, y)
+            if s.maximized {
+                let _ = host.maximize()
+            }
+            return
+        }
+    }
+    if let Option.Some((x, y)) = native.centered(w, h) {
+        let _ = host.set_position(x, y)
+    }
+}
+
+/// The parts of the borderless window that move and resize it.
+priv fn frame_regions(width: i32, height: i32, scale: f64, maximized: bool): List<WindowHitRegion> {
+    let mut hits = List<WindowHitRegion>.new()
+    let mut add = |x: i32, y: i32, w: i32, h: i32, role: WindowHitRole| {
+        hits.push(WindowHitRegion { x, y, width: w, height: h, role })
+    }
+    let bar = (TITLE_BAR_H * scale).round() as i32
+    let controls = (3.0 * CONTROL_W * scale).round() as i32
+    if !maximized {
+        let e = (RESIZE_EDGE as f64 * scale).round() as i32
+        let (r, b) = (width - e, height - e)
+        add(0, 0, e, e, WindowHitRole.ResizeNW)
+        add(r, 0, e, e, WindowHitRole.ResizeNE)
+        add(0, b, e, e, WindowHitRole.ResizeSW)
+        add(r, b, e, e, WindowHitRole.ResizeSE)
+        add(e, 0, r - e, e, WindowHitRole.ResizeN)
+        add(e, b, r - e, e, WindowHitRole.ResizeS)
+        add(0, e, e, b - e, WindowHitRole.ResizeW)
+        add(r, e, e, b - e, WindowHitRole.ResizeE)
+    }
+    add(0, 0, (width - controls).max(0), bar, WindowHitRole.Drag)
+    hits
+}
+
+/// `fastdir <path>`: a folder to scan or a saved `.json` / `.fdscan` scan to open.
+priv fn cli_open_path(): Option<String> {
+    let args = env.args()
+    if args.len() < 2 {
+        return Option.None
+    }
+    let given = args[1].trim()
+    let mut target = given.replace("\"", "")
+    if target.ends_with(":") {
+        target.push('\\')
+    }
+    if saved_scan.classify_open_path(target).is_some() {
+        Option.Some(target)
+    } else {
+        Option.None
+    }
+}

@@ -1,0 +1,934 @@
+/// File-type categories: a coarse grouping of extensions (video, images,
+/// archives, ...) for the extension panel and the treemap.
+///
+/// Every extension maps to exactly one category. The built-in table is
+/// deliberately static and case-insensitive; users can move or add extensions
+/// in `config.toml` (`[categories] video = ["mp4", "m4v"]`), which
+/// `CategoryMap.with_overrides` applies on top of the defaults. Extensions
+/// the table does not know fall into `FileCategory.Other`.
+
+/// A coarse file-type group. The order is also the order used by totals and
+/// the treemap's category palette.
+enum FileCategory : Copy, Clone, Eq, Ord, Hash, Debug {
+    Video,
+    Images,
+    Audio,
+    Archives,
+    Documents,
+    Code,
+    Executables,
+    DiskImages,
+    System,
+    Other,
+}
+
+/// Every category, in display order.
+const ALL_CATEGORIES: [FileCategory; 10] = [
+    FileCategory.Video,
+    FileCategory.Images,
+    FileCategory.Audio,
+    FileCategory.Archives,
+    FileCategory.Documents,
+    FileCategory.Code,
+    FileCategory.Executables,
+    FileCategory.DiskImages,
+    FileCategory.System,
+    FileCategory.Other,
+]
+
+/// Number of categories.
+const CATEGORY_COUNT: usize = 10
+
+const VIDEO: [str; 22] = [
+    "mp4",
+    "m4v",
+    "mkv",
+    "avi",
+    "mov",
+    "wmv",
+    "flv",
+    "webm",
+    "mpg",
+    "mpeg",
+    "m2ts",
+    "mts",
+    "vob",
+    "ogv",
+    "3gp",
+    "3g2",
+    "rm",
+    "rmvb",
+    "asf",
+    "divx",
+    "f4v",
+    "mxf",
+]
+
+const IMAGES: [str; 26] = [
+    "jpg",
+    "jpeg",
+    "jpe",
+    "png",
+    "gif",
+    "bmp",
+    "tif",
+    "tiff",
+    "webp",
+    "svg",
+    "ico",
+    "heic",
+    "heif",
+    "avif",
+    "raw",
+    "cr2",
+    "cr3",
+    "nef",
+    "arw",
+    "dng",
+    "orf",
+    "rw2",
+    "psd",
+    "ai",
+    "eps",
+    "xcf",
+]
+
+const AUDIO: [str; 19] = [
+    "mp3",
+    "wav",
+    "flac",
+    "aac",
+    "ogg",
+    "oga",
+    "m4a",
+    "wma",
+    "opus",
+    "aiff",
+    "aif",
+    "alac",
+    "ape",
+    "mid",
+    "midi",
+    "amr",
+    "mka",
+    "dsf",
+    "dff",
+]
+
+const ARCHIVES: [str; 22] = [
+    "zip",
+    "rar",
+    "7z",
+    "tar",
+    "gz",
+    "bz2",
+    "xz",
+    "zst",
+    "tgz",
+    "tbz2",
+    "txz",
+    "lz",
+    "lzma",
+    "z",
+    "jar",
+    "war",
+    "ear",
+    "cpio",
+    "arj",
+    "lha",
+    "lzh",
+    "cab",
+]
+
+const DOCUMENTS: [str; 38] = [
+    "pdf",
+    "doc",
+    "docx",
+    "docm",
+    "dot",
+    "dotx",
+    "xls",
+    "xlsx",
+    "xlsm",
+    "xlt",
+    "xltx",
+    "ppt",
+    "pptx",
+    "pptm",
+    "pot",
+    "potx",
+    "odt",
+    "ods",
+    "odp",
+    "odg",
+    "rtf",
+    "txt",
+    "text",
+    "md",
+    "markdown",
+    "csv",
+    "tsv",
+    "epub",
+    "mobi",
+    "azw",
+    "azw3",
+    "fb2",
+    "djvu",
+    "pages",
+    "numbers",
+    "key",
+    "tex",
+    "log",
+]
+
+const CODE: [str; 76] = [
+    "rs",
+    "c",
+    "h",
+    "cc",
+    "cpp",
+    "cxx",
+    "hpp",
+    "hxx",
+    "hh",
+    "m",
+    "mm",
+    "java",
+    "kt",
+    "kts",
+    "py",
+    "pyw",
+    "js",
+    "jsx",
+    "mjs",
+    "cjs",
+    "ts",
+    "tsx",
+    "go",
+    "rb",
+    "php",
+    "cs",
+    "swift",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "ps1",
+    "psm1",
+    "bat",
+    "cmd",
+    "html",
+    "htm",
+    "xhtml",
+    "css",
+    "scss",
+    "sass",
+    "less",
+    "json",
+    "jsonc",
+    "xml",
+    "yaml",
+    "yml",
+    "toml",
+    "ini",
+    "cfg",
+    "conf",
+    "sql",
+    "vue",
+    "svelte",
+    "dart",
+    "lua",
+    "r",
+    "pl",
+    "pm",
+    "asm",
+    "s",
+    "vb",
+    "fs",
+    "fsx",
+    "hs",
+    "ex",
+    "exs",
+    "erl",
+    "clj",
+    "cljs",
+    "scala",
+    "gradle",
+    "cmake",
+    "mk",
+    "dockerfile",
+    "proto",
+]
+
+const EXECUTABLES: [str; 27] = [
+    "exe",
+    "dll",
+    "msi",
+    "msix",
+    "msixbundle",
+    "appx",
+    "appxbundle",
+    "com",
+    "scr",
+    "pif",
+    "apk",
+    "aab",
+    "ipa",
+    "deb",
+    "rpm",
+    "appimage",
+    "bin",
+    "run",
+    "so",
+    "dylib",
+    "o",
+    "obj",
+    "lib",
+    "sys",
+    "ocx",
+    "cpl",
+    "tlb",
+]
+
+const DISK_IMAGES: [str; 20] = [
+    "iso",
+    "img",
+    "vhd",
+    "vhdx",
+    "vmdk",
+    "vdi",
+    "qcow",
+    "qcow2",
+    "dmg",
+    "cue",
+    "nrg",
+    "toast",
+    "mdf",
+    "mds",
+    "ccd",
+    "sub",
+    "bwt",
+    "b5t",
+    "b6t",
+    "udf",
+]
+
+const SYSTEM: [str; 23] = [
+    "drv",
+    "inf",
+    "cat",
+    "mui",
+    "manifest",
+    "etl",
+    "dmp",
+    "pdb",
+    "swp",
+    "tmp",
+    "bak",
+    "dat",
+    "cache",
+    "lock",
+    "reg",
+    "lnk",
+    "url",
+    "desktop",
+    "theme",
+    "pol",
+    "evtx",
+    "pf",
+    "job",
+]
+
+const EMPTY_EXTS: [str; 0] = []
+
+FileCategory {
+    /// Every category, in display order.
+    fn all(): [FileCategory; 10] {
+        ALL_CATEGORIES
+    }
+
+    /// Number of categories.
+    fn count(): usize {
+        CATEGORY_COUNT
+    }
+
+    /// Stable id used in `config.toml` and the locale string table.
+    fn id(self): str {
+        match self {
+            FileCategory.Video => "video",
+            FileCategory.Images => "images",
+            FileCategory.Audio => "audio",
+            FileCategory.Archives => "archives",
+            FileCategory.Documents => "documents",
+            FileCategory.Code => "code",
+            FileCategory.Executables => "executables",
+            FileCategory.DiskImages => "disk_images",
+            FileCategory.System => "system",
+            FileCategory.Other => "other",
+        }
+    }
+
+    /// Parse a `config.toml` category name (case-insensitive; `disk-images`
+    /// and `diskimages` are accepted too).
+    fn from_id(raw: str): Option<FileCategory> {
+        let lower = raw.trim().to_ascii_lowercase().replace(" ", "_").replace("-", "_")
+        let canonical = match lower.as_str() {
+            "video" | "videos" => "video",
+            "image" | "images" | "pictures" => "images",
+            "audio" | "sound" => "audio",
+            "archive" | "archives" => "archives",
+            "document" | "documents" | "docs" => "documents",
+            "code" | "source" => "code",
+            "executable" | "executables" | "installers" => "executables",
+            "disk_image" | "disk_images" | "diskimages" | "images_disk" => "disk_images",
+            "system" => "system",
+            "other" | "misc" => "other",
+            _ => return Option.None,
+        }
+        for c in ALL_CATEGORIES.iter() {
+            if c.id() == canonical {
+                return Option.Some(c)
+            }
+        }
+        Option.None
+    }
+
+    /// Index into `ALL_CATEGORIES` / a category total array.
+    fn index(self): usize {
+        match self {
+            FileCategory.Video => 0,
+            FileCategory.Images => 1,
+            FileCategory.Audio => 2,
+            FileCategory.Archives => 3,
+            FileCategory.Documents => 4,
+            FileCategory.Code => 5,
+            FileCategory.Executables => 6,
+            FileCategory.DiskImages => 7,
+            FileCategory.System => 8,
+            FileCategory.Other => 9,
+        }
+    }
+
+    /// Built-in extensions for this category, without the leading dot.
+    /// `FileCategory.Other` has no built-in entries.
+    fn builtin_extensions(self): List<String> {
+        let mut out = List<String>.new()
+        match self {
+            FileCategory.Video => {
+                for s in VIDEO.iter() {
+                    out.push(s.to_string())
+                }
+            }
+            FileCategory.Images => {
+                for s in IMAGES.iter() {
+                    out.push(s.to_string())
+                }
+            }
+            FileCategory.Audio => {
+                for s in AUDIO.iter() {
+                    out.push(s.to_string())
+                }
+            }
+            FileCategory.Archives => {
+                for s in ARCHIVES.iter() {
+                    out.push(s.to_string())
+                }
+            }
+            FileCategory.Documents => {
+                for s in DOCUMENTS.iter() {
+                    out.push(s.to_string())
+                }
+            }
+            FileCategory.Code => {
+                for s in CODE.iter() {
+                    out.push(s.to_string())
+                }
+            }
+            FileCategory.Executables => {
+                for s in EXECUTABLES.iter() {
+                    out.push(s.to_string())
+                }
+            }
+            FileCategory.DiskImages => {
+                for s in DISK_IMAGES.iter() {
+                    out.push(s.to_string())
+                }
+            }
+            FileCategory.System => {
+                for s in SYSTEM.iter() {
+                    out.push(s.to_string())
+                }
+            }
+            FileCategory.Other => {}
+        }
+        out
+    }
+}
+
+priv fn trim_leading_dots(ext: str): str {
+    let trimmed = ext.trim()
+    let bs = trimmed.bytes()
+    let mut start: usize = 0
+    while start < bs.len() && bs[start] == 46 {
+        start += 1
+    }
+    trimmed[start..trimmed.len()]
+}
+
+priv fn has_ascii_upper(s: str): bool {
+    for b in s.bytes() {
+        if b >= 65 && b <= 90 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn match_builtin_lower(ext: str): FileCategory {
+    match ext {
+        "mp4"
+            | "m4v"
+            | "mkv"
+            | "avi"
+            | "mov"
+            | "wmv"
+            | "flv"
+            | "webm"
+            | "mpg"
+            | "mpeg"
+            | "m2ts"
+            | "mts"
+            | "vob"
+            | "ogv"
+            | "3gp"
+            | "3g2"
+            | "rm"
+            | "rmvb"
+            | "asf"
+            | "divx"
+            | "f4v"
+            | "mxf" => FileCategory.Video,
+        "jpg"
+            | "jpeg"
+            | "jpe"
+            | "png"
+            | "gif"
+            | "bmp"
+            | "tif"
+            | "tiff"
+            | "webp"
+            | "svg"
+            | "ico"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "raw"
+            | "cr2"
+            | "cr3"
+            | "nef"
+            | "arw"
+            | "dng"
+            | "orf"
+            | "rw2"
+            | "psd"
+            | "ai"
+            | "eps"
+            | "xcf" => FileCategory.Images,
+        "mp3"
+            | "wav"
+            | "flac"
+            | "aac"
+            | "ogg"
+            | "oga"
+            | "m4a"
+            | "wma"
+            | "opus"
+            | "aiff"
+            | "aif"
+            | "alac"
+            | "ape"
+            | "mid"
+            | "midi"
+            | "amr"
+            | "mka"
+            | "dsf"
+            | "dff" => { FileCategory.Audio }
+        "zip"
+            | "rar"
+            | "7z"
+            | "tar"
+            | "gz"
+            | "bz2"
+            | "xz"
+            | "zst"
+            | "tgz"
+            | "tbz2"
+            | "txz"
+            | "lz"
+            | "lzma"
+            | "z"
+            | "jar"
+            | "war"
+            | "ear"
+            | "cpio"
+            | "arj"
+            | "lha"
+            | "lzh"
+            | "cab" => { FileCategory.Archives }
+        "pdf"
+            | "doc"
+            | "docx"
+            | "docm"
+            | "dot"
+            | "dotx"
+            | "xls"
+            | "xlsx"
+            | "xlsm"
+            | "xlt"
+            | "xltx"
+            | "ppt"
+            | "pptx"
+            | "pptm"
+            | "pot"
+            | "potx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "odg"
+            | "rtf"
+            | "txt"
+            | "text"
+            | "md"
+            | "markdown"
+            | "csv"
+            | "tsv"
+            | "epub"
+            | "mobi"
+            | "azw"
+            | "azw3"
+            | "fb2"
+            | "djvu"
+            | "pages"
+            | "numbers"
+            | "key"
+            | "tex"
+            | "log" => { FileCategory.Documents }
+        "rs"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "hpp"
+            | "hxx"
+            | "hh"
+            | "m"
+            | "mm"
+            | "java"
+            | "kt"
+            | "kts"
+            | "py"
+            | "pyw"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "go"
+            | "rb"
+            | "php"
+            | "cs"
+            | "swift"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "ps1"
+            | "psm1"
+            | "bat"
+            | "cmd"
+            | "html"
+            | "htm"
+            | "xhtml"
+            | "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "json"
+            | "jsonc"
+            | "xml"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "sql"
+            | "vue"
+            | "svelte"
+            | "dart"
+            | "lua"
+            | "r"
+            | "pl"
+            | "pm"
+            | "asm"
+            | "s"
+            | "vb"
+            | "fs"
+            | "fsx"
+            | "hs"
+            | "ex"
+            | "exs"
+            | "erl"
+            | "clj"
+            | "cljs"
+            | "scala"
+            | "gradle"
+            | "cmake"
+            | "mk"
+            | "dockerfile"
+            | "proto" => FileCategory.Code,
+        "exe"
+            | "dll"
+            | "msi"
+            | "msix"
+            | "msixbundle"
+            | "appx"
+            | "appxbundle"
+            | "com"
+            | "scr"
+            | "pif"
+            | "apk"
+            | "aab"
+            | "ipa"
+            | "deb"
+            | "rpm"
+            | "appimage"
+            | "bin"
+            | "run"
+            | "so"
+            | "dylib"
+            | "o"
+            | "obj"
+            | "lib"
+            | "sys"
+            | "ocx"
+            | "cpl"
+            | "tlb" => { FileCategory.Executables }
+        "iso"
+            | "img"
+            | "vhd"
+            | "vhdx"
+            | "vmdk"
+            | "vdi"
+            | "qcow"
+            | "qcow2"
+            | "dmg"
+            | "cue"
+            | "nrg"
+            | "toast"
+            | "mdf"
+            | "mds"
+            | "ccd"
+            | "sub"
+            | "bwt"
+            | "b5t"
+            | "b6t"
+            | "udf" => { FileCategory.DiskImages }
+        "drv"
+            | "inf"
+            | "cat"
+            | "mui"
+            | "manifest"
+            | "etl"
+            | "dmp"
+            | "pdb"
+            | "swp"
+            | "tmp"
+            | "bak"
+            | "dat"
+            | "cache"
+            | "lock"
+            | "reg"
+            | "lnk"
+            | "url"
+            | "desktop"
+            | "theme"
+            | "pol"
+            | "evtx"
+            | "pf"
+            | "job" => FileCategory.System,
+        _ => FileCategory.Other,
+    }
+}
+
+/// The built-in category for one extension (with or without a leading dot).
+/// Unknown extensions, and the empty string, are `FileCategory.Other`.
+fn builtin_category(ext: str): FileCategory {
+    let trimmed = trim_leading_dots(ext)
+    if has_ascii_upper(trimmed) {
+        let lower = trimmed.to_ascii_lowercase()
+        match_builtin_lower(lower)
+    } else {
+        match_builtin_lower(trimmed)
+    }
+}
+
+/// Built-in categories plus the user's `[categories]` overrides.
+///
+/// An override both moves an extension out of its built-in category and can
+/// introduce extensions the built-in table does not know. The last override
+/// wins if the same extension appears under two categories.
+struct CategoryMap : Clone, Debug, Default {
+    overrides: Map<String, FileCategory>,
+}
+
+CategoryMap {
+    /// The built-in table with no overrides.
+    fn new(): CategoryMap {
+        CategoryMap {
+            overrides: Map<String, FileCategory>.new(),
+        }
+    }
+
+    /// Build a map from `(category name, extensions)` pairs, as written in
+    /// `config.toml`. Unknown category names are ignored; extensions may be
+    /// written with or without the leading dot and in any case.
+    fn with_overrides(pairs: [(String, List<String>)]): CategoryMap {
+        let mut map = CategoryMap.new()
+        for pair in pairs {
+            if let Option.Some(cat) = FileCategory.from_id(pair.0) {
+                map.extend(cat, pair.1.as_slice())
+            }
+        }
+        map
+    }
+
+    /// Assign every extension in `extensions` to `category`.
+    fn extend(&mut self, category: FileCategory, extensions: [String]) {
+        for ext in extensions {
+            let trimmed = trim_leading_dots(ext)
+            if !trimmed.is_empty() {
+                let key = if has_ascii_upper(trimmed) { trimmed.to_ascii_lowercase() } else { trimmed.to_string() }
+                self.overrides.insert(key, category)
+            }
+        }
+    }
+
+    /// The category of one extension (with or without a leading dot).
+    fn category(&self, ext: str): FileCategory {
+        let trimmed = trim_leading_dots(ext)
+        if has_ascii_upper(trimmed) {
+            let lower = trimmed.to_ascii_lowercase()
+            if let Option.Some(cat) = self.overrides.get(&lower) {
+                return *cat
+            }
+            match_builtin_lower(lower)
+        } else {
+            let key = trimmed.to_string()
+            if !self.overrides.is_empty() {
+                if let Option.Some(cat) = self.overrides.get(&key) {
+                    return *cat
+                }
+            }
+            match_builtin_lower(trimmed)
+        }
+    }
+
+    /// Whether the built-in table or an override knows this extension.
+    fn is_known(&self, ext: str): bool {
+        let trimmed = trim_leading_dots(ext)
+        if has_ascii_upper(trimmed) {
+            let lower = trimmed.to_ascii_lowercase()
+            self.overrides.contains_key(&lower) || match_builtin_lower(lower) != FileCategory.Other
+        } else {
+            let key = trimmed.to_string()
+            self.overrides.contains_key(&key) || match_builtin_lower(trimmed) != FileCategory.Other
+        }
+    }
+
+    /// Every extension that maps to `category`, sorted. Built-ins whose
+    /// override moved them elsewhere are left out of their old category.
+    fn extensions(&self, category: FileCategory): List<String> {
+        let mut out = List<String>.new()
+        for ext in category.builtin_extensions().into_iter() {
+            if self.category(ext.as_str()) == category {
+                out.push(ext)
+            }
+        }
+        for (ext, cat) in self.overrides.iter() {
+            if *cat == category && !out.contains(&*ext) {
+                out.push((*ext).clone())
+            }
+        }
+        out.sort_unstable_by(|a: &String, b: &String|: Ordering { a.cmp(b) })
+        out
+    }
+}
+
+test "every_builtin_extension_has_exactly_one_category" {
+    let mut seen = Map<String, FileCategory>.new()
+    for category in ALL_CATEGORIES.iter() {
+        for ext in category.builtin_extensions().into_iter() {
+            let prev = seen.get(&ext)
+            assert(prev.is_none())?
+            assert_eq(builtin_category(ext.as_str()), category)?
+            seen.insert(ext, category)
+        }
+    }
+    assert(!seen.is_empty())?
+}
+
+test "the_builtin_match_covers_every_listed_extension" {
+    assert_eq(builtin_category("mp4"), FileCategory.Video)?
+    assert_eq(builtin_category(".MKV"), FileCategory.Video)?
+    assert_eq(builtin_category("JPG"), FileCategory.Images)?
+    assert_eq(builtin_category(".zip"), FileCategory.Archives)?
+    assert_eq(builtin_category("rs"), FileCategory.Code)?
+    assert_eq(builtin_category("exe"), FileCategory.Executables)?
+    assert_eq(builtin_category("iso"), FileCategory.DiskImages)?
+    assert_eq(builtin_category("sys"), FileCategory.Executables)?
+    assert_eq(builtin_category("etl"), FileCategory.System)?
+    assert_eq(builtin_category("nope"), FileCategory.Other)?
+    assert_eq(builtin_category(""), FileCategory.Other)?
+    assert_eq(builtin_category("."), FileCategory.Other)?
+}
+
+test "ids_round_trip_and_parse_from_config" {
+    for category in ALL_CATEGORIES.iter() {
+        assert_eq(FileCategory.from_id(category.id()), Option.Some(category))?
+    }
+    assert_eq(FileCategory.from_id("VIDEO"), Option.Some(FileCategory.Video))?
+    assert_eq(FileCategory.from_id("disk-images"), Option.Some(FileCategory.DiskImages))?
+    assert_eq(FileCategory.from_id("nope"), Option.None)?
+}
+
+test "overrides_move_and_add_extensions" {
+    let pairs = [
+        (String.from("video"), List.from([String.from("txt"), String.from(".XYZ")])),
+        (String.from("unknown"), List.from([String.from("abc")])),
+        (String.from("other"), List.from([String.new(), String.from("  ")])),
+    ]
+    let map = CategoryMap.with_overrides(pairs[0..3])
+    assert_eq(map.category("txt"), FileCategory.Video)?
+    assert_eq(map.category(".TXT"), FileCategory.Video)?
+    assert_eq(map.category("xyz"), FileCategory.Video)?
+    assert_eq(map.category(".XyZ"), FileCategory.Video)?
+    let docs = map.extensions(FileCategory.Documents)
+    let vids = map.extensions(FileCategory.Video)
+    assert(!docs.contains(&String.from("txt")))?
+    assert(vids.contains(&String.from("txt")))?
+    assert(vids.contains(&String.from("xyz")))?
+    assert_eq(map.category("abc"), FileCategory.Other)?
+    assert(map.is_known("txt"))?
+    assert(map.is_known("xyz"))?
+    assert(!map.is_known("nope"))?
+}
+
+test "unknown_extensions_are_other" {
+    let map = CategoryMap.new()
+    assert_eq(map.category("mp4"), FileCategory.Video)?
+    assert_eq(map.category("no-such-ext"), FileCategory.Other)?
+    assert(!map.is_known("no-such-ext"))?
+}

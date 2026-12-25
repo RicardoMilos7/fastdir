@@ -1,0 +1,463 @@
+/// Scan history: saving snapshots (on demand or after every scan) and the "Growth over time" dialog
+/// for a folder. The Snapshots card is part of the settings dialog.
+
+use std.fs
+use std.path
+
+use fastdir_core.export.{ExportError, ExportOptions}
+use fastdir_core.fsops
+use fastdir_core.history
+use fastdir_core.history.{FolderSize, GrowthPoint, Retention}
+use fastdir_core.model.{NodePath, Tree}
+use fastdir_locale.{io_text}
+use radish.{DisplayList, Element, Kind, Rect}
+
+use app.{FastDir, Msg, act}
+use colors.{fade, over}
+use icon.Icon
+use kit.{Look, Size, fill_space, hflex, leaf, tall, vflex}
+use overlay.Dialog
+use paint.{At, REGULAR, SEMIBOLD}
+use voice.plain
+
+/// One bar and row of the growth dialog.
+priv struct GrowthLine {
+    date: String,
+    size: String,
+    change: String,
+    grew: Option<bool>,
+    /// Share of the largest size.
+    part: f64,
+    /// The folder was in that snapshot.
+    present: bool,
+    is_now: bool,
+    /// The snapshot file, when it can be compared with the scan on screen.
+    compare: Option<String>,
+}
+
+/// What the growth dialog shows, formatted once.
+priv struct GrowthView {
+    path: String,
+    count: String,
+    summary: String,
+    most: String,
+    empty: bool,
+    dir: String,
+    lines: List<GrowthLine>,
+}
+
+FastDir {
+    /// A finished, real scan is on screen (saved scans are already on disk).
+    fn can_snapshot(&self): bool {
+        self.is_ready() && self.tree.is_some() && self.saved.is_none()
+    }
+
+    fn save_snapshot(&mut self) {
+        if self.can_snapshot() && !self.is_busy() {
+            self.write_snapshot(true, false)
+        }
+    }
+
+    /// After a completed scan, when automatic snapshots are on.
+    fn auto_snapshot(&mut self) {
+        if self.settings.snapshots.auto_save && self.saved.is_none() {
+            self.write_snapshot(false, false)
+        }
+    }
+
+    /// Save the scan as a snapshot in the background and apply retention. Manual saves show progress
+    /// and a confirmation; automatic ones only report failures. With `then_show`, the growth dialog
+    /// opens afterwards.
+    priv fn write_snapshot(&mut self, manual: bool, then_show: bool) {
+        let tree = self.tree.clone() orelse return
+        let dir = match self.settings.snapshots.effective_dir() {
+            Option.Some(d) => d,
+            Option.None => {
+                let (title, text) = (self.tr("history.err_title"), self.tr("history.no_dir"))
+                self.notify_error(title, text)
+                return
+            }
+        }
+        let retention = Retention.from_limits(self.settings.snapshots.keep_count, self.settings.snapshots.max_age_days)
+        if manual {
+            self.busy = Option.Some(self.tr("history.saving"))
+        }
+        self.work(
+            || save_and_prune(&tree, dir, &retention),
+            |app: &mut FastDir, done: Result<(String, usize), String>| {
+                if manual {
+                    app.busy = Option.None
+                }
+                match done {
+                    Result.Ok(saved) => {
+                        let (file, pruned) = saved
+                        if manual && !then_show {
+                            let mut text = app.tr_fmt("history.saved_body", [("path", file)])
+                            if pruned > 0 {
+                                text.push_str("\n")
+                                text.push_str(app.tr_fmt("history.pruned", [("n", app.count(pruned as u64))]))
+                            }
+                            let title = app.tr("history.saved_title")
+                            app.notify_success(title, text)
+                        }
+                        if then_show {
+                            app.show_growth()
+                        }
+                    }
+                    Result.Err(problem) => {
+                        let title = app.tr("history.err_title")
+                        app.notify_error(title, problem)
+                    }
+                }
+            },
+        )
+    }
+
+    /// The selected folder (or the scan root) across every saved snapshot that contains it.
+    fn show_growth(&mut self) {
+        if !self.is_ready() || self.is_busy() {
+            return
+        }
+        let tree = self.tree.clone() orelse return
+        let dir = match self.settings.snapshots.effective_dir() {
+            Option.Some(d) => d,
+            Option.None => {
+                let text = self.tr("history.no_dir")
+                self.notify_error("", text)
+                return
+            }
+        }
+        // Files have no history worth a chart, so they fall back to the root.
+        let chosen = self.selected_path() orelse NodePath.new()
+        let (target, now, root) = tree.get().read(|t: &Tree| {
+                let mut at = chosen
+                let folder = match t.get(at.as_slice()) {
+                    Option.Some(n) => n.is_dir(),
+                    Option.None => false,
+                }
+                if !folder {
+                    at = NodePath.new()
+                }
+                let target = t.fs_path(at.as_slice()) orelse t.root_path.clone()
+                let mut now: Option<FolderSize> = Option.None
+                if let Option.Some(n) = t.get(at.as_slice()) {
+                    now = Option.Some(FolderSize {
+                        size: n.size,
+                        disk_size: n.disk_size,
+                        files: n.files as u64,
+                        dirs: n.dirs as u64,
+                    })
+                }
+                (target, now, t.root_path.clone())
+            })
+        // A saved scan on screen is one of the points already; only a live scan adds a "now" bar.
+        let current = if self.saved.is_none() { now } else { Option.None }
+        self.busy = Option.Some(self.tr("history.loading"))
+        let base = path.Path.new(dir)
+        let wanted = target.clone()
+        self.work(
+            || history.growth(&base, &wanted),
+            |app: &mut FastDir, found: Result<List<GrowthPoint>, ExportError>| {
+                app.busy = Option.None
+                match found {
+                    Result.Ok(points) => app.open_growth(&target, &root, dir, points, current),
+                    Result.Err(e) => {
+                        let text = app.tr_fmt("history.read_err", [("error", "{e}")])
+                        app.notify_error("", text)
+                    }
+                }
+            },
+        )
+    }
+
+    priv fn open_growth(
+        &mut self,
+        target: &path.Path,
+        root: &path.Path,
+        dir: str,
+        points: List<GrowthPoint>,
+        current: Option<FolderSize>,
+    ) {
+        let count = points.len()
+        // When, how large, which file, comparable.
+        let mut rows = List<(i64, Option<u64>, String, bool)>.new()
+        for p in points.into_iter() {
+            let same_root = match history.relative_components(&p.snapshot.root, root) {
+                Option.Some(rest) => rest.is_empty(),
+                Option.None => false,
+            }
+            let size: Option<u64> = match p.size {
+                Option.Some(s) => Option.Some(s.size),
+                Option.None => Option.None,
+            }
+            rows.push((p.snapshot.scanned_at, size, p.snapshot.path.as_str().to_string(), same_root))
+        }
+        if let Option.Some(now) = current {
+            rows.push((history.now_unix(), Option.Some(now.size), String.new(), false))
+        }
+        let mut most: u64 = 0
+        let mut first: Option<(i64, u64)> = Option.None
+        let mut last: Option<(i64, u64)> = Option.None
+        let mut sized: usize = 0
+        for r in rows.iter() {
+            if let Option.Some(s) = r.1 {
+                most = most.max(s)
+                sized += 1
+                if first.is_none() {
+                    first = Option.Some((r.0, s))
+                }
+                last = Option.Some((r.0, s))
+            }
+        }
+        let mut summary = String.new()
+        if sized > 1 {
+            let (from, a) = first orelse (0, 0)
+            let (to, b) = last orelse (0, 0)
+            let delta = b as i64 - a as i64
+            summary = self.tr_fmt("history.summary", [
+                ("from", self.date(from)),
+                ("to", self.date(to)),
+                ("delta", self.signed_bytes(delta)),
+                ("pct", self.signed_percent(delta, a)),
+            ])
+        }
+        let mut lines = List<GrowthLine>.new()
+        let mut previous: Option<u64> = Option.None
+        for r in rows.iter() {
+            let is_now = r.2.is_empty()
+            let mut line = GrowthLine {
+                date: if is_now { self.tr("history.now") } else { self.date(r.0) },
+                size: self.tr("history.missing"),
+                change: String.new(),
+                grew: Option.None,
+                part: 0.0,
+                present: false,
+                is_now,
+                compare: if !is_now && r.3 { Option.Some(r.2.clone()) } else { Option.None },
+            }
+            if let Option.Some(s) = r.1 {
+                line.size = self.bytes(s)
+                line.present = true
+                line.part = if most > 0 { s as f64 / most as f64 } else { 0.0 }
+                if let Option.Some(was) = previous {
+                    let delta = s as i64 - was as i64
+                    line.change = self.signed_bytes(delta)
+                    if delta != 0 {
+                        line.grew = Option.Some(delta > 0)
+                    }
+                }
+                previous = Option.Some(s)
+            }
+            lines.push(line)
+        }
+        let view = GrowthView {
+            path: self.display_fs_path(target.as_str()),
+            count: self.tr_fmt("history.count", [("n", self.count(count as u64))]),
+            summary,
+            most: self.bytes(most),
+            empty: sized == 0 || count == 0,
+            dir: dir.to_string(),
+            lines,
+        }
+        let name = target.file_name() orelse target.as_str().to_string()
+        let title = self.tr_fmt("history.title", [("name", name)])
+        let folder = dir.to_string()
+        self.open_dialog(
+            Dialog
+                .new(title, 640.0)
+                .body(|app: &FastDir, w: f64| app.growth_body(&view, w))
+                .footer(|app: &FastDir, w: f64| app.growth_footer(folder, w)),
+        )
+    }
+
+    priv fn growth_body(&self, view: &GrowthView, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let c = ui.c
+        let bg = c.background
+        let small = ui.style(12.0, c.muted_fg, bg)
+        if view.empty {
+            return vflex(List.from([
+                    ui.paragraph(view.path, small, width),
+                    ui.paragraph(self.tr("history.empty"), ui.style(14.0, c.foreground, bg), width),
+                ]), ui.s(8.0))
+        }
+        let each = ui.line_height(small.size)
+        let mut parts = List<Element<Msg>>.new()
+        let count_w = ui.text_w(view.count, &small)
+        let mut top = Element<Msg>.new(Kind.Stack)
+        top.children.push(
+            ui.boxed_text(view.path, small, (width - count_w - ui.s(12.0)).max(0.0), each, At.Left).at(0.0, 0.0),
+        )
+        top.children.push(ui.boxed_text(view.count, small, count_w, each, At.Left).at(width - count_w, 0.0))
+        parts.push(top.width(width).height(each))
+        if !view.summary.is_empty() {
+            parts.push(ui.paragraph(view.summary, ui.style(14.0, c.foreground, bg, SEMIBOLD), width))
+        }
+
+        // The chart: one bar for each snapshot, the scan on screen last.
+        let chart_h = ui.s(150.0)
+        let n = view.lines.len()
+        let space = ui.px(1.0)
+        let bar = ((width - space * ((n.max(1) - 1) as f64)) / (n.max(1) as f64)).max(ui.px(2.0)).min(ui.s(36.0))
+        let mut bars = List<(f64, u32)>.new()
+        for line in view.lines.iter() {
+            bars.push(
+                if line.present {
+                    (line.part.max(0.01), if line.is_now { c.success } else { c.primary })
+                } else {
+                    (0.0, over(fade(c.muted_fg, 0.4), bg))
+                },
+            )
+        }
+        let paint_ui = (*ui).clone()
+        let chart = plain(leaf(width, chart_h, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                let ui = &paint_ui
+                let room = r.height - ui.hair()
+                let floor = r.y + room
+                for i in 0..bars.len() {
+                    let (part, color) = bars[i]
+                    let x = r.x + (bar + space) * (i as f64)
+                    if part > 0.0 {
+                        let round = ui.s(4.0)
+                        let h = ui.px(room * part)
+                        // Only the top corners are round.
+                        f.save()
+                        f.clip(x, floor - h, bar, h)
+                        ui.fill(f, Rect.new(x, floor - h, bar, h + round), round, color)
+                        f.restore()
+                    } else {
+                        ui.fill(f, Rect.new(x, floor - ui.px(2.0), bar, ui.px(2.0)), 0.0, color)
+                    }
+                }
+                ui.rule_below(f, r, ui.c.border)
+            }).named(view.summary))
+        let mut ends = Element<Msg>.new(Kind.Stack)
+        let half = width / 2.0
+        ends.children.push(ui.boxed_text(view.lines[0].date, small, half, each, At.Left).at(0.0, 0.0))
+        ends.children.push(ui.boxed_text(view.lines[n - 1].date, small, half, each, At.End).at(half, 0.0))
+        parts.push(vflex(List.from([
+                    ui.boxed_text(view.most, small, width, each, At.Left),
+                    chart,
+                    ends.width(width).height(each),
+                ]), ui.s(4.0)))
+
+        // The table, newest first.
+        let pad = ui.s(8.0)
+        let (wide, last) = (ui.s(110.0), ui.s(90.0))
+        let at_button = width - pad - last
+        let at_change = at_button - pad - wide
+        let at_size = at_change - pad - wide
+        let mut head = Element<Msg>.new(Kind.Stack)
+        head.children.push(
+            ui.boxed_text(self.tr("history.col_date"), small, at_size - 2.0 * pad, each, At.Left).at(pad, 0.0),
+        )
+        head.children.push(ui.boxed_text(self.tr("history.col_size"), small, wide, each, At.Right).at(at_size, 0.0))
+        head.children.push(ui.boxed_text(self.tr("history.col_change"), small, wide, each, At.Right).at(at_change, 0.0))
+        let mut rows = List<Element<Msg>>.new()
+        let mut total = 0.0
+        for back in 0..n {
+            let i = n - 1 - back
+            let line = &view.lines[i]
+            let mut inner = each
+            let mut row = Element<Msg>.new(Kind.Stack)
+            if let Option.Some(file) = line.compare.clone() {
+                let button = ui
+                    .button("growth-compare-{i}")
+                    .size(Size.XSmall)
+                    .look(Look.Ghost)
+                    .label(self.tr("history.compare"))
+                    .on(act(|app: &mut FastDir| {
+                            app.close_dialog()
+                            app.compare_with_file(file)
+                        }))
+                    .build()
+                inner = inner.max(tall(&button))
+                let left = width - pad - button.preferred_width
+                row.children.push(button.at(left, ui.s(2.0)))
+            }
+            let y = ui.s(2.0)
+            let plain = ui.style(12.0, c.foreground, bg, if line.is_now { SEMIBOLD } else { REGULAR })
+            row.children.push(ui.boxed_text(line.date, plain, at_size - 2.0 * pad, inner, At.Left).at(pad, y))
+            let ink = if line.present { c.foreground } else { c.muted_fg }
+            row.children.push(ui.boxed_text(line.size, ui.style(12.0, ink, bg), wide, inner, At.Right).at(at_size, y))
+            let tone = match line.grew {
+                Option.Some(true) => c.danger,
+                Option.Some(false) => c.success,
+                Option.None => c.muted_fg,
+            }
+            row.children.push(
+                ui.boxed_text(line.change, ui.style(12.0, tone, bg), wide, inner, At.Right).at(at_change, y),
+            )
+            let high = inner + 2.0 * y
+            total += high
+            rows.push(row.width(width).height(high))
+        }
+        let room = total.min(ui.s(220.0))
+        parts.push(vflex(List.from([
+                    head.width(width).height(each),
+                    ui.scroll_box("growth-rows", vflex(rows, 0.0), width, total).width(width).height(room),
+                ]), ui.s(4.0)))
+        vflex(parts, ui.s(12.0))
+    }
+
+    priv fn growth_footer(&self, dir: str, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let folder = dir.to_string()
+        let mut row = List<Element<Msg>>.new()
+        row.push(
+            ui
+                .button("growth-open-folder")
+                .look(Look.Outline)
+                .icon(Icon.FolderOpen)
+                .label(self.tr("history.open_folder"))
+                .on(act(|_app: &mut FastDir| {
+                        let _ = fs.create_dir_all(folder)
+                        fsops.open(folder)
+                    }))
+                .build(),
+        )
+        row.push(fill_space())
+        if self.can_snapshot() {
+            row.push(
+                ui
+                    .button("growth-save")
+                    .look(Look.Outline)
+                    .label(self.tr("history.save_now"))
+                    .on(act(|app: &mut FastDir| {
+                            app.close_dialog()
+                            if app.can_snapshot() && !app.is_busy() {
+                                app.write_snapshot(true, true)
+                            }
+                        }))
+                    .build(),
+            )
+        }
+        row.push(
+            ui
+                .button("growth-close")
+                .look(Look.Outline)
+                .label(self.tr("action.close"))
+                .on(act(|app: &mut FastDir| app.close_dialog()))
+                .build(),
+        )
+        hflex(row, ui.s(8.0)).width(width)
+    }
+}
+
+/// Save a snapshot, then drop the ones the limits no longer allow.
+priv fn save_and_prune(tree: &Shared<RwLock<Tree>>, dir: str, retention: &Retention): Result<(String, usize), String> {
+    let now = history.now_unix()
+    let base = path.Path.new(dir)
+    let into = &base
+    let (saved, root) = tree
+        .get()
+        .read(|t: &Tree| (history.save(t, now, into, &ExportOptions.default()), t.root_path.clone()))
+    let file = match saved {
+        Result.Ok(f) => f.as_str().to_string(),
+        Result.Err(e) => return Result.Err("{e}"),
+    }
+    match history.prune(&base, &root, retention, now) {
+        Result.Ok(gone) => Result.Ok((file, gone.len())),
+        Result.Err(e) => Result.Err("{e}"),
+    }
+}

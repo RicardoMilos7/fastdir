@@ -1,0 +1,59 @@
+/// Squarified cushion treemap layout and rendering, plus the standalone
+/// HTML report that embeds it, and the `sunburst` layout that draws the
+/// same tree as rings.
+///
+/// The public API is re-exported at the crate root: `Rect`, `squarify`,
+/// `ext_color`, `render`, `hit_test`, `rect_of` and the `report` functions.
+
+// What a caller needs to build a tree to draw. The benchmarks use these, as a
+// `benches/` program sees only the package it belongs to.
+use fastdir_core.model.{Arena, DirBuilder, Subtree, Tree}
+
+use report.{ReportOptions, export_html, export_html_to_file}
+priv use spread
+use sunburst
+use sunburst.Layout
+use treemap.{
+    ALL_AGE_BUCKETS,
+    AgeBucket,
+    CHANGE_GREW_COLOR,
+    CHANGE_NEUTRAL_COLOR,
+    CHANGE_SHRANK_COLOR,
+    ColorMode,
+    Direction,
+    FREE_SPACE_COLOR,
+    Palette,
+    Rect,
+    RenderOptions,
+    STREAMS_COLOR,
+    UNKNOWN_COLOR,
+    age_bucket,
+    age_bucket_color,
+    age_bucket_totals,
+    age_color,
+    bright_color,
+    category_color,
+    change_color,
+    dim_color,
+    ext_color,
+    ext_color_with,
+    has_hidden_special,
+    hit_test,
+    is_dimmed,
+    is_visible,
+    neighbor,
+    node_color,
+    node_color_with,
+    node_size,
+    normalize,
+    rect_of,
+    render,
+    render_with_change,
+    shade_node,
+    squarify,
+    squarify_filtered,
+}
+
+fn version(): str {
+    "0.4.1"
+}

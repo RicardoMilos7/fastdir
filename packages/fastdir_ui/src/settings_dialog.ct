@@ -1,0 +1,1524 @@
+/// The Settings dialog: language, appearance, scanning, treemap, file list, file operations,
+/// actions, snapshots, startup, Explorer integration, updates and config-file tools.
+
+use std.fs
+
+use fastdir_core.actions.split_args
+use fastdir_core.fsops
+use fastdir_core.integration
+use fastdir_core.integration.ContextMenuState
+use fastdir_core.scanner
+use fastdir_locale
+use fastdir_locale.{io_text}
+use fastdir_settings
+use fastdir_settings.{
+    ActionAppliesTo,
+    ActionDef,
+    DateFormat,
+    DeleteAction,
+    PercentBase,
+    Settings,
+    SizeUnit,
+    SortSettings,
+    StartupMode,
+    ThemePreference,
+    TreemapColorMode,
+    TreemapLayout,
+    TreemapPalette,
+    UpdateChannel,
+    UpdateFrequency,
+}
+use radish.{DisplayList, Element, Kind, Rect}
+
+use app.{FastDir, Msg, act}
+use icon.Icon
+use kit.{Entry, Look, Size, behind, hflex, item, tall, vflex}
+use overlay.{Alert, Dialog}
+use paint.{MEDIUM, SEMIBOLD, Ui}
+
+/// How many snapshots to keep per folder; 0 keeps all of them.
+priv const KEEP_CHOICES: [u32; 4] = [10, 30, 100, 0]
+/// How many days to keep a snapshot; 0 keeps it forever.
+priv const AGE_CHOICES: [u32; 3] = [90, 365, 0]
+
+/// Draft of one action edited inline in the Settings dialog. Its texts live in the fields.
+struct ActionEditor : Copy {
+    /// Index in the configured actions; None adds a new one.
+    index: Option<usize>,
+    applies_to: ActionAppliesTo,
+    shortcut: Option<u8>,
+    confirm: bool,
+    refresh_after: bool,
+    show_output: bool,
+    shell: bool,
+    enabled: bool,
+}
+
+/// Runs with the index of the picked radio button.
+priv struct Pick {
+    run: Fn(&mut FastDir, usize) + Send + Sync,
+}
+
+/// The first number of a text, or None.
+priv fn number(text: str): Option<f64> {
+    match f64.parse(text.trim()) {
+        Result.Ok(v) if v.is_finite() => Option.Some(v),
+        _ => Option.None,
+    }
+}
+
+FastDir {
+    /// Change a setting and write the file.
+    priv fn keep(&mut self) {
+        self.settings.save()
+    }
+
+    priv fn keep_map(&mut self) {
+        self.settings.save()
+        self.map_invalidate()
+    }
+
+    fn open_settings(&mut self) {
+        let excluded = self.settings.scan.excluded.join(", ")
+        let threads = match self.settings.scan.thread_count {
+            Option.Some(n) => "{n}",
+            Option.None => String.new(),
+        }
+        let percent = (self.ui_scale() * 100.0).round() as i64
+        self.ui.set_field("settings-excluded", excluded)
+        self.ui.set_field("settings-threads", threads)
+        self.ui.set_field("settings-strength", "{self.settings.treemap.cushion_strength}")
+        self.ui.set_field("settings-mincell", "{self.settings.treemap.min_cell}")
+        self.ui.set_field("settings-scale", "{percent}")
+        self.action_editor = Option.None
+        self.machine_menu = integration.context_menu_state() == ContextMenuState.Machine
+        self.ui.scroll_home("settings-scroll")
+        let title = self.tr("set.title")
+        self.open_dialog(
+            Dialog
+                .new(title, 0.0)
+                .wide()
+                .body(|app: &FastDir, w: f64| app.settings_body(w))
+                .footer(|app: &FastDir, w: f64| { app.buttons(w, List.from([
+                            app.ui
+                                .button("settings-close")
+                                .look(Look.Outline)
+                                .label(app.tr("action.close"))
+                                .on(act(|app: &mut FastDir| app.close_dialog())),
+                        ])) }),
+        )
+    }
+
+    /// Restore every setting to its default, keeping the window geometry and the divider
+    /// positions, then apply the theme, the scale and the treemap options again.
+    fn reset_settings(&mut self) {
+        let window = self.settings.window
+        let panels = self.settings.panels.clone()
+        self.settings = Settings.default()
+        self.settings.window = window
+        self.settings.panels = panels
+        let sort = SortSettings.default()
+        self.sort = (sort.column, sort.descending)
+        self.home_drives = self.settings.startup.mode != StartupMode.Empty
+        self.settings.save()
+        self.apply_theme()
+        self.map_invalidate()
+    }
+
+    priv fn settings_body(&self, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let left = ui.s(4.0)
+        let right = ui.s(16.0)
+        let pad = ui.s(4.0)
+        let gap = ui.s(16.0)
+        let w = (width - left - right).max(0.0)
+        let cards = List<Element<Msg>>.from([
+            self.language_card(w),
+            self.appearance_card(w),
+            self.scan_card(w),
+            self.treemap_card(w),
+            self.list_card(w),
+            self.ops_card(w),
+            self.actions_card(w),
+            self.snapshots_card(w),
+            self.startup_card(w),
+            self.integration_card(w),
+            self.updates_card(w),
+            self.advanced_card(w),
+        ])
+        let mut stack = Element<Msg>.new(Kind.Stack)
+        let mut y = pad
+        for card in cards.into_iter() {
+            let h = tall(&card)
+            stack.children.push(card.width(w).at(left, y))
+            y += h + gap
+        }
+        let whole = y - gap + pad
+        // Most of the window's height, leaving room for the title and the footer.
+        let room = (self.height * 0.72).max(360.0)
+        ui.scroll_box("settings-scroll", stack, width, whole).width(width).height(whole.min(room))
+    }
+
+    // ------------------------------------------------------------------
+    // Building blocks
+    // ------------------------------------------------------------------
+
+    /// The width inside a card.
+    priv fn card_room(&self, width: f64): f64 {
+        (width - 2.0 * (self.ui.hair() + self.ui.s(20.0))).max(0.0)
+    }
+
+    /// A padded, bordered box with a title.
+    priv fn card(&self, title: str, items: List<Element<Msg>>, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let paper = ui.c.group_box()
+        let room = self.card_room(width)
+        let style = ui.style(16.0, ui.c.foreground, paper, SEMIBOLD)
+        let line = ui.line_height(style.size)
+        let mut head = Element<Msg>.new(Kind.Stack)
+        head.children.push(ui.line_box(title, style, line).at(0.0, 0.0))
+        let mut all = List<Element<Msg>>.new()
+        all.push(head.width(room).height(line + ui.s(4.0)))
+        for el in items.into_iter() {
+            all.push(el)
+        }
+        self.framed(vflex(all, ui.s(16.0)), room, ui.s(20.0), ui.s(16.0))
+    }
+
+    /// Content of a known width in a rounded border.
+    priv fn framed(&self, content: Element<Msg>, room: f64, side: f64, top: f64): Element<Msg> {
+        let ui = self.ui.clone()
+        let edge = ui.hair()
+        let h = tall(&content)
+        let mut inner = Element<Msg>.new(Kind.Stack)
+        inner.children.push(content.width(room).height(h).at(edge + side, edge + top))
+        let frame = behind(inner, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+            ui.boxed(f, r, 8.0, ui.c.group_box(), ui.c.border, ui.c.background)
+        })
+        frame.width(room + 2.0 * (edge + side)).height(h + 2.0 * (edge + top))
+    }
+
+    priv fn plain(&self, text: str, width: f64): Element<Msg> {
+        self.ui.paragraph(text, self.ui.style(12.0, self.ui.c.foreground, self.ui.c.group_box()), width)
+    }
+
+    priv fn caption(&self, text: str, width: f64): Element<Msg> {
+        self.ui.paragraph(text, self.ui.style(12.0, self.ui.c.muted_fg, self.ui.c.group_box()), width)
+    }
+
+    /// Small things that belong together.
+    priv fn group(&self, items: List<Element<Msg>>): Element<Msg> {
+        vflex(items, self.ui.s(4.0))
+    }
+
+    /// A row with a switch. `change` gets the new state.
+    priv fn toggle(
+        &self,
+        id: str,
+        on: bool,
+        title: str,
+        about: str,
+        width: f64,
+        change: Fn(&mut FastDir, bool) + Send + Sync,
+    ): Element<Msg> {
+        self.switch_row(id, on, title, about, width, self.ui.c.group_box(), act(|app: &mut FastDir| change(app, !on)))
+    }
+
+    /// Radio buttons side by side.
+    priv fn radios(
+        &self,
+        id: str,
+        names: List<String>,
+        chosen: Option<usize>,
+        width: f64,
+        pick: Fn(&mut FastDir, usize) + Send + Sync,
+        each: f64 = 0.0,
+    ): Element<Msg> {
+        let ui = &self.ui
+        let shared = Shared.new(Pick { run: pick })
+        let mut items = List<Element<Msg>>.new()
+        for (ix, name) in names.iter().enumerate() {
+            let run = shared.clone()
+            let radio = ui.choice(
+                "{id}-{ix}",
+                true,
+                chosen == Option.Some(ix),
+                false,
+                *name,
+                false,
+                ui.c.group_box(),
+                act(|app: &mut FastDir| (run.get().run)(app, ix)),
+                wide: each,
+            )
+            items.push(radio)
+        }
+        ui.wrap_row(items, width, ui.s(12.0))
+    }
+
+    /// The names of radio buttons.
+    priv fn names<const N: usize>(&self, keys: [str; N]): List<String> {
+        let mut out = List<String>.new()
+        for key in keys {
+            out.push(self.tr(key))
+        }
+        out
+    }
+
+    /// A text field with an Apply button.
+    priv fn apply_row(&self, id: str, name: str, width: f64, msg: Msg): Element<Msg> {
+        let ui = &self.ui
+        let paper = ui.c.group_box()
+        let button = ui
+            .button("{id}-apply")
+            .look(Look.Outline)
+            .size(Size.Small)
+            .label(self.tr("action.apply"))
+            .over(paper)
+            .on(msg)
+            .build()
+        let gap = ui.s(8.0)
+        let room = (width - gap - button.preferred_width).max(0.0)
+        hflex(List.from([ui.field(id, room).called(name).over(paper).build(), button]), gap).width(width)
+    }
+
+    /// A small button that does not fill its row.
+    priv fn lone(&self, items: List<Element<Msg>>, width: f64): Element<Msg> {
+        hflex(items, self.ui.s(8.0)).width(width)
+    }
+
+    // ------------------------------------------------------------------
+    // The cards
+    // ------------------------------------------------------------------
+
+    priv fn language_card(&self, width: f64): Element<Msg> {
+        let w = self.card_room(width)
+        let code = self.settings.locale.language.clone()
+        let mut names = List<String>.new()
+        names.push(self.tr("set.language.system"))
+        let current = fastdir_locale.resolve(code)
+        let mut chosen: usize = 0
+        for (i, lang) in fastdir_locale.SUPPORTED.iter().enumerate() {
+            names.push(lang.native_name.to_string())
+            if code != "system" && lang.code == current {
+                chosen = i + 1
+            }
+        }
+        let title = self.tr("set.language.title")
+        self.card(title, List.from([
+                self.caption(self.tr("set.language.caption"), w),
+                // Just under half the row, which lays out two columns.
+                self.radios(
+                    "settings-language",
+                    names,
+                    Option.Some(chosen),
+                    w,
+                    |app: &mut FastDir, ix: usize| {
+                        app.set_language(if ix == 0 { "system" } else { fastdir_locale.SUPPORTED[ix - 1].code })
+                    },
+                    each: w * 0.47,
+                ),
+            ]), width)
+    }
+
+    priv fn appearance_card(&self, width: f64): Element<Msg> {
+        let w = self.card_room(width)
+        let chosen: usize = match self.settings.appearance.theme {
+            ThemePreference.System => 0,
+            ThemePreference.Light => 1,
+            ThemePreference.Dark => 2,
+        }
+        let title = self.tr("set.appearance.title")
+        self.card(title, List.from([
+                self.caption(self.tr("set.theme.label"), w),
+                self.radios(
+                    "settings-theme",
+                    self.names(["set.theme.system", "set.theme.light", "set.theme.dark"]),
+                    Option.Some(chosen),
+                    w,
+                    |app: &mut FastDir, ix: usize| app.set_theme_preference(
+                        match ix {
+                            1 => ThemePreference.Light,
+                            2 => ThemePreference.Dark,
+                            _ => ThemePreference.System,
+                        },
+                    ),
+                ),
+                self.caption(self.tr("set.theme.caption"), w),
+                self.group(List.from([
+                        self.plain(self.tr("set.scale.label"), w),
+                        self.caption(self.tr("set.scale.caption"), w),
+                        self.apply_row("settings-scale", self.tr("set.scale.label"), w, act(|app: &mut FastDir| {
+                                let text = app.ui.field_text("settings-scale")
+                                if let Result.Ok(v) = i64.parse(text.trim()) {
+                                    if v >= 50 && v <= 200 {
+                                        app.settings.appearance.ui_scale = v as f32 / 100.0
+                                        app.keep()
+                                        app.apply_theme()
+                                    }
+                                }
+                            })),
+                    ])),
+            ]), width)
+    }
+
+    priv fn scan_card(&self, width: f64): Element<Msg> {
+        let w = self.card_room(width)
+        let s = &self.settings.scan
+        let title = self.tr("set.scan.title")
+        self.card(title, List.from([
+                self.group(List.from([
+                        self.plain(self.tr("set.scan.excluded"), w),
+                        self.caption(self.tr("set.scan.excluded_cap"), w),
+                        self.apply_row("settings-excluded", self.tr("set.scan.excluded"), w, act(|app: &mut FastDir| {
+                                let text = app.ui.field_text("settings-excluded")
+                                let mut globs = List<String>.new()
+                                for part in text.split(",") {
+                                    if !part.trim().is_empty() {
+                                        globs.push(part.trim().to_string())
+                                    }
+                                }
+                                app.settings.scan.excluded = globs
+                                app.keep()
+                            })),
+                    ])),
+                self.toggle(
+                    "settings-skip-hidden",
+                    s.skip_hidden_system,
+                    self.tr("set.scan.skip_hidden"),
+                    self.tr("set.scan.skip_hidden_cap"),
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.scan.skip_hidden_system = on
+                        app.keep()
+                    },
+                ),
+                self.toggle(
+                    "settings-skip-windows",
+                    s.skip_windows_dir,
+                    self.tr("set.scan.skip_windows"),
+                    self.tr("set.scan.skip_windows_cap"),
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.scan.skip_windows_dir = on
+                        app.keep()
+                    },
+                ),
+                self.toggle(
+                    "settings-use-mft",
+                    s.use_mft,
+                    self.tr("set.scan.mft"),
+                    self.tr("set.scan.mft_cap"),
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.scan.use_mft = on
+                        app.keep()
+                    },
+                ),
+                self.toggle(
+                    "settings-count-streams",
+                    s.count_streams,
+                    self.tr("set.scan.streams"),
+                    self.tr("set.scan.streams_cap"),
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.scan.count_streams = on
+                        app.keep()
+                    },
+                ),
+                self.toggle(
+                    "settings-follow-junctions",
+                    s.follow_junctions,
+                    self.tr("set.scan.junctions"),
+                    self.tr("set.scan.junctions_cap"),
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.scan.follow_junctions = on
+                        app.keep()
+                    },
+                ),
+                self.toggle(
+                    "settings-cross-volumes",
+                    s.cross_volumes,
+                    self.tr("set.scan.cross"),
+                    self.tr("set.scan.cross_cap"),
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.scan.cross_volumes = on
+                        app.keep()
+                    },
+                ),
+                self.toggle(
+                    "settings-auto-threads",
+                    s.thread_count.is_none(),
+                    self.tr("set.scan.auto_threads"),
+                    self.tr("set.scan.auto_threads_cap"),
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        if on {
+                            app.settings.scan.thread_count = Option.None
+                        } else if app.settings.scan.thread_count.is_none() {
+                            app.settings.scan.thread_count = Option.Some(
+                                scanner.default_thread_count().max(1).min(64) as u16,
+                            )
+                        }
+                        app.keep()
+                    },
+                ),
+                self.group(List.from([
+                        self.plain(self.tr("set.scan.threads"), w),
+                        self.caption(self.tr("set.scan.threads_cap"), w),
+                        self.apply_row("settings-threads", self.tr("set.scan.threads"), w, act(|app: &mut FastDir| {
+                                let text = app.ui.field_text("settings-threads")
+                                if let Result.Ok(n) = u16.parse(text.trim()) {
+                                    app.settings.scan.thread_count = Option.Some(n.max(1).min(64))
+                                    app.keep()
+                                }
+                            })),
+                    ])),
+                self.toggle(
+                    "settings-partial",
+                    s.show_partial_results,
+                    self.tr("set.scan.partial"),
+                    self.tr("set.scan.partial_cap"),
+                    w,
+                    |app: &mut FastDir, _on: bool| app.toggle_partial_results(),
+                ),
+                self.toggle(
+                    "settings-collect-owners",
+                    s.collect_owners,
+                    self.tr("set.scan.owners"),
+                    self.tr("set.scan.owners_cap"),
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.scan.collect_owners = on
+                        app.keep()
+                    },
+                ),
+            ]), width)
+    }
+
+    priv fn treemap_card(&self, width: f64): Element<Msg> {
+        let w = self.card_room(width)
+        let t = &self.settings.treemap
+        let layout: usize = if t.layout == TreemapLayout.Sunburst { 1 } else { 0 }
+        let palette: usize = match t.palette {
+            TreemapPalette.Default => 0,
+            TreemapPalette.ColorBlind => 1,
+            TreemapPalette.Mono => 2,
+        }
+        let mode: usize = match t.color_mode {
+            TreemapColorMode.Extension => 0,
+            TreemapColorMode.Age => 1,
+            TreemapColorMode.Category => 2,
+            TreemapColorMode.Change => 3,
+        }
+        let title = self.tr("set.tree.title")
+        self.card(title, List.from([
+                self.toggle(
+                    "settings-tm-show",
+                    t.show,
+                    self.tr("set.tree.show"),
+                    self.tr("set.tree.show_cap"),
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.treemap.show = on
+                        app.keep_map()
+                    },
+                ),
+                self.toggle(
+                    "settings-tm-free",
+                    t.show_free_space,
+                    self.tr("set.tree.free"),
+                    self.tr("set.tree.free_cap"),
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.treemap.show_free_space = on
+                        app.keep_map()
+                    },
+                ),
+                self.toggle(
+                    "settings-tm-unknown",
+                    t.show_unknown,
+                    self.tr("set.tree.unknown"),
+                    self.tr("set.tree.unknown_cap"),
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.treemap.show_unknown = on
+                        app.keep_map()
+                    },
+                ),
+                self.toggle(
+                    "settings-tm-disk",
+                    t.disk_size,
+                    self.tr("set.tree.disk"),
+                    self.tr("set.tree.disk_cap"),
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.treemap.disk_size = on
+                        app.keep_map()
+                    },
+                ),
+                self.group(List.from([
+                        self.plain(self.tr("set.tree.layout"), w),
+                        self.radios(
+                            "settings-layout",
+                            self.names(["set.tree.layout_treemap", "set.tree.layout_sunburst"]),
+                            Option.Some(layout),
+                            w,
+                            |app: &mut FastDir, ix: usize| {
+                                app.settings.treemap.layout = if ix == 1 {
+                                    TreemapLayout.Sunburst
+                                } else {
+                                    TreemapLayout.Treemap
+                                }
+                                app.keep_map()
+                            },
+                        ),
+                        self.caption(self.tr("set.tree.layout_cap"), w),
+                    ])),
+                self.group(List.from([
+                        self.plain(self.tr("set.tree.palette"), w),
+                        self.radios(
+                            "settings-palette",
+                            self.names(
+                                ["set.tree.palette_default", "set.tree.palette_colorblind", "set.tree.palette_mono"],
+                            ),
+                            Option.Some(palette),
+                            w,
+                            |app: &mut FastDir, ix: usize| {
+                                app.settings.treemap.palette = match ix {
+                                    1 => TreemapPalette.ColorBlind,
+                                    2 => TreemapPalette.Mono,
+                                    _ => TreemapPalette.Default,
+                                }
+                                app.keep_map()
+                            },
+                        ),
+                    ])),
+                self.group(List.from([
+                        self.plain(self.tr("set.tree.colorby"), w),
+                        self.radios(
+                            "settings-color-mode",
+                            self.names(
+                                [
+                                    "set.tree.colorby_ext",
+                                    "set.tree.colorby_age",
+                                    "set.tree.colorby_category",
+                                    "set.tree.colorby_change",
+                                ],
+                            ),
+                            Option.Some(mode),
+                            w,
+                            |app: &mut FastDir, ix: usize| {
+                                let mode = match ix {
+                                    1 => TreemapColorMode.Age,
+                                    2 => TreemapColorMode.Category,
+                                    3 => TreemapColorMode.Change,
+                                    _ => TreemapColorMode.Extension,
+                                }
+                                // Change colours need something to compare with.
+                                if mode == TreemapColorMode.Change && app.compare.is_none() {
+                                    return
+                                }
+                                app.settings.treemap.color_mode = mode
+                                app.keep_map()
+                            },
+                        ),
+                        self.caption(self.tr("set.tree.colorby_cap"), w),
+                    ])),
+                self.toggle(
+                    "settings-cushion",
+                    t.cushion,
+                    self.tr("set.tree.cushion"),
+                    self.tr("set.tree.cushion_cap"),
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.treemap.cushion = on
+                        app.keep_map()
+                    },
+                ),
+                self.group(List.from([
+                        self.plain(self.tr("set.tree.strength"), w),
+                        self.caption(self.tr("set.tree.strength_cap"), w),
+                        self.apply_row("settings-strength", self.tr("set.tree.strength"), w, act(|app: &mut FastDir| {
+                                if let Option.Some(v) = number(app.ui.field_text("settings-strength")) {
+                                    app.settings.treemap.cushion_strength = v.clamp(0.0, 2.0) as f32
+                                    app.keep_map()
+                                }
+                            })),
+                    ])),
+                self.toggle(
+                    "settings-borders",
+                    t.borders,
+                    self.tr("set.tree.borders"),
+                    self.tr("set.tree.borders_cap"),
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.treemap.borders = on
+                        app.keep_map()
+                    },
+                ),
+                self.group(List.from([
+                        self.plain(self.tr("set.tree.mincell"), w),
+                        self.caption(self.tr("set.tree.mincell_cap"), w),
+                        self.apply_row("settings-mincell", self.tr("set.tree.mincell"), w, act(|app: &mut FastDir| {
+                                if let Option.Some(v) = number(app.ui.field_text("settings-mincell")) {
+                                    app.settings.treemap.min_cell = v.clamp(0.5, 16.0) as f32
+                                    app.keep_map()
+                                }
+                            })),
+                    ])),
+            ]), width)
+    }
+
+    priv fn list_card(&self, width: f64): Element<Msg> {
+        let w = self.card_room(width)
+        let l = &self.settings.list
+        let unit: usize = if l.size_unit == SizeUnit.Decimal { 1 } else { 0 }
+        let base: usize = if l.percent_base == PercentBase.Total { 1 } else { 0 }
+        let dates: usize = if l.date_format == DateFormat.Relative { 1 } else { 0 }
+        let title = self.tr("set.list.title")
+        self.card(title, List.from([
+                self.group(List.from([
+                        self.plain(self.tr("set.list.sizeunit"), w),
+                        self.radios(
+                            "settings-size-unit",
+                            self.names(["set.list.binary", "set.list.decimal"]),
+                            Option.Some(unit),
+                            w,
+                            |app: &mut FastDir, ix: usize| {
+                                app.settings.list.size_unit = if ix == 1 { SizeUnit.Decimal } else { SizeUnit.Binary }
+                                app.keep_map()
+                            },
+                        ),
+                        self.caption(self.tr("set.list.binary_cap"), w),
+                    ])),
+                self.group(List.from([
+                        self.plain(self.tr("set.list.pctbase"), w),
+                        self.radios(
+                            "settings-percent-base",
+                            self.names(["set.list.parent", "set.list.total"]),
+                            Option.Some(base),
+                            w,
+                            |app: &mut FastDir, ix: usize| {
+                                app.settings.list.percent_base = if ix == 1 {
+                                    PercentBase.Total
+                                } else {
+                                    PercentBase.Parent
+                                }
+                                app.keep()
+                            },
+                        ),
+                        self.caption(self.tr("set.list.pctbase_cap"), w),
+                    ])),
+                self.group(List.from([
+                        self.plain(self.tr("set.list.datefmt"), w),
+                        self.radios(
+                            "settings-date-format",
+                            self.names(["set.list.absolute", "set.list.relative"]),
+                            Option.Some(dates),
+                            w,
+                            |app: &mut FastDir, ix: usize| {
+                                app.settings.list.date_format = if ix == 1 {
+                                    DateFormat.Relative
+                                } else {
+                                    DateFormat.Absolute
+                                }
+                                app.keep()
+                            },
+                        ),
+                        self.caption(self.tr("set.list.datefmt_cap"), w),
+                    ])),
+                self.toggle(
+                    "settings-age-tint",
+                    l.age_tint,
+                    self.tr("set.list.age_tint"),
+                    self.tr("set.list.age_tint_cap"),
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.list.age_tint = on
+                        app.keep()
+                    },
+                ),
+                self.toggle(
+                    "settings-col-items",
+                    l.show_items,
+                    self.tr("set.list.items_col"),
+                    "",
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.list.show_items = on
+                        app.keep()
+                    },
+                ),
+                self.toggle(
+                    "settings-col-files",
+                    l.show_files,
+                    self.tr("set.list.files_col"),
+                    "",
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.list.show_files = on
+                        app.keep()
+                    },
+                ),
+                self.toggle(
+                    "settings-col-folders",
+                    l.show_folders,
+                    self.tr("set.list.folders_col"),
+                    "",
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.list.show_folders = on
+                        app.keep()
+                    },
+                ),
+                self.toggle(
+                    "settings-col-modified",
+                    l.show_modified,
+                    self.tr("set.list.modified_col"),
+                    "",
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.list.show_modified = on
+                        app.keep()
+                    },
+                ),
+                self.toggle(
+                    "settings-col-disk",
+                    l.show_disk,
+                    self.tr("set.list.disk_col"),
+                    "",
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.list.show_disk = on
+                        app.keep()
+                    },
+                ),
+                self.toggle(
+                    "settings-col-owner",
+                    l.show_owner,
+                    self.tr("set.list.owner_col"),
+                    "",
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.list.show_owner = on
+                        app.keep()
+                    },
+                ),
+                self.toggle(
+                    "settings-hide-empty",
+                    l.hide_empty_folders,
+                    self.tr("set.list.hide_empty"),
+                    "",
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.list.hide_empty_folders = on
+                        app.keep()
+                        app.rebuild_rows()
+                    },
+                ),
+            ]), width)
+    }
+
+    priv fn ops_card(&self, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let w = self.card_room(width)
+        let o = &self.settings.ops
+        let recycle = self.tr_fmt(
+            "set.ops.confirm_recycle",
+            [("trash", fastdir_locale.trash_name(self.settings.locale.language))],
+        )
+        let kind: usize = if o.default_delete == DeleteAction.Permanent { 1 } else { 0 }
+        let dest = o.last_move_dest.clone()
+        let clear = ui
+            .button("settings-clear-dest")
+            .look(Look.Ghost)
+            .size(Size.Small)
+            .label(self.tr("action.clear"))
+            .over(ui.c.group_box())
+            .disabled(dest.is_none())
+            .on(act(|app: &mut FastDir| {
+                    app.settings.ops.last_move_dest = Option.None
+                    app.keep()
+                }))
+            .build()
+        let room = (w - ui.s(16.0) - clear.preferred_width).max(0.0)
+        let title = self.tr("set.ops.title")
+        self.card(title, List.from([
+                self.toggle(
+                    "settings-confirm-recycle",
+                    o.confirm_recycle,
+                    recycle,
+                    "",
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.ops.confirm_recycle = on
+                        app.keep()
+                    },
+                ),
+                self.toggle(
+                    "settings-confirm-permanent",
+                    o.confirm_permanent,
+                    self.tr("set.ops.confirm_perm"),
+                    "",
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.ops.confirm_permanent = on
+                        app.keep()
+                    },
+                ),
+                self.toggle(
+                    "settings-confirm-move",
+                    o.confirm_move,
+                    self.tr("set.ops.confirm_move"),
+                    "",
+                    w,
+                    |app: &mut FastDir, on: bool| {
+                        app.settings.ops.confirm_move = on
+                        app.keep()
+                    },
+                ),
+                self.group(List.from([
+                        self.toggle(
+                            "settings-keep-view",
+                            o.keep_selection_after_delete,
+                            self.tr("set.ops.keep_view"),
+                            "",
+                            w,
+                            |app: &mut FastDir, on: bool| {
+                                app.settings.ops.keep_selection_after_delete = on
+                                app.keep()
+                            },
+                        ),
+                        self.caption(self.tr("set.ops.keep_view_cap"), w),
+                    ])),
+                self.group(List.from([
+                        self.plain(self.tr("set.ops.deletekey"), w),
+                        self.radios(
+                            "settings-default-delete",
+                            self.names(["set.ops.recycle", "set.ops.perm"]),
+                            Option.Some(kind),
+                            w,
+                            |app: &mut FastDir, ix: usize| {
+                                app.settings.ops.default_delete = if ix == 1 {
+                                    DeleteAction.Permanent
+                                } else {
+                                    DeleteAction.Recycle
+                                }
+                                app.keep()
+                            },
+                        ),
+                        self.caption(self.tr("set.ops.deletekey_cap"), w),
+                    ])),
+                hflex(List.from([
+                        self.group(List.from([
+                                    self.plain(self.tr("set.ops.lastdest"), room),
+                                    self.caption(dest orelse self.tr("set.ops.notset"), room),
+                                ])).width(room),
+                        clear,
+                    ]), ui.s(16.0)).width(w),
+            ]), width)
+    }
+
+    priv fn startup_card(&self, width: f64): Element<Msg> {
+        let w = self.card_room(width)
+        let chosen: usize = match self.settings.startup.mode {
+            StartupMode.Drives => 0,
+            StartupMode.Last => 1,
+            StartupMode.Empty => 2,
+        }
+        let title = self.tr("set.startup.title")
+        self.card(title, List.from([
+                self.caption(self.tr("set.startup.showonlaunch"), w),
+                self.radios(
+                    "settings-startup",
+                    self.names(["set.startup.drives", "set.startup.last", "set.startup.empty"]),
+                    Option.Some(chosen),
+                    w,
+                    |app: &mut FastDir, ix: usize| {
+                        app.settings.startup.mode = match ix {
+                            1 => StartupMode.Last,
+                            2 => StartupMode.Empty,
+                            _ => StartupMode.Drives,
+                        }
+                        app.keep()
+                    },
+                ),
+                self.caption(self.tr("set.startup.hint"), w),
+            ]), width)
+    }
+
+    priv fn integration_card(&self, width: f64): Element<Msg> {
+        let w = self.card_room(width)
+        let i = &self.settings.integration
+        let mut rows = List<Element<Msg>>.new()
+        if target.os == target.Os.Windows {
+            let about = self.tr(
+                if self.machine_menu { "set.integration.machine" } else { "set.integration.ctxmenu_cap" },
+            )
+            let on = i.context_menu
+            rows.push(
+                self.switch_row(
+                    "settings-context-menu",
+                    on,
+                    self.tr("set.integration.ctxmenu"),
+                    about,
+                    w,
+                    self.ui.c.group_box(),
+                    act(|app: &mut FastDir| {
+                        match integration.set_context_menu(!on) {
+                            Result.Ok(_) => {
+                                app.settings.integration.context_menu = !on
+                                app.keep()
+                            }
+                            Result.Err(e) => {
+                                let title = app.tr("set.integration.fail_title")
+                                let text = app.tr_fmt("set.integration.ctxmenu_fail", [("error", io_text(&e))])
+                                app.notify_error(title, text)
+                            }
+                        }
+                    }),
+                    off: self.machine_menu,
+                ),
+            )
+        }
+        rows.push(
+            self.toggle(
+                "settings-single-instance",
+                i.single_instance,
+                self.tr("set.integration.single"),
+                self.tr("set.integration.single_cap"),
+                w,
+                |app: &mut FastDir, on: bool| {
+                    app.settings.integration.single_instance = on
+                    app.keep()
+                },
+            ),
+        )
+        let title = self.tr("set.integration.title")
+        self.card(title, rows, width)
+    }
+
+    priv fn updates_card(&self, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let w = self.card_room(width)
+        let u = &self.settings.updates
+        let channel: usize = if u.channel == UpdateChannel.Prerelease { 1 } else { 0 }
+        let often: usize = match u.frequency {
+            UpdateFrequency.Start => 0,
+            UpdateFrequency.Daily => 1,
+            UpdateFrequency.Weekly => 2,
+        }
+        let mut row = List<Element<Msg>>.new()
+        row.push(
+            ui
+                .button("settings-check")
+                .look(Look.Outline)
+                .size(Size.Small)
+                .icon(Icon.RefreshCw)
+                .label(self.tr("set.updates.checknow"))
+                .over(ui.c.group_box())
+                .disabled(self.checking || self.updating)
+                .on(act(|app: &mut FastDir| app.check_for_updates(true)))
+                .build(),
+        )
+        if let Option.Some(version) = u.skipped_version.clone() {
+            row.push(
+                ui.label(
+                    self.tr_fmt("set.updates.skipping", [("version", version)]),
+                    ui.style(12.0, ui.c.muted_fg, ui.c.group_box()),
+                ),
+            )
+            row.push(
+                ui
+                    .button("settings-clear-skip")
+                    .look(Look.Ghost)
+                    .size(Size.Small)
+                    .label(self.tr("set.updates.clearskip"))
+                    .over(ui.c.group_box())
+                    .on(act(|app: &mut FastDir| {
+                            app.settings.updates.skipped_version = Option.None
+                            app.keep()
+                            app.check_for_updates(true)
+                        }))
+                    .build(),
+            )
+        }
+        let title = self.tr("set.updates.title")
+        self.card(title, List.from([
+                self.toggle(
+                    "settings-auto-update",
+                    u.auto_check,
+                    self.tr("set.updates.auto"),
+                    self.tr("set.updates.auto_cap"),
+                    w,
+                    |app: &mut FastDir, _on: bool| app.toggle_auto_update_check(),
+                ),
+                self.group(List.from([
+                        self.plain(self.tr("set.updates.channel"), w),
+                        self.radios(
+                            "settings-channel",
+                            self.names(["set.updates.stable", "set.updates.prerelease"]),
+                            Option.Some(channel),
+                            w,
+                            |app: &mut FastDir, ix: usize| {
+                                app.settings.updates.channel = if ix == 1 {
+                                    UpdateChannel.Prerelease
+                                } else {
+                                    UpdateChannel.Stable
+                                }
+                                app.keep()
+                            },
+                        ),
+                    ])),
+                self.group(List.from([
+                        self.plain(self.tr("set.updates.freq"), w),
+                        self.radios(
+                            "settings-frequency",
+                            self.names(["set.updates.everystart", "set.updates.daily", "set.updates.weekly"]),
+                            Option.Some(often),
+                            w,
+                            |app: &mut FastDir, ix: usize| {
+                                app.settings.updates.frequency = match ix {
+                                    1 => UpdateFrequency.Daily,
+                                    2 => UpdateFrequency.Weekly,
+                                    _ => UpdateFrequency.Start,
+                                }
+                                app.keep()
+                            },
+                        ),
+                    ])),
+                self.lone(row, w),
+            ]), width)
+    }
+
+    priv fn advanced_card(&self, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let w = self.card_room(width)
+        let file = fastdir_settings.config_path()
+        let mut items = List<Element<Msg>>.new()
+        if let Option.Some(path) = file.clone() {
+            items.push(self.caption(self.tr_fmt("set.advanced.savedin", [("path", path)]), w))
+        }
+        items.push(self.lone(List.from([
+                    ui
+                        .button("settings-open-file")
+                        .look(Look.Outline)
+                        .size(Size.Small)
+                        .icon(Icon.FolderOpen)
+                        .label(self.tr("set.advanced.openfile"))
+                        .over(ui.c.group_box())
+                        .disabled(file.is_none())
+                        .on(act(|_app: &mut FastDir| {
+                                if let Option.Some(path) = fastdir_settings.config_path() {
+                                    fsops.reveal(path)
+                                }
+                            }))
+                        .build(),
+                    ui
+                        .button("settings-reset")
+                        .look(Look.Outline)
+                        .size(Size.Small)
+                        .label(self.tr("set.advanced.reset"))
+                        .over(ui.c.group_box())
+                        .on(act(|app: &mut FastDir| {
+                                let alert = Alert {
+                                    title: app.tr("set.reset.title"),
+                                    about: app.tr("set.reset.body"),
+                                    ok: app.tr("set.reset.ok"),
+                                    danger: true,
+                                    cancel: app.tr("action.cancel"),
+                                }
+                                app.ask(alert, act(|app: &mut FastDir| app.reset_settings()))
+                            }))
+                        .build(),
+                ]), w))
+        let title = self.tr("set.advanced.title")
+        self.card(title, items, width)
+    }
+
+    priv fn snapshots_card(&self, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let w = self.card_room(width)
+        let s = &self.settings.snapshots
+        let dir = s.effective_dir()
+        let (mut keep_ix, mut age_ix): (Option<usize>, Option<usize>) = (Option.None, Option.None)
+        let mut keeps = List<String>.new()
+        let (counts, ages) = (KEEP_CHOICES, AGE_CHOICES)
+        for (i, n) in counts.iter().enumerate() {
+            if n == s.keep_count {
+                keep_ix = Option.Some(i)
+            }
+            keeps.push(if n == 0 { self.tr("set.snapshots.keep_none") } else { self.count(n as u64) })
+        }
+        for (i, n) in ages.iter().enumerate() {
+            if n == s.max_age_days {
+                age_ix = Option.Some(i)
+            }
+        }
+        let mut items = List<Element<Msg>>.from([
+            self.caption(self.tr_fmt("set.snapshots.caption", [("dir", dir.clone() orelse String.new())]), w),
+            self.toggle(
+                "settings-snapshots-auto",
+                s.auto_save,
+                self.tr("set.snapshots.auto"),
+                self.tr("set.snapshots.auto_cap"),
+                w,
+                |app: &mut FastDir, on: bool| {
+                    app.settings.snapshots.auto_save = on
+                    app.keep()
+                },
+            ),
+            self.plain(self.tr("set.snapshots.keep"), w),
+            self.radios("settings-snapshots-keep", keeps, keep_ix, w, |app: &mut FastDir, ix: usize| {
+                app.settings.snapshots.keep_count = KEEP_CHOICES[ix]
+                app.keep()
+            }),
+            self.plain(self.tr("set.snapshots.age"), w),
+            self.radios(
+                "settings-snapshots-age",
+                self.names(["set.snapshots.age_90", "set.snapshots.age_365", "set.snapshots.age_none"]),
+                age_ix,
+                w,
+                |app: &mut FastDir, ix: usize| {
+                    app.settings.snapshots.max_age_days = AGE_CHOICES[ix]
+                    app.keep()
+                },
+            ),
+        ])
+        if let Option.Some(folder) = dir {
+            items.push(self.lone(List.from([
+                        ui
+                            .button("settings-snapshots-open")
+                            .look(Look.Outline)
+                            .size(Size.Small)
+                            .icon(Icon.FolderOpen)
+                            .label(self.tr("set.snapshots.open"))
+                            .over(ui.c.group_box())
+                            .on(act(|_app: &mut FastDir| {
+                                    let _ = fs.create_dir_all(folder)
+                                    fsops.open(folder)
+                                }))
+                            .build(),
+                    ]), w))
+        }
+        let title = self.tr("set.snapshots.title")
+        self.card(title, items, width)
+    }
+
+    // ------------------------------------------------------------------
+    // Actions
+    // ------------------------------------------------------------------
+
+    /// Open the inline editor for a new action or an existing one.
+    priv fn edit_action(&mut self, action: ActionDef, index: Option<usize>) {
+        self.ui.set_field("action-name", action.name)
+        self.ui.set_field("action-command", action.command)
+        self.ui.set_field("action-args", action.args.join(" "))
+        self.ui.set_field("action-dir", action.working_dir)
+        self.ui.set_field("action-match", action.match_pattern orelse String.new())
+        self.action_editor = Option.Some(ActionEditor {
+            index,
+            applies_to: action.applies_to,
+            shortcut: match action.shortcut {
+                Option.Some(n) if n >= 1 && n <= 9 => Option.Some(n),
+                _ => Option.None,
+            },
+            confirm: action.confirm,
+            refresh_after: action.refresh_after,
+            show_output: action.show_output,
+            shell: action.shell,
+            enabled: action.enabled,
+        })
+    }
+
+    /// Change the open draft.
+    priv fn draft(&mut self, change: Fn(&mut ActionEditor)) {
+        if let Option.Some(editor) = self.action_editor {
+            let mut editor = editor
+            change(&mut editor)
+            self.action_editor = Option.Some(editor)
+        }
+    }
+
+    priv fn remove_action(&mut self, ix: usize) {
+        if let Option.Some(editor) = self.action_editor {
+            if editor.index == Option.Some(ix) {
+                self.action_editor = Option.None
+            }
+        }
+        if ix < self.settings.actions.len() {
+            let _ = self.settings.actions.remove(ix)
+            self.settings.save()
+        }
+    }
+
+    priv fn save_action(&mut self) {
+        let editor = match self.action_editor {
+            Option.Some(e) => e,
+            Option.None => return,
+        }
+        let text = |id: str|: String {
+            let typed = self.ui.field_text(id)
+            typed.trim().to_string()
+        }
+        let pattern = text("action-match")
+        let action = ActionDef {
+            name: text("action-name"),
+            command: text("action-command"),
+            args: split_args(self.ui.field_text("action-args")),
+            working_dir: text("action-dir"),
+            applies_to: editor.applies_to,
+            match_pattern: if pattern.is_empty() { Option.None } else { Option.Some(pattern) },
+            confirm: editor.confirm,
+            refresh_after: editor.refresh_after,
+            show_output: editor.show_output,
+            shell: editor.shell,
+            shortcut: editor.shortcut,
+            enabled: editor.enabled,
+        }
+        if action.name.is_empty() || action.command.is_empty() {
+            let text = self.tr("set.actions.need_name")
+            self.notify_warning("", text)
+            return
+        }
+        match editor.index {
+            Option.Some(ix) if ix < self.settings.actions.len() => self.settings.actions[ix] = action,
+            _ => self.settings.actions.push(action),
+        }
+        self.settings.save()
+        self.action_editor = Option.None
+    }
+
+    priv fn actions_card(&self, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let w = self.card_room(width)
+        let paper = ui.c.group_box()
+        let mut rows = List<Element<Msg>>.new()
+        if self.settings.actions.is_empty() {
+            rows.push(self.caption(self.tr("set.actions.empty"), w))
+        }
+        for (ix, action) in self.settings.actions.iter().enumerate() {
+            let summary = if action.args.is_empty() {
+                action.command.clone()
+            } else {
+                let args = action.args.join(" ")
+                "{action.command} {args}"
+            }
+            let switch = ui.switch(
+                "action-enabled-{ix}",
+                action.enabled,
+                false,
+                "",
+                "",
+                Size.Medium,
+                paper,
+                act(|app: &mut FastDir| {
+                    if ix < app.settings.actions.len() {
+                        app.settings.actions[ix].enabled = !app.settings.actions[ix].enabled
+                        app.keep()
+                    }
+                }),
+                about: action.name,
+            )
+            let edit = ui
+                .tool("action-edit-{ix}", Icon.Pencil, self.tr("set.actions.edit"))
+                .over(paper)
+                .on(act(|app: &mut FastDir| {
+                        if ix < app.settings.actions.len() {
+                            let copy = app.settings.actions[ix].clone()
+                            app.edit_action(copy, Option.Some(ix))
+                        }
+                    }))
+                .build()
+            let delete = ui
+                .tool("action-delete-{ix}", Icon.Trash, self.tr("set.actions.delete"))
+                .over(paper)
+                .on(act(|app: &mut FastDir| app.remove_action(ix)))
+                .build()
+            let gap = ui.s(8.0)
+            let room = (w - switch.preferred_width - edit.preferred_width - delete.preferred_width - 3.0 * gap).max(0.0)
+            let words = vflex(List.from([
+                    ui.paragraph(action.name, ui.style(12.0, ui.c.foreground, paper, MEDIUM), room),
+                    ui.flexible(summary, ui.style(12.0, ui.c.muted_fg, paper)).width(room),
+                ]), 0.0).width(room)
+            rows.push(hflex(List.from([switch, words, edit, delete]), gap).width(w))
+        }
+        let add = self.lone(List.from([
+                ui
+                    .button("action-add")
+                    .look(Look.Outline)
+                    .size(Size.Small)
+                    .icon(Icon.Plus)
+                    .label(self.tr("set.actions.add"))
+                    .over(paper)
+                    .on(act(|app: &mut FastDir| app.edit_action(ActionDef.default(), Option.None)))
+                    .build(),
+                ui
+                    .button("action-add-preset")
+                    .look(Look.Outline)
+                    .size(Size.Small)
+                    .label(self.tr("set.actions.add_preset"))
+                    .over(paper)
+                    .dropdown()
+                    .menu(self, |_app: &FastDir| {
+                        let mut list = List<Entry>.new()
+                        for preset in ActionDef.presets().into_iter() {
+                            let name = preset.name.clone()
+                            list.push(item(name, act(|app: &mut FastDir| {
+                                        let mut added = preset.clone()
+                                        added.enabled = true
+                                        app.settings.actions.push(added)
+                                        app.keep()
+                                    })).icon(Icon.Plus).row())
+                        }
+                        list
+                    })
+                    .build(),
+            ]), w)
+        let mut items = List<Element<Msg>>.from([
+            self.caption(self.tr("set.actions.caption"), w),
+            vflex(rows, ui.s(8.0)).width(w),
+            add,
+        ])
+        if let Option.Some(editor) = self.action_editor {
+            items.push(self.action_form(editor, w))
+        }
+        let title = self.tr("set.actions.title")
+        self.card(title, items, width)
+    }
+
+    /// A small field under its caption.
+    priv fn action_field(&self, id: str, name: str, width: f64): Element<Msg> {
+        self.group(List.from([
+                    self.caption(name, width),
+                    self.ui.field(id, width).called(name).size(Size.Small).over(self.ui.c.group_box()).build(),
+                ])).width(width)
+    }
+
+    priv fn action_form(&self, editor: ActionEditor, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let gap = ui.s(12.0)
+        let w = (width - 2.0 * (ui.hair() + gap)).max(0.0)
+        let half = (w - gap) / 2.0
+        let paper = ui.c.group_box()
+        let muted = ui.c.muted_fg
+        let applies: usize = match editor.applies_to {
+            ActionAppliesTo.Dir => 0,
+            ActionAppliesTo.File => 1,
+            ActionAppliesTo.Both => 2,
+        }
+        let keys: usize = match editor.shortcut {
+            Option.Some(n) => n as usize,
+            Option.None => 0,
+        }
+        let mut digits = List<String>.new()
+        digits.push(self.tr("set.actions.none"))
+        for n in 1..10 {
+            digits.push("{n}")
+        }
+        let flags = List<Element<Msg>>.from([
+            self.small_switch(
+                "action-confirm",
+                editor.confirm,
+                self.tr("set.actions.confirm"),
+                muted,
+                act(|app: &mut FastDir| app.draft(|d: &mut ActionEditor| { d.confirm = !d.confirm })),
+                paper,
+            ),
+            self.small_switch(
+                "action-refresh",
+                editor.refresh_after,
+                self.tr("set.actions.refresh"),
+                muted,
+                act(|app: &mut FastDir| app.draft(|d: &mut ActionEditor| { d.refresh_after = !d.refresh_after })),
+                paper,
+            ),
+            self.small_switch(
+                "action-output",
+                editor.show_output,
+                self.tr("set.actions.show_output"),
+                muted,
+                act(|app: &mut FastDir| app.draft(|d: &mut ActionEditor| { d.show_output = !d.show_output })),
+                paper,
+            ),
+            self.small_switch(
+                "action-shell",
+                editor.shell,
+                self.tr("set.actions.shell"),
+                muted,
+                act(|app: &mut FastDir| app.draft(|d: &mut ActionEditor| { d.shell = !d.shell })),
+                paper,
+            ),
+            self.small_switch(
+                "action-enabled-edit",
+                editor.enabled,
+                self.tr("set.actions.enabled"),
+                muted,
+                act(|app: &mut FastDir| app.draft(|d: &mut ActionEditor| { d.enabled = !d.enabled })),
+                paper,
+            ),
+        ])
+        let form = vflex(List.from([
+                hflex(List.from([
+                        self.action_field("action-name", self.tr("set.actions.name"), half),
+                        self.action_field("action-command", self.tr("set.actions.command"), half),
+                    ]), gap).width(w),
+                self.action_field("action-args", self.tr("set.actions.args"), w),
+                self.caption(self.tr("set.actions.args_cap"), w),
+                hflex(List.from([
+                        self.action_field("action-dir", self.tr("set.actions.working_dir"), half),
+                        self.action_field("action-match", self.tr("set.actions.match"), half),
+                    ]), gap).width(w),
+                self.caption(self.tr("set.actions.working_dir_cap"), w),
+                self.caption(self.tr("set.actions.match_cap"), w),
+                self.group(List.from([
+                        self.plain(self.tr("set.actions.applies"), w),
+                        self.radios(
+                            "action-applies",
+                            self.names(["set.actions.dir", "set.actions.file", "set.actions.both"]),
+                            Option.Some(applies),
+                            w,
+                            |app: &mut FastDir, ix: usize| app.draft(|d: &mut ActionEditor| {
+                                d.applies_to = match ix {
+                                    0 => ActionAppliesTo.Dir,
+                                    1 => ActionAppliesTo.File,
+                                    _ => ActionAppliesTo.Both,
+                                }
+                            }),
+                        ),
+                    ])),
+                self.group(List.from([
+                        self.plain(self.tr("set.actions.shortcut"), w),
+                        self.radios(
+                            "action-shortcut",
+                            digits,
+                            Option.Some(keys),
+                            w,
+                            |app: &mut FastDir, ix: usize| app.draft(|d: &mut ActionEditor| {
+                                d.shortcut = if ix >= 1 && ix <= 9 { Option.Some(ix as u8) } else { Option.None }
+                            }),
+                        ),
+                    ])),
+                ui.wrap_row(flags, w, ui.s(16.0)),
+                self.buttons(w, List.from([
+                        ui
+                            .button("action-editor-cancel")
+                            .look(Look.Outline)
+                            .size(Size.Small)
+                            .label(self.tr("action.cancel"))
+                            .over(paper)
+                            .on(act(|app: &mut FastDir| { app.action_editor = Option.None })),
+                        ui
+                            .button("action-editor-save")
+                            .look(Look.Primary)
+                            .size(Size.Small)
+                            .label(self.tr("set.actions.save"))
+                            .over(paper)
+                            .on(act(|app: &mut FastDir| app.save_action())),
+                    ])),
+            ]), gap)
+        self.framed(form, w, gap, gap)
+    }
+}

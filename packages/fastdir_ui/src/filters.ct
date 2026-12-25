@@ -1,0 +1,298 @@
+/// The search box and the size, extension and date filters.
+
+use fastdir_core.filter.{DEFAULT_PATH_LIMIT, Filter, Finder}
+use fastdir_locale
+use radish.{Element, Kind}
+
+use app.{FastDir, Msg, act, fill_in}
+use icon.Icon
+use kit.{Btn, Look, Size, hflex, vflex}
+use lists.ListTab
+use overlay.Dialog
+use paint.Ui
+
+/// The text in the filter controls. It is only parsed when the user changes something, so a
+/// partially typed date never disturbs the current view.
+struct FilterForm : Clone {
+    query: String,
+    min_size: String,
+    extension: String,
+    modified_after: String,
+    modified_before: String,
+    /// The cleanup check (empty folders, zero-byte files, long paths).
+    finder: Option<Finder>,
+    /// Path length limit for the long-paths check; empty means the default.
+    path_limit: String,
+    /// The finder chosen in the open dialog. Cancel leaves the filter alone.
+    draft: Option<Finder>,
+}
+
+FilterForm {
+    fn new(): FilterForm {
+        FilterForm {
+            query: String.new(),
+            min_size: String.new(),
+            extension: String.new(),
+            modified_after: String.new(),
+            modified_before: String.new(),
+            finder: Option.None,
+            path_limit: String.new(),
+            draft: Option.None,
+        }
+    }
+
+    /// Number of attribute filters set (the search text is not counted).
+    fn active_count(&self): usize {
+        let mut n: usize = 0
+        for s in [&self.min_size, &self.extension, &self.modified_after, &self.modified_before] {
+            if !s.trim().is_empty() {
+                n += 1
+            }
+        }
+        if self.finder.is_some() {
+            n + 1
+        } else {
+            n
+        }
+    }
+
+    /// Parse the form into a filter, with errors in `lang`.
+    fn parse(&self, lang: str): Result<Filter, String> {
+        let typed = self.path_limit.trim()
+        let mut limit = DEFAULT_PATH_LIMIT
+        if !typed.is_empty() {
+            limit = match usize.parse(typed) {
+                Result.Ok(n) if n > 0 => n,
+                _ => return Result.Err(fill_in(lang, "filter.err_limit", [("input", typed)])),
+            }
+        }
+        let filter = Filter.parse_in(
+            self.query,
+            self.min_size,
+            self.extension,
+            self.modified_after,
+            self.modified_before,
+            lang,
+        )?
+        Result.Ok(filter.with_finder(self.finder, limit))
+    }
+}
+
+priv const FIELDS: [str; 5] = ["filter-min", "filter-ext", "filter-after", "filter-before", "filter-limit"]
+
+FastDir {
+    /// The search box changed: keep the attribute filters and re-filter live.
+    fn set_filter_query(&mut self, query: str) {
+        if self.filter_form.query.as_str() == query {
+            return
+        }
+        self.filter_form.query = query.to_string()
+        // The dialog only accepts valid values, so this cannot fail here.
+        if let Result.Ok(filter) = self.filter_form.parse(self.lang()) {
+            self.use_filter(filter)
+        }
+    }
+
+    priv fn use_filter(&mut self, filter: Filter) {
+        self.filter = filter
+        self.tab = ListTab.Tree
+        self.marked.clear()
+        self.anchor = Option.None
+        self.rebuild_rows()
+    }
+
+    /// Apply the dialog and close it when its values are valid.
+    priv fn apply_filters(&mut self) {
+        let mut form = self.filter_form.clone()
+        form.min_size = self.ui.field_text("filter-min")
+        form.extension = self.ui.field_text("filter-ext")
+        form.modified_after = self.ui.field_text("filter-after")
+        form.modified_before = self.ui.field_text("filter-before")
+        form.path_limit = self.ui.field_text("filter-limit")
+        form.finder = form.draft
+        match form.parse(self.lang()) {
+            Result.Ok(filter) => {
+                self.filter_form = form
+                self.use_filter(filter)
+                self.close_dialog()
+            }
+            Result.Err(problem) => {
+                let title = self.tr("filter.rejected")
+                self.notify_warning(title, problem)
+            }
+        }
+    }
+
+    /// Forget the search text and the attribute filters without touching the rows.
+    fn drop_filters(&mut self) {
+        self.filter_form = FilterForm.new()
+        self.filter = Filter.default_filter()
+        self.ui.set_field("search", "")
+    }
+
+    /// Remove the search text and every attribute filter.
+    fn clear_filters(&mut self) {
+        self.drop_filters()
+        self.set_selected_owner(Option.None)
+        self.use_filter(Filter.default_filter())
+    }
+
+    fn focus_search(&mut self) {
+        if self.is_ready() {
+            self.leave_treemap()
+            self.focus = app.Focus.Search
+            self.focus_field("search")
+        }
+    }
+
+    fn open_filters(&mut self) {
+        if !self.is_ready() {
+            return
+        }
+        let form = self.filter_form.clone()
+        self.ui.set_field("filter-min", form.min_size)
+        self.ui.set_field("filter-ext", form.extension)
+        self.ui.set_field("filter-after", form.modified_after)
+        self.ui.set_field("filter-before", form.modified_before)
+        self.ui.set_field("filter-limit", form.path_limit)
+        self.filter_form.draft = form.finder
+        let title = self.tr("filter.title")
+        self.open_dialog(
+            Dialog.new(title, 480.0).body(|app: &FastDir, w: f64| app.filter_body(w)).footer(|app: &FastDir, w: f64| {
+                    let ui = &app.ui
+                    app.buttons(w, List.from([
+                            ui
+                                .button("filters-clear")
+                                .look(Look.Outline)
+                                .label(app.tr("action.clear"))
+                                .on(act(|app: &mut FastDir| {
+                                        for id in FIELDS {
+                                            app.ui.set_field(id, "")
+                                        }
+                                        app.clear_filters()
+                                        app.close_dialog()
+                                    })),
+                            ui
+                                .button("filters-cancel")
+                                .look(Look.Outline)
+                                .label(app.tr("action.cancel"))
+                                .on(
+                                    act(|app: &mut FastDir| app.close_dialog()),
+                                ),
+                            ui
+                                .button("filters-apply")
+                                .look(Look.Primary)
+                                .label(app.tr("action.apply"))
+                                .on(
+                                    act(|app: &mut FastDir| app.apply_filters()),
+                                ),
+                        ]))
+                }),
+        )
+    }
+
+    /// A caption above a small field.
+    fn captioned(&self, id: str, caption: str, hint: str, width: f64, last: bool = false): Element<Msg> {
+        let ui = &self.ui
+        let small = ui.style(12.0, ui.c.muted_fg, ui.c.background)
+        vflex(List.from([
+                ui.flexible(caption, small),
+                (if last { ui.field(id, width).flush() } else { ui.field(id, width) })
+                    .size(Size.Small)
+                    .hint(hint)
+                    .called(caption)
+                    .build(),
+            ]), ui.s(4.0)).width(width)
+    }
+
+    priv fn filter_body(&self, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let small = ui.style(12.0, ui.c.muted_fg, ui.c.background)
+        let gap = ui.s(12.0)
+        // The second field starts between two pixels when the width is odd; GPUI rounds that down.
+        let half = ui.px((width - gap) / 2.0)
+        let date = self.tr("filter.date_ph")
+        let mut parts = List.from([
+            self.captioned("filter-min", self.tr("filter.min_size"), self.tr("filter.ex_size"), width),
+            self.captioned("filter-ext", self.tr("filter.ext"), self.tr("filter.ex_ext"), width),
+            hflex(List.from([
+                    self.captioned("filter-after", self.tr("filter.after"), date, half),
+                    self.captioned("filter-before", self.tr("filter.before"), date, width - gap - half),
+                ]), gap),
+            ui.paragraph(self.tr("filter.hint"), small, width),
+            ui.paragraph(self.tr("filter.finder"), small, width),
+        ])
+        let mut options = List<Element<Msg>>.new()
+        let choices: [(str, Option<Finder>); 4] = [
+            ("filter.finder_none", Option.None),
+            ("filter.finder_empty", Option.Some(Finder.EmptyFolders)),
+            ("filter.finder_zero", Option.Some(Finder.ZeroByteFiles)),
+            ("filter.finder_long", Option.Some(Finder.LongPaths)),
+        ]
+        for (key, finder) in choices {
+            let on = self.filter_form.draft == finder
+            options.push(
+                ui.choice(
+                    key,
+                    true,
+                    on,
+                    false,
+                    self.tr(key),
+                    false,
+                    ui.c.background,
+                    act(|app: &mut FastDir| { app.filter_form.draft = finder }),
+                    width,
+                ),
+            )
+        }
+        parts.push(vflex(options, gap))
+        parts.push(
+            self.captioned("filter-limit", self.tr("filter.path_limit"), "{DEFAULT_PATH_LIMIT}", width, last: true),
+        )
+        vflex(parts, gap)
+    }
+
+    /// The search field of the toolbar.
+    fn search_field(&self, ui: &Ui): Element<Msg> {
+        ui
+            .field("search", ui.s(240.0))
+            .size(Size.Small)
+            .hint(self.mod_tip("search.placeholder"))
+            .cleanable(self.tr("action.clear"))
+            .disabled(!self.is_ready())
+            .prefix(Icon.Search)
+            .on_change(|text: str| {
+                let query = text.to_string()
+                act(|app: &mut FastDir| app.set_filter_query(query))
+            })
+            .on_enter(act(|app: &mut FastDir| {
+                    app.focus_main()
+                    app.toggle_item()
+                }))
+            .build()
+    }
+
+    fn filter_button(&self, ui: &Ui): Btn {
+        let active = self.filter_form.active_count()
+        let label = if active > 0 { self.tr_fmt("filter.active", [("n", "{active}")]) } else { self.tr("filter.plain") }
+        ui
+            .tool("filters", Icon.Funnel, self.mod_tip("filter.tooltip"))
+            .label(label)
+            .disabled(!self.is_ready())
+            .on(act(|app: &mut FastDir| app.open_filters()))
+    }
+}
+
+test "the filter form counts attributes and checks the path limit" {
+    let mut form = FilterForm.new()
+    form.query = "abc".to_string()
+    assert_eq(form.active_count(), 0)?
+    form.min_size = "10 MB".to_string()
+    form.finder = Option.Some(Finder.LongPaths)
+    assert_eq(form.active_count(), 2)?
+    assert(form.parse("en").is_ok())?
+    form.path_limit = "0".to_string()
+    assert(form.parse("en").is_err())?
+    form.path_limit = "300".to_string()
+    assert(form.parse("en").is_ok())?
+}

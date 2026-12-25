@@ -1,0 +1,2462 @@
+use std.atomic.{AtomicBool, AtomicUsize}
+use std.channel.{Channel, TryRecv}
+use std.sync.Mutex
+
+use fastdir_locale.wide.{decode_utf16_z, encode_utf16_z}
+
+use fsops
+/// Fast NTFS scanning by reading the Master File Table directly.
+///
+/// Walking directories costs one kernel round trip per folder (plus the index
+/// lookups behind it). Every file on an NTFS volume, however, already has a
+/// fixed-size record in the MFT that holds its names (with the parent folder's
+/// record number), its timestamps, its attributes and the sizes of its data
+/// stream. Reading the MFT sequentially from the raw volume and linking records
+/// to their parents rebuilds the same tree in a fraction of the time, because
+/// the reads are large and sequential instead of one small random read per
+/// folder.
+///
+/// This path is opt-in (`ScanOptions.use_mft`) and only works when the process
+/// can open the raw volume, which on Windows means running as administrator.
+/// Whenever it cannot be used (another file system, no privileges, a network
+/// share, an option the MFT reader does not support, a corrupt MFT) `scan`
+/// returns `Option.None` and the caller falls back to the regular directory
+/// walk, so the results never depend on which path ran.
+///
+/// The record parsing and the tree building are plain Carrot over byte buffers,
+/// so they build and are tested on every platform; only reading the volume is
+/// Windows-specific.
+
+use model.{Arena, DirBuilder, NO_OWNER, Node, NodeKind, STREAMS_NAME, Subtree, Tree}
+use scanner.{
+    ExcludedDir,
+    LinkTracker,
+    Progress,
+    ScanOptions,
+    Streams,
+    default_thread_count,
+    excluded_dirs,
+    is_content_stream,
+    round_up,
+}
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Record number of the volume's root folder.
+const ROOT_RECORD: u64 = 5
+/// Records below this number are NTFS metadata files (`$MFT`, `$LogFile`, ...).
+priv const FIRST_USER_RECORD: u64 = 16
+/// Low 48 bits of a file reference are the record number.
+priv const RECORD_MASK: u64 = 281474976710655
+/// Cap against corrupt MFT cycles.
+priv const MAX_DEPTH: usize = 16384
+
+// Record header flags.
+priv const RECORD_IN_USE: u16 = 1
+priv const RECORD_IS_DIR: u16 = 2
+
+// Attribute type codes.
+priv const ATTR_STANDARD_INFORMATION: u32 = 16
+priv const ATTR_ATTRIBUTE_LIST: u32 = 32
+priv const ATTR_FILE_NAME: u32 = 48
+priv const ATTR_DATA: u32 = 128
+priv const ATTR_END: u32 = 4294967295
+
+// Attribute header flags.
+priv const ATTR_FLAG_COMPRESSED: u16 = 1
+priv const ATTR_FLAG_SPARSE: u16 = 32768
+
+// `$FILE_NAME` namespace for DOS (8.3) alias names.
+priv const NAMESPACE_DOS: u8 = 2
+
+// Windows file attributes (plain numbers so this builds everywhere).
+priv const FILE_ATTRIBUTE_HIDDEN: u32 = 2
+priv const FILE_ATTRIBUTE_SYSTEM: u32 = 4
+priv const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 512
+priv const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 1024
+priv const FILE_ATTRIBUTE_COMPRESSED: u32 = 2048
+/// `FILE_ATTRIBUTE_OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS`.
+priv const CLOUD_RECALL_ATTRIBUTES: u32 = 4460544
+
+/// Named stream holding the data of a WOF-compressed (CompactOS) file.
+priv const WOF_STREAM: str = "WofCompressedData"
+
+/// Bytes read from the raw volume per request (8 MiB).
+priv const CHUNK_BYTES: usize = 8388608
+
+// ---------------------------------------------------------------------------
+// Win32 C FFI for raw NTFS volume reading
+// ---------------------------------------------------------------------------
+
+priv struct FileTimeMft : C, Copy, Clone {
+    dw_low_date_time: u32,
+    dw_high_date_time: u32,
+}
+
+priv struct ByHandleFileInfo : C, Copy, Clone {
+    dw_file_attributes: u32,
+    ft_creation_time: FileTimeMft,
+    ft_last_access_time: FileTimeMft,
+    ft_last_write_time: FileTimeMft,
+    dw_volume_serial_number: u32,
+    n_file_size_high: u32,
+    n_file_size_low: u32,
+    n_number_of_links: u32,
+    n_file_index_high: u32,
+    n_file_index_low: u32,
+}
+
+priv struct OverlappedWin : C, Copy, Clone {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    h_event: usize,
+}
+
+priv struct NtfsVolumeDataBuffer : C, Copy, Clone {
+    volume_serial_number: i64,
+    number_sectors: i64,
+    total_clusters: i64,
+    free_clusters: i64,
+    total_reserved: i64,
+    bytes_per_sector: u32,
+    bytes_per_cluster: u32,
+    bytes_per_file_record_segment: u32,
+    clusters_per_file_record_segment: u32,
+    mft_valid_data_length: i64,
+    mft_start_lcn: i64,
+    mft2_start_lcn: i64,
+    mft_zone_start: i64,
+    mft_zone_end: i64,
+}
+
+c {
+    fn CreateFileW(
+        lp_file_name: CPtr<u16>,
+        dw_desired_access: u32,
+        dw_share_mode: u32,
+        lp_security_attributes: CPtr<CVoid>,
+        dw_creation_disposition: u32,
+        dw_flags_and_attributes: u32,
+        h_template_file: CPtr<CVoid>,
+    ): CPtr<CVoid>
+    fn CloseHandle(h_object: CPtr<CVoid>): i32
+    fn ReadFile(
+        h_file: CPtr<CVoid>,
+        lp_buffer: CPtr<u8>,
+        n_number_of_bytes_to_read: u32,
+        lp_number_of_bytes_read: CPtr<u32>,
+        lp_overlapped: CPtr<OverlappedWin>,
+    ): i32
+    fn DeviceIoControl(
+        h_device: CPtr<CVoid>,
+        dw_io_control_code: u32,
+        lp_in_buffer: CPtr<CVoid>,
+        n_in_buffer_size: u32,
+        lp_out_buffer: CPtr<CVoid>,
+        n_out_buffer_size: u32,
+        lp_bytes_returned: CPtr<u32>,
+        lp_overlapped: CPtr<CVoid>,
+    ): i32
+    fn GetFileInformationByHandle(
+        h_file: CPtr<CVoid>,
+        lp_file_information: CPtr<ByHandleFileInfo>,
+    ): i32
+    fn GetVolumeInformationW(
+        lp_root_path_name: CPtr<u16>,
+        lp_volume_name_buffer: CPtr<u16>,
+        n_volume_name_size: u32,
+        lp_volume_serial_number: CPtr<u32>,
+        lp_maximum_component_length: CPtr<u32>,
+        lp_file_system_flags: CPtr<u32>,
+        lp_file_system_name_buffer: CPtr<u16>,
+        n_file_system_name_size: u32,
+    ): i32
+    fn GetVolumePathNameW(
+        lpsz_file_name: CPtr<u16>,
+        lpsz_volume_path_name: CPtr<u16>,
+        cch_buffer_length: u32,
+    ): i32
+    fn GetVolumeNameForVolumeMountPointW(
+        lpsz_volume_mount_point: CPtr<u16>,
+        lpsz_volume_name: CPtr<u16>,
+        cch_buffer_length: u32,
+    ): i32
+}
+
+priv const GENERIC_READ: u32 = 2147483648
+priv const FILE_READ_ATTRIBUTES: u32 = 128
+priv const FILE_SHARE_READ: u32 = 1
+priv const FILE_SHARE_WRITE: u32 = 2
+priv const FILE_SHARE_DELETE: u32 = 4
+priv const OPEN_EXISTING: u32 = 3
+priv const FILE_FLAG_BACKUP_SEMANTICS: u32 = 33554432
+priv const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 589924
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Scan `root` by reading the MFT of the NTFS volume it lives on.
+///
+/// Returns `Option.None` when the MFT cannot be used for this scan; the caller
+/// then walks the directories instead. A cancelled scan still returns `Some`
+/// (an empty or partial tree), so cancelling never triggers the slow fallback.
+fn scan(root: &path.Path, name: str, progress: &Progress, options: &ScanOptions): Option<Subtree> {
+    if !supports(options) {
+        return Option.None
+    }
+    let Option.Some(volume) = read_volume(root, progress) else {
+        return Option.None
+    }
+    if progress.cancelled() {
+        let mut arena = Arena.new()
+        let node = DirBuilder.new(0).commit(&mut arena)
+        return Option.Some(Subtree.new(arena, name, node))
+    }
+    let index = volume.index
+    if !index.is_dir(volume.root) {
+        return Option.None
+    }
+    Option.Some(build_subtree(&index, volume.root, root, name, volume.cluster, progress, options))
+}
+
+/// `true` when the MFT reader honours every option the scan asked for.
+/// Following junctions needs the target's path resolution, and owners need
+/// a security query per file: both are left to the directory walk.
+fn supports(options: &ScanOptions): bool {
+    options.use_mft && !options.follow_junctions && !options.collect_owners
+}
+
+// ---------------------------------------------------------------------------
+// Record model & indexing
+// ---------------------------------------------------------------------------
+
+/// One name of a file: its parent folder (full file reference, with sequence
+/// number) and the name itself.
+struct Name : Clone, Debug, Eq {
+    parent: u64,
+    name: String,
+}
+
+/// What the tree needs from one MFT record, after extension records are merged.
+struct Record : Clone, Debug, Default {
+    size: u64,
+    alloc: u64,
+    wof: u64,
+    streams: Streams,
+    modified: i64,
+    attrs: u32,
+    seq: u16,
+    flags: u16,
+    names: List<Name>,
+}
+
+Record {
+    priv fn new(): Record {
+        Record {
+            size: 0,
+            alloc: 0,
+            wof: 0,
+            streams: Streams.new(),
+            modified: 0,
+            attrs: 0,
+            seq: 0,
+            flags: 0,
+            names: List<Name>.new(),
+        }
+    }
+
+    priv fn in_use(&self): bool {
+        (self.flags & RECORD_IN_USE) != 0
+    }
+
+    priv fn is_dir(&self): bool {
+        (self.flags & RECORD_IS_DIR) != 0
+    }
+
+    priv fn hidden(&self): bool {
+        (self.attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0
+    }
+
+    priv fn cloud(&self): bool {
+        (self.attrs & CLOUD_RECALL_ATTRIBUTES) != 0
+    }
+
+    priv fn reparse(&self): bool {
+        (self.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+
+    priv fn disk_size(&self, cluster: u64): u64 {
+        if self.cloud() {
+            return self.alloc
+        }
+        let special =
+            (self.attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_REPARSE_POINT)) != 0
+            || (self.alloc == 0 && self.size > 0)
+        if !special {
+            round_up(self.size, cluster)
+        } else if self.alloc > 0 {
+            self.alloc
+        } else if self.size == 0 {
+            0
+        } else if self.wof > 0 {
+            self.wof
+        } else {
+            round_up(self.size, cluster)
+        }
+    }
+}
+
+/// The parsed contents of one MFT record, before extension records are merged.
+struct Parsed : Debug, Default, Eq {
+    base: u64,
+    seq: u16,
+    flags: u16,
+    info: Option<(i64, u32)>,
+    names: List<Name>,
+    data: Option<(u64, u64)>,
+    wof: Option<u64>,
+    streams: Streams,
+}
+
+/// Every record of one volume, indexed by record number, and the children of
+/// every folder.
+struct MftIndex {
+    records: List<Record>,
+    child_start: List<u32>,
+    children: List<(u32, u16)>,
+}
+
+priv fn valid_parent(records: [Record], child: usize, nm_parent: u64): Option<usize> {
+    let parent = (nm_parent & RECORD_MASK) as usize
+    let seq = (nm_parent >> 48) as u16
+    if parent >= records.len() {
+        return Option.None
+    }
+    let p = &records[parent]
+    let attachable =
+        (child as u64) >= FIRST_USER_RECORD
+        && parent != child
+        && p.in_use()
+        && p.is_dir()
+        && (seq == 0 || p.seq == 0 || seq == p.seq)
+    if attachable {
+        Option.Some(parent)
+    } else {
+        Option.None
+    }
+}
+
+MftIndex {
+    fn new(records_in: List<Record>, extensions: List<Parsed>): MftIndex {
+        let mut records = records_in
+        merge_extensions(&mut records, extensions)
+        let n = records.len()
+        let mut counts: List<u32> = .with_capacity(n + 1)
+        for _ in 0..(n + 1) {
+            counts.push(0 as u32)
+        }
+        for i in 0..n {
+            if !records[i].in_use() {
+                continue
+            }
+            for nm in records[i].names.iter() {
+                if let Option.Some(p) = valid_parent(records.as_slice(), i, nm.parent) {
+                    counts[p + 1] += 1
+                }
+            }
+        }
+        for i in 1..(n + 1) {
+            counts[i] += counts[i - 1]
+        }
+        let child_start = counts.clone()
+        let mut fill = counts
+        let total_kids = child_start[n] as usize
+        let mut children: List<(u32, u16)> = .with_capacity(total_kids)
+        for _ in 0..total_kids {
+            children.push((0 as u32, 0 as u16))
+        }
+        for i in 0..n {
+            if !records[i].in_use() {
+                continue
+            }
+            for (k, nm) in records[i].names.iter().enumerate() {
+                if let Option.Some(p) = valid_parent(records.as_slice(), i, nm.parent) {
+                    let pos = fill[p] as usize
+                    children[pos] = (i as u32, k as u16)
+                    fill[p] += 1
+                }
+            }
+        }
+        MftIndex {
+            records: records,
+            child_start: child_start,
+            children: children,
+        }
+    }
+
+    fn is_dir(&self, record: u64): bool {
+        let ix = record as usize
+        if ix < self.records.len() {
+            self.records[ix].in_use() && self.records[ix].is_dir()
+        } else {
+            false
+        }
+    }
+
+    fn children(&self, dir: u64): [(u32, u16)] {
+        let d = dir as usize
+        if d + 1 >= self.child_start.len() {
+            return self.children.as_slice()[0..0]
+        }
+        let lo = self.child_start[d] as usize
+        let hi = self.child_start[d + 1] as usize
+        self.children.as_slice()[lo..hi]
+    }
+}
+
+priv fn merge_extensions(records: &mut List<Record>, extensions: List<Parsed>) {
+    for ext in extensions.into_iter() {
+        let bix = ext.base as usize
+        if bix >= records.len() {
+            continue
+        }
+        if !records[bix].in_use() {
+            continue
+        }
+        if !ext.names.is_empty() {
+            records[bix].names.append(ext.names)
+        }
+        if let Option.Some((size, alloc)) = ext.data {
+            records[bix].size = size
+            records[bix].alloc = alloc
+        }
+        if let Option.Some(wof) = ext.wof {
+            records[bix].wof = wof
+        }
+        records[bix].streams.add(ext.streams)
+        if let Option.Some((modified, attrs)) = ext.info {
+            records[bix].modified = modified
+            records[bix].attrs = attrs
+        }
+    }
+}
+
+fn into_record(parsed: Parsed): Result<Record, Parsed> {
+    if parsed.base != 0 {
+        return Result.Err(parsed)
+    }
+    let (modified, attrs) = match parsed.info {
+        Option.Some(v) => v,
+        Option.None => (0 as i64, 0 as u32),
+    }
+    let (size, alloc) = match parsed.data {
+        Option.Some(v) => v,
+        Option.None => (0 as u64, 0 as u64),
+    }
+    let wof = match parsed.wof {
+        Option.Some(v) => v,
+        Option.None => 0 as u64,
+    }
+    Result.Ok(Record {
+        size: size,
+        alloc: alloc,
+        wof: wof,
+        streams: parsed.streams,
+        modified: modified,
+        attrs: attrs,
+        seq: parsed.seq,
+        flags: parsed.flags,
+        names: parsed.names,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Low-level binary parsing
+// ---------------------------------------------------------------------------
+
+priv fn u16_at(b: [u8], off: usize): Option<u16> {
+    if off + 2 > b.len() {
+        return Option.None
+    }
+    let v = (b[off] as u16) | ((b[off + 1] as u16) << 8)
+    Option.Some(v)
+}
+
+priv fn u32_at(b: [u8], off: usize): Option<u32> {
+    if off + 4 > b.len() {
+        return Option.None
+    }
+    let v = (b[off] as u32) | ((b[off + 1] as u32) << 8) | ((b[off + 2] as u32) << 16) | ((b[off + 3] as u32) << 24)
+    Option.Some(v)
+}
+
+priv fn u64_at(b: [u8], off: usize): Option<u64> {
+    if off + 8 > b.len() {
+        return Option.None
+    }
+    let lo = (b[off] as u64) | ((b[off + 1] as u64) << 8) | ((b[off + 2] as u64) << 16) | ((b[off + 3] as u64) << 24)
+    let hi =
+        (b[off + 4] as u64) | ((b[off + 5] as u64) << 8) | ((b[off + 6] as u64) << 16) | ((b[off + 7] as u64) << 24)
+    Option.Some(lo | (hi << 32))
+}
+
+priv fn decode_utf16_le_bytes(raw: [u8]): String {
+    let count = raw.len() / 2
+    let mut out = String.with_capacity(count)
+    let mut i: usize = 0
+    while i < count {
+        let u = (raw[i * 2] as u32) | ((raw[i * 2 + 1] as u32) << 8)
+        if u < 128 {
+            out.push((u as u8) as char)
+            i += 1
+            continue
+        }
+        if u >= 55296 && u <= 56319 && i + 1 < count {
+            let low = (raw[(i + 1) * 2] as u32) | ((raw[(i + 1) * 2 + 1] as u32) << 8)
+            if low >= 56320 && low <= 57343 {
+                let cp = 65536 + ((u - 55296) << 10) + (low - 56320)
+                if let Option.Some(ch) = cp.to_char() {
+                    out.push(ch)
+                } else {
+                    out.push('\u{FFFD}')
+                }
+                i += 2
+                continue
+            }
+        }
+        if u >= 55296 && u <= 57343 {
+            out.push('\u{FFFD}')
+        } else if let Option.Some(ch) = u.to_char() {
+            out.push(ch)
+        } else {
+            out.push('\u{FFFD}')
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn utf16_bytes_eq_ascii(raw: [u8], expected: str): bool {
+    if raw.len() != expected.len() * 2 {
+        return false
+    }
+    let eb = expected.as_bytes()
+    for i in 0..eb.len() {
+        if raw[i * 2] != eb[i] || raw[i * 2 + 1] != 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn filetime_to_unix(t: i64): i64 {
+    t / 10000000 - 11644473600
+}
+
+priv fn next_mult_8(n: u64): u64 {
+    (n + 7) & (7 ^ 18446744073709551615)
+}
+
+priv fn next_mult_8_usize(n: usize): usize {
+    let rem = n % 8
+    if rem == 0 {
+        n
+    } else {
+        n + (8 - rem)
+    }
+}
+
+/// Undo the update-sequence protection of a multi-sector record inside `buf[base..(base+len)]`.
+fn apply_fixup(buf: &mut List<u8>): bool {
+    let len = buf.len()
+    apply_fixup_range(buf, 0, len)
+}
+
+priv fn apply_fixup_range(buf: &mut List<u8>, base: usize, len: usize): bool {
+    let stride: usize = 512
+    let slice = buf.as_slice()[base..(base + len)]
+    let Option.Some(off_u16) = u16_at(slice, 4) else {
+        return false
+    }
+    let Option.Some(count_u16) = u16_at(slice, 6) else {
+        return false
+    }
+    let off = off_u16 as usize
+    let count = count_u16 as usize
+    if count == 0 || (count - 1) * stride > len || off + count * 2 > len {
+        return false
+    }
+    let usn0 = buf[base + off]
+    let usn1 = buf[base + off + 1]
+    for i in 1..count {
+        let end = i * stride - 2
+        if buf[base + end] != usn0 || buf[base + end + 1] != usn1 {
+            return false
+        }
+        let saved = off + i * 2
+        buf[base + end] = buf[base + saved]
+        buf[base + end + 1] = buf[base + saved + 1]
+    }
+    true
+}
+
+priv fn is_file_record(rec: [u8]): bool {
+    rec.len() >= 4 && rec[0] == 70 && rec[1] == 73 && rec[2] == 76 && rec[3] == 69
+}
+
+priv fn attr_stream_sizes(raw: [u8], resident: bool, flags: u16): Option<(u64, u64)> {
+    if resident {
+        let Option.Some(len) = u32_at(raw, 16) else {
+            return Option.None
+        }
+        let Option.Some(off) = u16_at(raw, 20) else {
+            return Option.None
+        }
+        let start = off as usize
+        let end = start + (len as usize)
+        if end < start || end > raw.len() {
+            return Option.None
+        }
+        let sz = len as u64
+        return Option.Some((sz, next_mult_8(sz)))
+    }
+    let Option.Some(start_vcn) = u64_at(raw, 16) else {
+        return Option.None
+    }
+    if start_vcn != 0 {
+        return Option.None
+    }
+    let Option.Some(allocated) = u64_at(raw, 40) else {
+        return Option.None
+    }
+    let Option.Some(size) = u64_at(raw, 48) else {
+        return Option.None
+    }
+    let alloc = if (flags & (ATTR_FLAG_COMPRESSED | ATTR_FLAG_SPARSE)) != 0 {
+        match u64_at(raw, 64) {
+            Option.Some(c) => c,
+            Option.None => return Option.None,
+        }
+    } else {
+        allocated
+    }
+    Option.Some((size, alloc))
+}
+
+priv fn attr_resident_value(raw: [u8], resident: bool): Option<[u8]> {
+    if !resident {
+        return Option.None
+    }
+    let Option.Some(len) = u32_at(raw, 16) else {
+        return Option.None
+    }
+    let Option.Some(off) = u16_at(raw, 20) else {
+        return Option.None
+    }
+    let start = off as usize
+    let end = start + (len as usize)
+    if end < start || end > raw.len() {
+        return Option.None
+    }
+    Option.Some(raw[start..end])
+}
+
+/// Parse one MFT record in place (applies fixup). Returns `Option.None` for
+/// an unused, empty or damaged record.
+fn parse_record(buf: &mut List<u8>): Option<Parsed> {
+    let len = buf.len()
+    parse_record_range(buf, 0, len)
+}
+
+priv fn parse_record_range(buf: &mut List<u8>, base: usize, rec_len: usize): Option<Parsed> {
+    if !is_file_record(buf.as_slice()[base..(base + rec_len)]) || !apply_fixup_range(buf, base, rec_len) {
+        return Option.None
+    }
+    let rec = buf.as_slice()[base..(base + rec_len)]
+    let Option.Some(flags) = u16_at(rec, 22) else {
+        return Option.None
+    }
+    if (flags & RECORD_IN_USE) == 0 {
+        return Option.None
+    }
+    let Option.Some(base_raw) = u64_at(rec, 32) else {
+        return Option.None
+    }
+    let Option.Some(seq) = u16_at(rec, 16) else {
+        return Option.None
+    }
+    let mut parsed = Parsed {
+        base: base_raw & RECORD_MASK,
+        seq: seq,
+        flags: flags & (RECORD_IN_USE | RECORD_IS_DIR),
+        info: Option.None,
+        names: List<Name>.new(),
+        data: Option.None,
+        wof: Option.None,
+        streams: Streams.new(),
+    }
+
+    let used = match u32_at(rec, 24) {
+        Option.Some(u) => {
+            let ux = u as usize
+            if ux < rec.len() {
+                ux
+            } else {
+                rec.len()
+            }
+        }
+        Option.None => 0,
+    }
+    let mut off = match u16_at(rec, 20) {
+        Option.Some(o) => o as usize,
+        Option.None => return Option.Some(parsed),
+    }
+
+    while off + 16 <= used {
+        let Option.Some(kind) = u32_at(rec, off) else {
+            break
+        }
+        if kind == ATTR_END {
+            break
+        }
+        let Option.Some(len_u32) = u32_at(rec, off + 4) else {
+            break
+        }
+        let len = len_u32 as usize
+        if len < 16 || off + len > used {
+            break
+        }
+        let raw = rec[off..(off + len)]
+        let resident = raw[8] == 0
+        let name_len = (raw[9] as usize) * 2
+        let Option.Some(name_off_u16) = u16_at(raw, 10) else {
+            break
+        }
+        let name_off = name_off_u16 as usize
+        let empty_u8: [u8; 0] = []
+        let name_bytes = if name_off + name_len <= raw.len() {
+            raw[name_off..(name_off + name_len)]
+        } else {
+            empty_u8[0..0]
+        }
+        let Option.Some(aflags) = u16_at(raw, 12) else {
+            break
+        }
+
+        if kind == ATTR_STANDARD_INFORMATION {
+            if let Option.Some(v) = attr_resident_value(raw, resident) {
+                if let Option.Some(mod_ft) = u64_at(v, 8) {
+                    if let Option.Some(attrs) = u32_at(v, 32) {
+                        parsed.info = Option.Some((filetime_to_unix(mod_ft as i64), attrs))
+                    }
+                }
+            }
+        } else if kind == ATTR_FILE_NAME {
+            if let Option.Some(v) = attr_resident_value(raw, resident) {
+                if v.len() >= 66 {
+                    if let Option.Some(parent) = u64_at(v, 0) {
+                        let nlen = v[64] as usize
+                        let ns = v[65]
+                        if ns != NAMESPACE_DOS && 66 + nlen * 2 <= v.len() {
+                            let nm = decode_utf16_le_bytes(v[66..(66 + nlen * 2)])
+                            parsed.names.push(Name { parent: parent, name: nm })
+                        }
+                    }
+                }
+            }
+        } else if kind == ATTR_DATA {
+            if name_bytes.is_empty() {
+                if let Option.Some(sizes) = attr_stream_sizes(raw, resident, aflags) {
+                    parsed.data = Option.Some(sizes)
+                }
+            } else if utf16_bytes_eq_ascii(name_bytes, WOF_STREAM) {
+                if let Option.Some((sz, al)) = attr_stream_sizes(raw, resident, aflags) {
+                    parsed.wof = Option.Some(if resident { sz } else { al })
+                }
+            } else if let Option.Some((sz, al)) = attr_stream_sizes(raw, resident, aflags) {
+                let sname = decode_utf16_le_bytes(name_bytes)
+                if !is_content_stream(sname) {
+                    parsed.streams.add(Streams { size: sz, disk_size: al })
+                }
+            }
+        }
+        off += len
+    }
+    Option.Some(parsed)
+}
+
+// ---------------------------------------------------------------------------
+// Data runs & $MFT layout
+// ---------------------------------------------------------------------------
+
+/// A contiguous range of clusters, or a sparse hole (`lcn: None`).
+struct Run : Copy, Clone, Debug, Eq {
+    lcn: Option<u64>,
+    clusters: u64,
+}
+
+/// Decode NTFS mapping pairs into cluster runs. `Option.None` on malformed input.
+fn decode_runs(bytes_in: [u8]): Option<List<Run>> {
+    let mut runs: List<Run> = .new()
+    let mut lcn: i64 = 0
+    let mut pos: usize = 0
+    let n = bytes_in.len()
+    while pos < n {
+        let header = bytes_in[pos]
+        pos += 1
+        if header == 0 {
+            return Option.Some(runs)
+        }
+        let len_size = (header & 15) as usize
+        let off_size = (header >> 4) as usize
+        if len_size == 0 || len_size > 8 || off_size > 8 || pos + len_size + off_size > n {
+            return Option.None
+        }
+        let mut clusters: u64 = 0
+        for i in 0..len_size {
+            clusters = clusters | ((bytes_in[pos + i] as u64) << ((8 * i) as u32))
+        }
+        pos += len_size
+        let run_lcn: Option<u64> = if off_size == 0 {
+            Option.None
+        } else {
+            let mut delta: i64 = 0
+            for i in 0..off_size {
+                delta = delta | ((bytes_in[pos + i] as i64) << ((8 * i) as u32))
+            }
+            pos += off_size
+            let shift: u32 = 64 - ((8 * off_size) as u32)
+            delta = (delta << shift) >> shift
+            let next_lcn = match lcn.checked_add(delta) {
+                Option.Some(v) => v,
+                Option.None => return Option.None,
+            }
+            if next_lcn < 0 {
+                return Option.None
+            }
+            lcn = next_lcn
+            Option.Some(next_lcn as u64)
+        }
+        runs.push(Run { lcn: run_lcn, clusters: clusters })
+    }
+    Option.Some(runs)
+}
+
+enum AttrList : Debug {
+    Resident(List<u8>),
+    NonResident(List<Run>, u64),
+}
+
+struct MftLayout : Debug, Default {
+    segments: List<(u64, List<Run>)>,
+    size: u64,
+    list: Option<AttrList>,
+}
+
+MftLayout {
+    priv fn new(): MftLayout {
+        MftLayout {
+            segments: List<(u64, List<Run>)>.new(),
+            size: 0,
+            list: Option.None,
+        }
+    }
+}
+
+/// Collect the `$DATA` segments of a `$MFT` record (record 0 or an extension).
+fn mft_layout(rec: [u8], layout: &mut MftLayout) {
+    let used = match u32_at(rec, 24) {
+        Option.Some(u) => {
+            let ux = u as usize
+            if ux < rec.len() {
+                ux
+            } else {
+                rec.len()
+            }
+        }
+        Option.None => 0,
+    }
+    let mut off = match u16_at(rec, 20) {
+        Option.Some(o) => o as usize,
+        Option.None => return,
+    }
+    while off + 16 <= used {
+        let Option.Some(kind) = u32_at(rec, off) else {
+            break
+        }
+        if kind == ATTR_END {
+            break
+        }
+        let Option.Some(len_u32) = u32_at(rec, off + 4) else {
+            break
+        }
+        let len = len_u32 as usize
+        if len < 16 || off + len > used {
+            break
+        }
+        let raw = rec[off..(off + len)]
+        let resident = raw[8] == 0
+        let name_len = (raw[9] as usize) * 2
+        if kind == ATTR_DATA && name_len == 0 && !resident {
+            if let Option.Some(vcn) = u64_at(raw, 16) {
+                if let Option.Some(run_off_u16) = u16_at(raw, 32) {
+                    let run_off = run_off_u16 as usize
+                    if run_off <= raw.len() {
+                        if vcn == 0 {
+                            if let Option.Some(sz) = u64_at(raw, 48) {
+                                layout.size = sz
+                            }
+                        }
+                        if let Option.Some(runs) = decode_runs(raw[run_off..raw.len()]) {
+                            layout.segments.push((vcn, runs))
+                        }
+                    }
+                }
+            }
+        } else if kind == ATTR_ATTRIBUTE_LIST && layout.list.is_none() {
+            if let Option.Some(v) = attr_resident_value(raw, resident) {
+                let mut owned: List<u8> = .new()
+                owned.extend_from_slice(v)
+                layout.list = Option.Some(AttrList.Resident(owned))
+            } else if !resident {
+                if let Option.Some(run_off_u16) = u16_at(raw, 32) {
+                    let run_off = run_off_u16 as usize
+                    if run_off <= raw.len() {
+                        if let Option.Some(runs) = decode_runs(raw[run_off..raw.len()]) {
+                            if let Option.Some(sz) = u64_at(raw, 48) {
+                                layout.list = Option.Some(AttrList.NonResident(runs, sz))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        off += len
+    }
+}
+
+/// The records an `$ATTRIBUTE_LIST` names as holding unnamed `$DATA` segments,
+/// other than the base record `base` itself.
+fn data_records_in_list(list: [u8], base: u64): List<u64> {
+    let mut out: List<u64> = .new()
+    let mut off: usize = 0
+    while off + 26 <= list.len() {
+        let Option.Some(kind) = u32_at(list, off) else {
+            break
+        }
+        let Option.Some(len_u16) = u16_at(list, off + 4) else {
+            break
+        }
+        let len = len_u16 as usize
+        if len < 26 || off + len > list.len() {
+            break
+        }
+        let name_len = list[off + 6]
+        let record = match u64_at(list, off + 16) {
+            Option.Some(r) => r & RECORD_MASK,
+            Option.None => 0 as u64,
+        }
+        if kind == ATTR_DATA && name_len == 0 && record != base && !out.contains(&record) {
+            out.push(record)
+        }
+        off += len
+    }
+    out
+}
+
+/// The `$MFT` runs in VCN order, merged from all segments.
+fn merged_runs(segments: &mut List<(u64, List<Run>)>): List<Run> {
+    segments.sort_by(|a: &(u64, List<Run>), b: &(u64, List<Run>)|: Ordering { a.0.cmp(&b.0) })
+    let mut out: List<Run> = .new()
+    for seg in segments.iter() {
+        for r in seg.1.iter() {
+            out.push(r)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Parallel chunk parsing & tree building
+// ---------------------------------------------------------------------------
+
+/// Parse a batch of consecutive records into `out` (one slot per record),
+/// returning the extension records found.
+fn parse_chunk(bytes: &mut List<u8>, rec_size: usize, out: &mut List<Record>): List<Parsed> {
+    let count = out.len()
+    let mut exts: List<Parsed> = .new()
+    if count == 0 || rec_size == 0 {
+        return exts
+    }
+    for i in 0..count {
+        let lo = i * rec_size
+        if let Option.Some(parsed) = parse_record_range(bytes, lo, rec_size) {
+            match into_record(parsed) {
+                Result.Ok(rec) => out[i] = rec,
+                Result.Err(ext) => exts.push(ext),
+            }
+        }
+    }
+    exts
+}
+
+priv struct BuildCtx {
+    cluster: u64,
+    options: ScanOptions,
+    links: LinkTracker,
+    excluded_dirs: List<ExcludedDir>,
+}
+
+/// Build the tree below `root_record` from an index.
+fn build_subtree(
+    index: &MftIndex,
+    root_record: u64,
+    root_path: &path.Path,
+    name: str,
+    cluster: u64,
+    progress: &Progress,
+    options: &ScanOptions,
+): Subtree {
+    let ctx = BuildCtx {
+        cluster: cluster,
+        options: (*options).clone(),
+        links: LinkTracker.new(),
+        excluded_dirs: excluded_dirs(options),
+    }
+    let arena = Mutex<Arena>.new(Arena.new())
+    let root = build_dir(index, &ctx, progress, &arena, root_record, root_path.as_str(), 0, 0)
+    Subtree.new(arena.into_inner(), name, root)
+}
+
+priv fn join_win_path(parent: str, name: str): String {
+    if parent.is_empty() {
+        name.to_string()
+    } else if parent.ends_with("\\") || parent.ends_with("/") {
+        "{parent}{name}"
+    } else {
+        "{parent}\\{name}"
+    }
+}
+
+priv fn build_dir(
+    index: &MftIndex,
+    ctx: &BuildCtx,
+    progress: &Progress,
+    arena: &Mutex<Arena>,
+    record: u64,
+    dir_path: str,
+    modified: i64,
+    depth: usize,
+): Node {
+    let mut node = DirBuilder.new(modified)
+    if progress.cancelled() {
+        return node.commit_shared(arena)
+    }
+    let _ = progress.current.try_lock(|cur: &mut String| {
+        cur.clear()
+        cur.push_str(dir_path)
+    })
+    let skip_hidden = ctx.options.skip_hidden_system
+    let count_streams = ctx.options.count_streams
+    let r_ix = record as usize
+    let mut streams = if count_streams && r_ix < index.records.len() {
+        index.records[r_ix].streams
+    } else {
+        Streams.new()
+    }
+    let mut subdirs: List<(String, u64, i64)> = .new()
+    let mut files: u64 = 0
+    let mut bytes: u64 = 0
+
+    for entry in index.children(record) {
+        let child = entry.0
+        let which = entry.1
+        let r = &index.records[child as usize]
+        let nm = r.names[which as usize].name.as_str()
+        if r.hidden() && skip_hidden {
+            continue
+        }
+        if ctx.options.is_excluded(nm) {
+            continue
+        }
+        if r.is_dir() {
+            let mut skipped = false
+            for ed in ctx.excluded_dirs.iter() {
+                if ed.matches(dir_path, nm) {
+                    skipped = true
+                    break
+                }
+            }
+            if skipped {
+                continue
+            }
+            if r.reparse() || depth + 1 >= MAX_DEPTH {
+                node.add_empty_dir(nm, r.modified)
+            } else {
+                subdirs.push((nm.to_string(), child as u64, r.modified))
+            }
+            continue
+        }
+        files += 1
+        bytes += r.size
+        let own_streams = if count_streams { r.streams } else { Streams.new() }
+        if (r.size > 0 || !own_streams.is_empty()) && r.names.len() > 1 && ctx.links.is_duplicate((child as u128) + 1) {
+            node.add_hard_link(nm, r.modified)
+        } else {
+            streams.add(own_streams)
+            if r.cloud() {
+                node.add_cloud_file_owned(nm, r.size, r.disk_size(ctx.cluster), r.modified, NO_OWNER)
+            } else {
+                node.add_file(nm, r.size, r.disk_size(ctx.cluster), r.modified)
+            }
+        }
+    }
+    node.add_streams(streams.size, streams.disk_size)
+    let _ = progress.files.fetch_add(files)
+    let _ = progress.bytes.fetch_add(bytes + streams.size)
+    let _ = progress.dirs.fetch_add(subdirs.len() as u64)
+
+    if !subdirs.is_empty() {
+        let count = subdirs.len()
+        if count >= 8 && depth < 12 {
+            let next = AtomicUsize.new(0)
+            let done = Mutex.new(List<(usize, Node)>.with_capacity(count))
+            task.scope(|s| {
+                for _ in 0..default_thread_count().min(count) {
+                    s.spawn(|| {
+                        let mut mine = List<(usize, Node)>.new()
+                        loop {
+                            let i = next.fetch_add(1)
+                            if i >= count {
+                                break
+                            }
+                            let sd = &subdirs[i]
+                            let child_path = join_win_path(dir_path, sd.0)
+                            mine.push((i, build_dir(index, ctx, progress, arena, sd.1, child_path, sd.2, depth + 1)))
+                        }
+                        done.lock(|out: &mut List<(usize, Node)>| { out.append(mine) })
+                    })
+                }
+            })
+            for (i, dir) in done.into_inner().into_iter() {
+                node.add_dir(subdirs[i].0, dir)
+            }
+        } else {
+            for sd in subdirs.into_iter() {
+                let child_path = join_win_path(dir_path, sd.0)
+                let child_node = build_dir(index, ctx, progress, arena, sd.1, child_path, sd.2, depth + 1)
+                node.add_dir(sd.0, child_node)
+            }
+        }
+    }
+    node.commit_shared(arena)
+}
+
+// ---------------------------------------------------------------------------
+// Raw NTFS volume reader (Windows only)
+// ---------------------------------------------------------------------------
+
+priv struct VolumeMft {
+    index: MftIndex,
+    root: u64,
+    cluster: u64,
+}
+
+priv fn invalid_handle_val(): usize {
+    let zero: usize = 0
+    zero.wrapping_sub(1)
+}
+
+/// `len` zero bytes. They are copied in from whole pages, because pushing (or
+/// `List.resize`) takes milliseconds per megabyte.
+priv fn zeros(len: usize): List<u8> {
+    let page: [u8; 4096] = [0; 4096]
+    let mut out: List<u8> = .with_capacity(len)
+    while out.len() < len {
+        let more = (len - out.len()).min(4096)
+        out.extend_from_slice(page[0..more])
+    }
+    out
+}
+
+/// A 4 KiB-aligned byte buffer for raw volume reads.
+priv struct AlignedBuf {
+    storage: List<u8>,
+    offset: usize,
+    len: usize,
+}
+
+AlignedBuf {
+    priv fn new(len: usize): AlignedBuf {
+        let alloc_len = len + 4096
+        let storage = zeros(alloc_len)
+        let base_addr = unsafe { &storage[0] as CPtr<u8> as usize }
+        let align: usize = 4096
+        let rem = base_addr % align
+        let zero: usize = 0
+        let offset: usize = if rem == 0 { zero } else { align - rem }
+        AlignedBuf {
+            storage: storage,
+            offset: offset,
+            len: len,
+        }
+    }
+
+    priv fn bytes_slice(&self): [u8] {
+        self.storage.as_slice()[self.offset..(self.offset + self.len)]
+    }
+}
+
+priv fn read_at(handle_raw: usize, offset: u64, buf: &mut List<u8>, dst_off: usize, total: usize): bool {
+    let mut done: usize = 0
+    let max_chunk: usize = 4294901760
+    while done < total {
+        let at = offset + (done as u64)
+        let mut ov = OverlappedWin {
+            internal: 0,
+            internal_high: 0,
+            offset: (at & 4294967295) as u32,
+            offset_high: (at >> 32) as u32,
+            h_event: 0,
+        }
+        let rem = total - done
+        let want = (if rem < max_chunk { rem } else { max_chunk }) as u32
+        let mut got: u32 = 0
+        let ok = unsafe {
+            let p = (&mut buf[dst_off + done] as CPtr<u8>)
+            ReadFile(
+                handle_raw as CPtr<CVoid>,
+                p,
+                want,
+                &mut got as CPtr<u32>,
+                &mut ov as CPtr<OverlappedWin>,
+            )
+        }
+        if ok == 0 || got == 0 {
+            return false
+        }
+        done += got as usize
+    }
+    true
+}
+
+priv fn ntfs_volume(p: &path.Path): Option<List<u16>> {
+    let abs_str = match fsops.absolute(p.as_str()) {
+        Result.Ok(abs) => abs,
+        Result.Err(_) => return Option.None,
+    }
+    let abs_w = encode_utf16_z(abs_str)
+    let mut mount: List<u16> = .with_capacity(1024)
+    for _ in 0..1024 {
+        mount.push(0 as u16)
+    }
+    if (unsafe { GetVolumePathNameW(&abs_w[0] as CPtr<u16>, &mut mount[0] as CPtr<u16>, 1024) }) == 0 {
+        return Option.None
+    }
+    let mount_w = encode_utf16_z(decode_utf16_z(mount.as_slice()))
+    let mut guid: List<u16> = .with_capacity(64)
+    for _ in 0..64 {
+        guid.push(0 as u16)
+    }
+    if (unsafe { GetVolumeNameForVolumeMountPointW(&mount_w[0] as CPtr<u16>, &mut guid[0] as CPtr<u16>, 64) }) == 0 {
+        return Option.None
+    }
+    let vol_root = decode_utf16_z(guid.as_slice())
+    let vol_root_w = encode_utf16_z(vol_root)
+    let mut fs_buf: List<u16> = .with_capacity(64)
+    for _ in 0..64 {
+        fs_buf.push(0 as u16)
+    }
+    let ok = unsafe {
+        let null_w = 0 as CPtr<u16>
+        let null_u32 = 0 as CPtr<u32>
+        GetVolumeInformationW(
+            &vol_root_w[0] as CPtr<u16>,
+            null_w,
+            0,
+            null_u32,
+            null_u32,
+            null_u32,
+            &mut fs_buf[0] as CPtr<u16>,
+            64,
+        )
+    }
+    if ok == 0 || decode_utf16_z(fs_buf.as_slice()) != "NTFS" {
+        return Option.None
+    }
+    let mut end = vol_root.len()
+    while end > 0 && vol_root.as_bytes()[end - 1] == 92 {
+        end -= 1
+    }
+    Option.Some(encode_utf16_z(vol_root[0..end]))
+}
+
+priv fn record_of(p: &path.Path): Option<u64> {
+    let abs = match fsops.absolute(p.as_str()) {
+        Result.Ok(abs) => abs,
+        Result.Err(_) => return Option.None,
+    }
+    let wide = encode_utf16_z(abs)
+    let bad = invalid_handle_val()
+    let handle_raw = unsafe {
+        let null_sec = 0 as CPtr<CVoid>
+        let h = CreateFileW(
+            &wide[0] as CPtr<u16>,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null_sec,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            null_sec,
+        )
+        h as usize
+    }
+    if handle_raw == bad {
+        return Option.None
+    }
+    let zft = FileTimeMft { dw_low_date_time: 0, dw_high_date_time: 0 }
+    let mut info = ByHandleFileInfo {
+        dw_file_attributes: 0,
+        ft_creation_time: zft,
+        ft_last_access_time: zft,
+        ft_last_write_time: zft,
+        dw_volume_serial_number: 0,
+        n_file_size_high: 0,
+        n_file_size_low: 0,
+        n_number_of_links: 0,
+        n_file_index_high: 0,
+        n_file_index_low: 0,
+    }
+    let ok = unsafe { GetFileInformationByHandle(handle_raw as CPtr<CVoid>, &mut info as CPtr<ByHandleFileInfo>) }
+    let _ = unsafe { CloseHandle(handle_raw as CPtr<CVoid>) }
+    if ok == 0 {
+        return Option.None
+    }
+    let id = ((info.n_file_index_high as u64) << 32) | (info.n_file_index_low as u64)
+    Option.Some(id & RECORD_MASK)
+}
+
+priv fn read_record_at(handle_raw: usize, cluster: u64, rec_size: usize, offset: u64): Option<List<u8>> {
+    let start = offset - (offset % cluster)
+    let raw_span = offset - start + (rec_size as u64)
+    let span = ((raw_span + cluster - 1) / cluster) * cluster
+    let mut buf = AlignedBuf.new(span as usize)
+    if !read_at(handle_raw, start, &mut buf.storage, buf.offset, buf.len) {
+        return Option.None
+    }
+    let at = (offset - start) as usize
+    let mut rec: List<u8> = .with_capacity(rec_size)
+    rec.extend_from_slice(buf.bytes_slice()[at..(at + rec_size)])
+    if is_file_record(rec.as_slice()) && apply_fixup(&mut rec) {
+        Option.Some(rec)
+    } else {
+        Option.None
+    }
+}
+
+priv fn record_offset(runs: [Run], cluster: u64, pos: u64): Option<u64> {
+    let mut vcn_bytes: u64 = 0
+    for run in runs {
+        let len = run.clusters * cluster
+        if pos < vcn_bytes + len {
+            let Option.Some(lcn) = run.lcn else {
+                return Option.None
+            }
+            return Option.Some(lcn * cluster + (pos - vcn_bytes))
+        }
+        vcn_bytes += len
+    }
+    Option.None
+}
+
+priv fn read_stream(handle_raw: usize, runs: [Run], cluster: u64, size: u64): Option<List<u8>> {
+    let mut out: List<u8> = .with_capacity(size as usize)
+    for run in runs {
+        let len = (run.clusters * cluster) as usize
+        match run.lcn {
+            Option.Some(lcn) => {
+                let mut buf = AlignedBuf.new(len)
+                if !read_at(handle_raw, lcn * cluster, &mut buf.storage, buf.offset, buf.len) {
+                    return Option.None
+                }
+                out.extend_from_slice(buf.bytes_slice())
+            }
+            Option.None => { out.append(zeros(len)) }
+        }
+        if (out.len() as u64) >= size {
+            break
+        }
+    }
+    out.truncate(size as usize)
+    Option.Some(out)
+}
+
+priv struct MftChunk {
+    first_record: usize,
+    buf: AlignedBuf,
+}
+
+priv fn read_volume(root: &path.Path, progress: &Progress): Option<VolumeMft> {
+    if target.os != target.Os.Windows {
+        return Option.None
+    }
+    let Option.Some(device) = ntfs_volume(root) else {
+        return Option.None
+    }
+    let Option.Some(root_record) = record_of(root) else {
+        return Option.None
+    }
+    let bad = invalid_handle_val()
+    let handle_raw = unsafe {
+        let null_sec = 0 as CPtr<CVoid>
+        let h = CreateFileW(
+            &device[0] as CPtr<u16>,
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null_sec,
+            OPEN_EXISTING,
+            0,
+            null_sec,
+        )
+        h as usize
+    }
+    if handle_raw == bad {
+        return Option.None
+    }
+
+    let mut data = NtfsVolumeDataBuffer {
+        volume_serial_number: 0,
+        number_sectors: 0,
+        total_clusters: 0,
+        free_clusters: 0,
+        total_reserved: 0,
+        bytes_per_sector: 0,
+        bytes_per_cluster: 0,
+        bytes_per_file_record_segment: 0,
+        clusters_per_file_record_segment: 0,
+        mft_valid_data_length: 0,
+        mft_start_lcn: 0,
+        mft2_start_lcn: 0,
+        mft_zone_start: 0,
+        mft_zone_end: 0,
+    }
+    let mut returned: u32 = 0
+    let ok = unsafe {
+        let null_in = 0 as CPtr<CVoid>
+        DeviceIoControl(
+            handle_raw as CPtr<CVoid>,
+            FSCTL_GET_NTFS_VOLUME_DATA,
+            null_in,
+            0,
+            &mut data as CPtr<NtfsVolumeDataBuffer> as CPtr<CVoid>,
+            96,
+            &mut returned as CPtr<u32>,
+            null_in,
+        )
+    }
+    if ok == 0 {
+        let _ = unsafe { CloseHandle(handle_raw as CPtr<CVoid>) }
+        return Option.None
+    }
+    let cluster = data.bytes_per_cluster as u64
+    let rec_size = data.bytes_per_file_record_segment as usize
+    if cluster == 0 || rec_size < 512 || (rec_size % 512) != 0 || data.mft_start_lcn < 0 {
+        let _ = unsafe { CloseHandle(handle_raw as CPtr<CVoid>) }
+        return Option.None
+    }
+    let mft_offset = (data.mft_start_lcn as u64) * cluster
+
+    let Option.Some(first) = read_record_at(handle_raw, cluster, rec_size, mft_offset) else {
+        let _ = unsafe { CloseHandle(handle_raw as CPtr<CVoid>) }
+        return Option.None
+    }
+    let mut layout = MftLayout.new()
+    mft_layout(first.as_slice(), &mut layout)
+    if layout.segments.is_empty() || layout.size == 0 {
+        let _ = unsafe { CloseHandle(handle_raw as CPtr<CVoid>) }
+        return Option.None
+    }
+    if let Option.Some(attr_list) = mem.take(&mut layout.list) {
+        let list_bytes: Option<List<u8>> = match attr_list {
+            AttrList.Resident(v) => Option.Some(v),
+            AttrList.NonResident(lruns, lsz) => read_stream(handle_raw, lruns.as_slice(), cluster, lsz),
+        }
+        let cur_runs = merged_runs(&mut layout.segments)
+        if let Option.Some(lb) = list_bytes {
+            let ext_recs = data_records_in_list(lb.as_slice(), 0)
+            for er in ext_recs.into_iter() {
+                if let Option.Some(off) = record_offset(cur_runs.as_slice(), cluster, er * (rec_size as u64)) {
+                    if let Option.Some(rec) = read_record_at(handle_raw, cluster, rec_size, off) {
+                        mft_layout(rec.as_slice(), &mut layout)
+                    }
+                }
+            }
+        }
+    }
+    let runs = merged_runs(&mut layout.segments)
+    let valid_len = if data.mft_valid_data_length > 0 { data.mft_valid_data_length as u64 } else { 0 }
+    let total_bytes = if layout.size < valid_len { layout.size } else { valid_len }
+    let total = (total_bytes / (rec_size as u64)) as usize
+    if total <= (ROOT_RECORD as usize) {
+        let _ = unsafe { CloseHandle(handle_raw as CPtr<CVoid>) }
+        return Option.None
+    }
+
+    let mut records: List<Record> = .with_capacity(total)
+    for _ in 0..total {
+        records.push(Record.new())
+    }
+    let mut extensions: List<Parsed> = .new()
+    let read_ok = read_records_pipelined(
+        handle_raw,
+        runs.as_slice(),
+        cluster,
+        rec_size,
+        &mut records,
+        &mut extensions,
+        progress,
+    )
+    let _ = unsafe { CloseHandle(handle_raw as CPtr<CVoid>) }
+    if !read_ok {
+        return Option.None
+    }
+    progress.files.store(0)
+    progress.dirs.store(0)
+    Option.Some(VolumeMft {
+        index: MftIndex.new(records, extensions),
+        root: root_record,
+        cluster: cluster,
+    })
+}
+
+priv fn read_records_pipelined(
+    handle_raw: usize,
+    runs: [Run],
+    cluster: u64,
+    rec_size: usize,
+    records: &mut List<Record>,
+    extensions: &mut List<Parsed>,
+    progress: &Progress,
+): bool {
+    let one: usize = 1
+    let div_recs = CHUNK_BYTES / rec_size
+    let chunk_recs: usize = if div_recs < one { one } else { div_recs }
+    let chunk_bytes = chunk_recs * rec_size
+    let total = records.len()
+    let ch = Channel<MftChunk>.bounded(4)
+    let tx = ch.clone()
+    // Buffers go back to the reader once parsed, so only the first few are allocated.
+    let parsed = Channel<AlignedBuf>.bounded(16)
+    let reader_ok = AtomicBool.new(true)
+    let n_parsers: usize = {
+        let cores = default_thread_count() / 2
+        if cores < 1 {
+            1
+        } else if cores > 8 {
+            8
+        } else {
+            cores
+        }
+    }
+    let merged = Mutex<List<(usize, List<Record>, List<Parsed>)>>.new(List<(usize, List<Record>, List<Parsed>)>.new())
+
+    thread.scope(|s| {
+        s.spawn(|| {
+            let mut first_record: usize = 0
+            let mut buf = AlignedBuf.new(chunk_bytes)
+            let mut fill: usize = 0
+            let mut failed = false
+            for run in runs {
+                let mut left = run.clusters * cluster
+                let mut cur_pos = match run.lcn {
+                    Option.Some(l) => Option.Some(l * cluster),
+                    Option.None => Option.None,
+                }
+                while left > 0 {
+                    if progress.cancelled() || first_record >= total {
+                        tx.close()
+                        return
+                    }
+                    let rem_buf = chunk_bytes - fill
+                    let take = if (left as usize) < rem_buf { left as usize } else { rem_buf }
+                    match cur_pos {
+                        Option.Some(pos) => {
+                            if !read_at(handle_raw, pos, &mut buf.storage, buf.offset + fill, take) {
+                                failed = true
+                                break
+                            }
+                            cur_pos = Option.Some(pos + (take as u64))
+                        }
+                        Option.None => {
+                            let start = buf.offset + fill
+                            for i in start..(start + take) {
+                                buf.storage[i] = 0 as u8
+                            }
+                        }
+                    }
+                    fill += take
+                    left -= take as u64
+                    if fill == chunk_bytes {
+                        let next = match parsed.try_recv() {
+                            TryRecv.Value(used) => used,
+                            else => AlignedBuf.new(chunk_bytes),
+                        }
+                        let full = mem.replace(&mut buf, next)
+                        if tx.send(MftChunk { first_record: first_record, buf: full }).is_err() {
+                            tx.close()
+                            return
+                        }
+                        first_record += chunk_bytes / rec_size
+                        fill = 0
+                    }
+                }
+                if failed {
+                    break
+                }
+            }
+            if !failed && fill > 0 {
+                buf.len = fill - (fill % rec_size)
+                let _ = tx.send(MftChunk { first_record: first_record, buf: buf })
+            }
+            if failed {
+                reader_ok.store(false)
+            }
+            tx.close()
+        })
+
+        // Parallel parser workers consuming 8 MiB chunks as they arrive from disk.
+        for _ in 0..n_parsers {
+            s.spawn(|| {
+                while let Option.Some(mut chunk) = ch.recv() {
+                    let first = chunk.first_record
+                    if first >= total {
+                        continue
+                    }
+                    let avail = chunk.buf.len / rec_size
+                    let rem = total - first
+                    let count = if avail < rem { avail } else { rem }
+                    let mut local_exts: List<Parsed> = .new()
+                    let mut local_recs: List<Record> = .with_capacity(count)
+                    let mut used: u64 = 0
+                    for i in 0..count {
+                        let base = chunk.buf.offset + i * rec_size
+                        let mut rec = Record.new()
+                        if let Option.Some(parsed) = parse_record_range(&mut chunk.buf.storage, base, rec_size) {
+                            match into_record(parsed) {
+                                Result.Ok(r) => {
+                                    if r.in_use() {
+                                        used += 1
+                                    }
+                                    rec = r
+                                }
+                                Result.Err(ext) => local_exts.push(ext),
+                            }
+                        }
+                        local_recs.push(rec)
+                    }
+                    let _ = parsed.try_send(chunk.buf)
+                    let _ = progress.files.fetch_add(used)
+                    let mut slot: Option<(usize, List<Record>, List<Parsed>)> = Option.Some(
+                        (first, local_recs, local_exts),
+                    )
+                    merged.lock(|m: &mut List<(usize, List<Record>, List<Parsed>)>| {
+                        if let Option.Some(item) = mem.take(&mut slot) {
+                            m.push(item)
+                        }
+                    })
+                }
+            })
+        }
+    })
+
+    for item in merged.into_inner().into_iter() {
+        let first = item.0
+        for (i, rec) in item.1.into_iter().enumerate() {
+            records[first + i] = rec
+        }
+        extensions.append(item.2)
+    }
+    reader_ok.load()
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic record builder (for tests)
+// ---------------------------------------------------------------------------
+
+priv const SYNTH_REC: usize = 1024
+
+priv fn synth_fref(record: u64, seq: u16): u64 {
+    ((seq as u64) << 48) | record
+}
+
+priv fn push_u16_le(out: &mut List<u8>, v: u16) {
+    out.push((v & 255) as u8)
+    out.push(((v >> 8) & 255) as u8)
+}
+
+priv fn push_u32_le(out: &mut List<u8>, v: u32) {
+    out.push((v & 255) as u8)
+    out.push(((v >> 8) & 255) as u8)
+    out.push(((v >> 16) & 255) as u8)
+    out.push(((v >> 24) & 255) as u8)
+}
+
+priv fn write_u16_le(buf: &mut List<u8>, off: usize, v: u16) {
+    buf[off] = (v & 255) as u8
+    buf[off + 1] = ((v >> 8) & 255) as u8
+}
+
+priv fn write_u32_le(buf: &mut List<u8>, off: usize, v: u32) {
+    buf[off] = (v & 255) as u8
+    buf[off + 1] = ((v >> 8) & 255) as u8
+    buf[off + 2] = ((v >> 16) & 255) as u8
+    buf[off + 3] = ((v >> 24) & 255) as u8
+}
+
+priv fn write_u64_le(buf: &mut List<u8>, off: usize, v: u64) {
+    write_u32_le(buf, off, (v & 4294967295) as u32)
+    write_u32_le(buf, off + 4, (v >> 32) as u32)
+}
+
+priv fn encode_utf16_le_bytes(s: str): List<u8> {
+    let mut out: List<u8> = .with_capacity(s.len() * 2)
+    for ch in s.chars() {
+        let cp = ch as u32
+        if cp <= 65535 {
+            push_u16_le(&mut out, cp as u16)
+        } else {
+            let v = cp - 65536
+            push_u16_le(&mut out, (55296 + (v >> 10)) as u16)
+            push_u16_le(&mut out, (56320 + (v & 1023)) as u16)
+        }
+    }
+    out
+}
+
+priv fn synth_attr_header(kind: u32, name: str, resident: bool, flags: u16, body: [u8]): List<u8> {
+    let name_w = encode_utf16_le_bytes(name)
+    let header: usize = if resident { 24 } else { 72 }
+    let name_off = header
+    let value_off = next_mult_8_usize(name_off + name_w.len())
+    let len = next_mult_8_usize(value_off + body.len())
+    let mut a: List<u8> = .with_capacity(len)
+    for _ in 0..len {
+        a.push(0 as u8)
+    }
+    write_u32_le(&mut a, 0, kind)
+    write_u32_le(&mut a, 4, len as u32)
+    a[8] = if resident { 0 as u8 } else { 1 as u8 }
+    a[9] = (name_w.len() / 2) as u8
+    write_u16_le(&mut a, 10, name_off as u16)
+    write_u16_le(&mut a, 12, flags)
+    for i in 0..name_w.len() {
+        a[name_off + i] = name_w[i]
+    }
+    if resident {
+        write_u32_le(&mut a, 16, body.len() as u32)
+        write_u16_le(&mut a, 20, value_off as u16)
+    } else {
+        write_u16_le(&mut a, 32, value_off as u16)
+    }
+    for i in 0..body.len() {
+        a[value_off + i] = body[i]
+    }
+    a
+}
+
+priv struct RecordBuilder {
+    seq: u16,
+    flags: u16,
+    base: u64,
+    attrs: List<List<u8>>,
+}
+
+RecordBuilder {
+    priv fn new(dir: bool): RecordBuilder {
+        let f = RECORD_IN_USE | (if dir { RECORD_IS_DIR } else { 0 as u16 })
+        RecordBuilder {
+            seq: 1,
+            flags: f,
+            base: 0,
+            attrs: List<List<u8>>.new(),
+        }
+    }
+
+    priv fn with_seq(self, seq: u16): RecordBuilder {
+        let mut s = self
+        s.seq = seq
+        s
+    }
+
+    priv fn unused(self): RecordBuilder {
+        let mut s = self
+        let mask: u16 = RECORD_IN_USE ^ 65535
+        s.flags = s.flags & mask
+        s
+    }
+
+    priv fn extension_of(self, base: u64): RecordBuilder {
+        let mut s = self
+        s.base = base
+        s
+    }
+
+    priv fn info(self, modified: i64, attrs: u32): RecordBuilder {
+        let mut s = self
+        let mut v: List<u8> = .with_capacity(72)
+        for _ in 0..72 {
+            v.push(0 as u8)
+        }
+        let ft = (modified + 11644473600) * 10000000
+        write_u64_le(&mut v, 8, ft as u64)
+        write_u32_le(&mut v, 32, attrs)
+        s.attrs.push(synth_attr_header(ATTR_STANDARD_INFORMATION, "", true, 0, v.as_slice()))
+        s
+    }
+
+    priv fn with_name(self, parent: u64, name: str, namespace: u8): RecordBuilder {
+        let mut s = self
+        let wide = encode_utf16_le_bytes(name)
+        let mut v: List<u8> = .with_capacity(66 + wide.len())
+        for _ in 0..(66 + wide.len()) {
+            v.push(0 as u8)
+        }
+        write_u64_le(&mut v, 0, parent)
+        v[64] = (wide.len() / 2) as u8
+        v[65] = namespace
+        for i in 0..wide.len() {
+            v[66 + i] = wide[i]
+        }
+        s.attrs.push(synth_attr_header(ATTR_FILE_NAME, "", true, 0, v.as_slice()))
+        s
+    }
+
+    priv fn resident_data(self, len: usize): RecordBuilder {
+        let mut s = self
+        let mut v: List<u8> = .with_capacity(len)
+        for _ in 0..len {
+            v.push(171 as u8)
+        }
+        s.attrs.push(synth_attr_header(ATTR_DATA, "", true, 0, v.as_slice()))
+        s
+    }
+
+    priv fn resident_stream(self, name: str, len: usize): RecordBuilder {
+        let mut s = self
+        let mut v: List<u8> = .with_capacity(len)
+        for _ in 0..len {
+            v.push(205 as u8)
+        }
+        s.attrs.push(synth_attr_header(ATTR_DATA, name, true, 0, v.as_slice()))
+        s
+    }
+
+    priv fn data(
+        self,
+        stream: str,
+        size: u64,
+        allocated: u64,
+        compressed: u64,
+        flags: u16,
+        start_vcn: u64,
+        runs: [u8],
+    ): RecordBuilder {
+        let mut s = self
+        let mut a = synth_attr_header(ATTR_DATA, stream, false, flags, runs)
+        write_u64_le(&mut a, 16, start_vcn)
+        write_u64_le(&mut a, 40, allocated)
+        write_u64_le(&mut a, 48, size)
+        write_u64_le(&mut a, 56, size)
+        write_u64_le(&mut a, 64, compressed)
+        s.attrs.push(a)
+        s
+    }
+
+    priv fn attribute_list(self, list: [u8]): RecordBuilder {
+        let mut s = self
+        s.attrs.push(synth_attr_header(ATTR_ATTRIBUTE_LIST, "", true, 0, list))
+        s
+    }
+
+    priv fn build(self): List<u8> {
+        let mut rec: List<u8> = .with_capacity(SYNTH_REC)
+        for _ in 0..SYNTH_REC {
+            rec.push(0 as u8)
+        }
+        rec[0] = 70
+        rec[1] = 73
+        rec[2] = 76
+        rec[3] = 69
+        let usa_off: usize = 48
+        let usa_count: usize = SYNTH_REC / 512 + 1
+        write_u16_le(&mut rec, 4, usa_off as u16)
+        write_u16_le(&mut rec, 6, usa_count as u16)
+        write_u16_le(&mut rec, 16, self.seq)
+        let first = next_mult_8_usize(usa_off + usa_count * 2)
+        write_u16_le(&mut rec, 20, first as u16)
+        write_u16_le(&mut rec, 22, self.flags)
+        write_u64_le(&mut rec, 32, self.base)
+        let mut off = first
+        for a in self.attrs.iter() {
+            for i in 0..a.len() {
+                rec[off + i] = a[i]
+            }
+            off += a.len()
+        }
+        write_u32_le(&mut rec, off, ATTR_END)
+        off += 8
+        write_u32_le(&mut rec, 24, off as u32)
+        write_u32_le(&mut rec, 28, SYNTH_REC as u32)
+        // Update sequence protection.
+        let usn0: u8 = 52
+        let usn1: u8 = 18
+        rec[usa_off] = usn0
+        rec[usa_off + 1] = usn1
+        for i in 1..usa_count {
+            let end = i * 512 - 2
+            let saved = usa_off + i * 2
+            rec[saved] = rec[end]
+            rec[saved + 1] = rec[end + 1]
+            rec[end] = usn0
+            rec[end + 1] = usn1
+        }
+        rec
+    }
+}
+
+priv fn synth_root(): List<u8> {
+    RecordBuilder.new(true).with_seq(5).info(0, 22).with_name(synth_fref(ROOT_RECORD, 5), ".", 3).build()
+}
+
+priv fn synth_image(entries: List<(u64, List<u8>)>): List<u8> {
+    let mut max_ix: usize = FIRST_USER_RECORD as usize
+    for e in entries.iter() {
+        if (e.0 as usize) + 1 > max_ix {
+            max_ix = (e.0 as usize) + 1
+        }
+    }
+    let mut img: List<u8> = .with_capacity(max_ix * SYNTH_REC)
+    for _ in 0..(max_ix * SYNTH_REC) {
+        img.push(0 as u8)
+    }
+    for e in entries.into_iter() {
+        let base = (e.0 as usize) * SYNTH_REC
+        for i in 0..SYNTH_REC {
+            img[base + i] = e.1[i]
+        }
+    }
+    img
+}
+
+/// A volume-like MFT with `dirs` folders under the root, each holding `files`
+/// files. For the benchmark, as is `synthetic_tree`.
+fn synthetic_volume(dirs: usize, files: usize): List<u8> {
+    let root = synth_fref(ROOT_RECORD, 5)
+    let runs = List<u8>.from([33, 16, 0, 1, 0])
+    let mut records: List<(u64, List<u8>)> = .with_capacity(dirs * (files + 1) + 1)
+    records.push((ROOT_RECORD, synth_root()))
+    let mut next = FIRST_USER_RECORD
+    for d in 0..dirs {
+        let dir = next
+        next += 1
+        let folder = RecordBuilder.new(true).info(1600000000, 0).with_name(root, format("folder {}", d), 3)
+        records.push((dir, folder.build()))
+        for f in 0..files {
+            let size = ((d * 7919 + f * 104729) % 900000) as u64 + 1
+            let named = RecordBuilder
+                .new(false)
+                .info(1600000000 + (f as i64), 0)
+                .with_name(
+                    synth_fref(dir, 1),
+                    format("file {}.dat", f),
+                    3,
+                )
+            let file = if size < 600 {
+                named.resident_data(size as usize)
+            } else {
+                named.data("", size, (size + 4095) / 4096 * 4096, 0, 0, 0, runs.as_slice())
+            }
+            records.push((next, file.build()))
+            next += 1
+        }
+    }
+    synth_image(records)
+}
+
+priv fn synth_index(img_in: List<u8>): MftIndex {
+    let mut img = img_in
+    let n = img.len() / SYNTH_REC
+    let mut records: List<Record> = .with_capacity(n)
+    for _ in 0..n {
+        records.push(Record.new())
+    }
+    let exts = parse_chunk(&mut img, SYNTH_REC, &mut records)
+    MftIndex.new(records, exts)
+}
+
+/// Parses a whole image and builds the tree below the root, as a scan of the
+/// volume's root would.
+fn synthetic_tree(image: List<u8>, options: &ScanOptions): Tree {
+    build_test_tree(&synth_index(image), options)
+}
+
+priv fn build_test_tree(index: &MftIndex, options: &ScanOptions): Tree {
+    let root = path.Path.new(r#"C:\"#)
+    let sub = build_subtree(index, ROOT_RECORD, &root, r#"C:\"#, 4096, &Progress.new(), options)
+    Tree.new(sub, root)
+}
+
+priv fn find_child(tree: &Tree, parts: [str]): Option<Node> {
+    let mut node = *tree.root()
+    for part in parts {
+        let kids = tree.children(&node)
+        let mut found = false
+        for c in kids {
+            if tree.name(&c) == part {
+                node = c
+                found = true
+                break
+            }
+        }
+        if !found {
+            return Option.None
+        }
+    }
+    Option.Some(node)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "fixup_restores_the_sector_tails_and_rejects_torn_records" {
+    let mut rec = RecordBuilder.new(false).resident_data(600).build()
+    let mut copy = rec.clone()
+    assert_eq(rec[510], 52 as u8)?
+    assert_eq(rec[511], 18 as u8)?
+    assert(apply_fixup(&mut rec))?
+    assert_eq(rec[510], 171 as u8)?
+    assert_eq(rec[511], 171 as u8)?
+    copy[1022] = copy[1022] ^ 255
+    assert(!apply_fixup(&mut copy))?
+    return Result.Ok(())
+}
+
+test "decodes_data_runs_with_signed_offsets_and_holes" {
+    let runs: [u8; 9] = [33, 16, 0, 1, 17, 8, 240, 1, 4]
+    let decoded = decode_runs(runs[0..9]).unwrap()
+    assert_eq(decoded.len(), 3 as usize)?
+    assert_eq(decoded[0].lcn, Option.Some(256 as u64))?
+    assert_eq(decoded[0].clusters, 16 as u64)?
+    assert_eq(decoded[1].lcn, Option.Some(240 as u64))?
+    assert_eq(decoded[1].clusters, 8 as u64)?
+    assert_eq(decoded[2].lcn, Option.None)?
+    assert_eq(decoded[2].clusters, 4 as u64)?
+    let bad: [u8; 2] = [33, 16]
+    assert(decode_runs(bad[0..2]).is_none())?
+    return Result.Ok(())
+}
+
+test "parses_names_info_and_data_of_a_record" {
+    let r: [u8; 4] = [17, 3, 32, 0]
+    let mut rec = RecordBuilder
+        .new(false)
+        .with_seq(7)
+        .info(1700000000, FILE_ATTRIBUTE_HIDDEN)
+        .with_name(synth_fref(ROOT_RECORD, 5), "LONGFI~1.TXT", NAMESPACE_DOS)
+        .with_name(synth_fref(ROOT_RECORD, 5), "long file name.txt", 1)
+        .data("", 10000, 12288, 0, 0, 0, r[0..4])
+        .build()
+    let p = parse_record(&mut rec).unwrap()
+    assert_eq(p.seq, 7 as u16)?
+    assert_eq(p.base, 0 as u64)?
+    assert_eq(p.info, Option.Some((1700000000 as i64, FILE_ATTRIBUTE_HIDDEN)))?
+    assert_eq(p.names.len(), 1 as usize)?
+    assert_eq(p.names[0].parent, synth_fref(ROOT_RECORD, 5))?
+    assert_eq(p.names[0].name, String.from("long file name.txt"))?
+    assert_eq(p.data, Option.Some((10000 as u64, 12288 as u64)))?
+
+    let mut unused_rec = RecordBuilder.new(false).unused().build()
+    assert(parse_record(&mut unused_rec).is_none())?
+    let mut zeros: List<u8> = .with_capacity(SYNTH_REC)
+    for _ in 0..SYNTH_REC {
+        zeros.push(0 as u8)
+    }
+    assert(parse_record(&mut zeros).is_none())?
+    return Result.Ok(())
+}
+
+test "builds_the_same_tree_a_directory_walk_would" {
+    let root = synth_fref(ROOT_RECORD, 5)
+    let r_big: [u8; 4] = [17, 3, 32, 0]
+    let mut entries: List<(u64, List<u8>)> = .new()
+    entries.push((0, RecordBuilder.new(false).with_name(root, "$MFT", 3).build()))
+    entries.push((ROOT_RECORD, synth_root()))
+    entries.push((11, RecordBuilder.new(true).info(0, 6).with_name(root, "$Extend", 3).build()))
+    entries.push((20, RecordBuilder.new(true).with_seq(2).info(100, 0).with_name(root, "Users", 3).build()))
+    entries.push(
+        (21, RecordBuilder.new(false).info(200, 0).with_name(synth_fref(20, 2), "a.txt", 3).resident_data(5).build()),
+    )
+    entries.push(
+        (
+            22,
+            RecordBuilder
+                .new(false)
+                .info(300, 0)
+                .with_name(root, "big.bin", 3)
+                .data("", 10000, 12288, 0, 0, 0, r_big[0..4])
+                .build(),
+        ),
+    )
+    entries.push(
+        (23, RecordBuilder.new(true).info(400, FILE_ATTRIBUTE_REPARSE_POINT).with_name(root, "Link", 3).build()),
+    )
+    entries.push(
+        (
+            24,
+            RecordBuilder.new(false).info(0, 0).with_name(synth_fref(23, 1), "inside.bin", 3).resident_data(9).build(),
+        ),
+    )
+    entries.push(
+        (
+            25,
+            RecordBuilder.new(false).info(0, 0).with_name(synth_fref(20, 3), "ghost.txt", 3).resident_data(50).build(),
+        ),
+    )
+    entries.push(
+        (26, RecordBuilder.new(false).unused().with_name(root, "deleted.txt", 3).resident_data(70).build()),
+    )
+    entries.push((27, RecordBuilder.new(false).info(0, 0).with_name(root, "empty.dat", 3).build()))
+    let tree = build_test_tree(&synth_index(synth_image(entries)), &ScanOptions.new())
+
+    let kids = tree.children(tree.root())
+    assert_eq(kids.len(), 4 as usize)?
+    assert_eq(tree.name(&kids[0]), "big.bin")?
+    assert_eq(tree.name(&kids[1]), "Users")?
+    assert_eq(tree.name(&kids[2]), "Link")?
+    assert_eq(tree.name(&kids[3]), "empty.dat")?
+    assert_eq(tree.root().files, 3 as u32)?
+    assert_eq(tree.root().dirs, 2 as u32)?
+    assert_eq(tree.root().size, 10005 as u64)?
+
+    let big = find_child(&tree, ["big.bin"][0..1]).unwrap()
+    assert_eq(big.size, 10000 as u64)?
+    assert_eq(big.disk_size, 12288 as u64)?
+    assert_eq(big.modified(), 300 as i64)?
+    let a = find_child(&tree, ["Users", "a.txt"][0..2]).unwrap()
+    assert_eq(a.size, 5 as u64)?
+    assert_eq(a.disk_size, 4096 as u64)?
+    assert_eq(a.modified(), 200 as i64)?
+    assert_eq(find_child(&tree, ["Users"][0..1]).unwrap().modified(), 200 as i64)?
+    let link = find_child(&tree, ["Link"][0..1]).unwrap()
+    assert(tree.children(&link).is_empty())?
+    assert_eq(find_child(&tree, ["empty.dat"][0..1]).unwrap().disk_size, 0 as u64)?
+    return Result.Ok(())
+}
+
+test "hard_links_are_counted_once" {
+    let root = synth_fref(ROOT_RECORD, 5)
+    let r: [u8; 4] = [17, 1, 32, 0]
+    let mut entries: List<(u64, List<u8>)> = .new()
+    entries.push((ROOT_RECORD, synth_root()))
+    entries.push((20, RecordBuilder.new(true).info(0, 0).with_name(root, "one", 3).build()))
+    entries.push((21, RecordBuilder.new(true).info(0, 0).with_name(root, "two", 3).build()))
+    entries.push(
+        (
+            22,
+            RecordBuilder
+                .new(false)
+                .info(0, 0)
+                .with_name(synth_fref(20, 1), "original.bin", 3)
+                .with_name(synth_fref(21, 1), "link.bin", 0)
+                .data("", 4096, 4096, 0, 0, 0, r[0..4])
+                .build(),
+        ),
+    )
+    let tree = build_test_tree(&synth_index(synth_image(entries)), &ScanOptions.new())
+    assert_eq(tree.root().files, 2 as u32)?
+    assert_eq(tree.root().size, 4096 as u64)?
+    let mut links: usize = 0
+    for d in tree.children(tree.root()) {
+        for c in tree.children(&d) {
+            if c.hard_link() {
+                links += 1
+            }
+        }
+    }
+    assert_eq(links, 1 as usize)?
+    return Result.Ok(())
+}
+
+test "alternate_data_streams_are_counted_per_folder_when_asked" {
+    let root = synth_fref(ROOT_RECORD, 5)
+    let r1: [u8; 4] = [17, 3, 32, 0]
+    let r2: [u8; 3] = [1, 13, 0]
+    let r3: [u8; 4] = [17, 5, 32, 0]
+    let mut entries: List<(u64, List<u8>)> = .new()
+    entries.push((ROOT_RECORD, synth_root()))
+    entries.push(
+        (20, RecordBuilder.new(true).info(0, 0).with_name(root, "sub", 3).resident_stream("folder.tag", 5).build()),
+    )
+    entries.push(
+        (
+            21,
+            RecordBuilder
+                .new(false)
+                .info(0, 0)
+                .with_name(root, "setup.exe", 3)
+                .resident_data(100)
+                .resident_stream("Zone.Identifier", 26)
+                .data("big", 10000, 12288, 0, 0, 0, r1[0..4])
+                .build(),
+        ),
+    )
+    entries.push(
+        (
+            22,
+            RecordBuilder
+                .new(false)
+                .info(0, 0)
+                .with_name(synth_fref(20, 1), "a.txt", 3)
+                .with_name(synth_fref(20, 1), "b.txt", 0)
+                .resident_stream("tag", 12)
+                .build(),
+        ),
+    )
+    entries.push(
+        (
+            23,
+            RecordBuilder
+                .new(false)
+                .info(0, FILE_ATTRIBUTE_REPARSE_POINT)
+                .with_name(root, "compact.exe", 3)
+                .data("", 50000, 53248, 0, ATTR_FLAG_SPARSE, 0, r2[0..3])
+                .data(WOF_STREAM, 20000, 20480, 20480, 0, 0, r3[0..4])
+                .build(),
+        ),
+    )
+    let index = synth_index(synth_image(entries))
+    let plain = build_test_tree(&index, &ScanOptions.new())
+    assert(find_child(&plain, [STREAMS_NAME][0..1]).is_none())?
+    assert(find_child(&plain, ["sub", STREAMS_NAME][0..2]).is_none())?
+
+    let mut options = ScanOptions.new()
+    options.count_streams = true
+    let tree = build_test_tree(&index, &options)
+    let top = find_child(&tree, [STREAMS_NAME][0..1]).unwrap()
+    assert_eq(top.kind(), NodeKind.Streams)?
+    assert_eq(top.size, 10026 as u64)?
+    assert_eq(top.disk_size, 12320 as u64)?
+    assert_eq(top.files, 0 as u32)?
+    assert_eq(top.dirs, 0 as u32)?
+    let sub = find_child(&tree, ["sub", STREAMS_NAME][0..2]).unwrap()
+    assert_eq(sub.size, 17 as u64)?
+    assert_eq(sub.disk_size, 24 as u64)?
+    assert_eq(tree.root().files, plain.root().files)?
+    assert_eq(tree.root().size, plain.root().size + 10043)?
+    return Result.Ok(())
+}
+
+test "extension_records_are_merged_into_their_base" {
+    let root = synth_fref(ROOT_RECORD, 5)
+    let r: [u8; 4] = [17, 1, 32, 0]
+    let one_gib: u64 = 1073741824
+    let mut entries: List<(u64, List<u8>)> = .new()
+    entries.push((ROOT_RECORD, synth_root()))
+    entries.push((20, RecordBuilder.new(false).info(500, 0).with_name(root, "fragmented.vhdx", 3).build()))
+    entries.push(
+        (
+            30,
+            RecordBuilder
+                .new(false)
+                .extension_of(synth_fref(20, 1))
+                .data("", one_gib, one_gib, 0, 0, 0, r[0..4])
+                .data("", 0, 0, 0, 0, 100, r[0..4])
+                .with_name(root, "second name.vhdx", 1)
+                .build(),
+        ),
+    )
+    let tree = build_test_tree(&synth_index(synth_image(entries)), &ScanOptions.new())
+    let f = find_child(&tree, ["fragmented.vhdx"][0..1]).unwrap()
+    let g = find_child(&tree, ["second name.vhdx"][0..1]).unwrap()
+    assert_eq(tree.root().size, one_gib)?
+    assert_eq(f.size + g.size, one_gib)?
+    assert_eq(f.modified(), 500 as i64)?
+    return Result.Ok(())
+}
+
+test "compressed_sparse_and_wof_files_report_their_real_allocation" {
+    let root = synth_fref(ROOT_RECORD, 5)
+    let r1: [u8; 4] = [17, 4, 32, 0]
+    let r2: [u8; 3] = [1, 13, 0]
+    let r3: [u8; 4] = [17, 5, 32, 0]
+    let mut entries: List<(u64, List<u8>)> = .new()
+    entries.push((ROOT_RECORD, synth_root()))
+    entries.push(
+        (
+            20,
+            RecordBuilder
+                .new(false)
+                .info(0, FILE_ATTRIBUTE_COMPRESSED)
+                .with_name(root, "compressed.log", 3)
+                .data("", 100000, 131072, 16384, ATTR_FLAG_COMPRESSED, 0, r1[0..4])
+                .build(),
+        ),
+    )
+    entries.push(
+        (
+            21,
+            RecordBuilder
+                .new(false)
+                .info(0, FILE_ATTRIBUTE_REPARSE_POINT)
+                .with_name(root, "compact.exe", 3)
+                .data("", 50000, 53248, 0, ATTR_FLAG_SPARSE, 0, r2[0..3])
+                .data(WOF_STREAM, 20000, 20480, 20480, 0, 0, r3[0..4])
+                .build(),
+        ),
+    )
+    let tree = build_test_tree(&synth_index(synth_image(entries)), &ScanOptions.new())
+    assert_eq(find_child(&tree, ["compressed.log"][0..1]).unwrap().disk_size, 16384 as u64)?
+    let wof = find_child(&tree, ["compact.exe"][0..1]).unwrap()
+    assert_eq(wof.size, 50000 as u64)?
+    assert_eq(wof.disk_size, 20480 as u64)?
+    return Result.Ok(())
+}
+
+test "scan_options_filter_the_tree" {
+    let root = synth_fref(ROOT_RECORD, 5)
+    let mut entries: List<(u64, List<u8>)> = .new()
+    entries.push((ROOT_RECORD, synth_root()))
+    entries.push((20, RecordBuilder.new(true).info(0, 0).with_name(root, "node_modules", 3).build()))
+    entries.push(
+        (21, RecordBuilder.new(false).info(0, 0).with_name(synth_fref(20, 1), "dep.js", 3).resident_data(10).build()),
+    )
+    entries.push(
+        (
+            22,
+            RecordBuilder
+                .new(false)
+                .info(0, FILE_ATTRIBUTE_HIDDEN)
+                .with_name(root, "secret.txt", 3)
+                .resident_data(3)
+                .build(),
+        ),
+    )
+    entries.push(
+        (23, RecordBuilder.new(false).info(0, 0).with_name(root, "keep.txt", 3).resident_data(4).build()),
+    )
+    let index = synth_index(synth_image(entries))
+    let mut options = ScanOptions.new()
+    options.excluded_globs = List.from([String.from("node_modules")])
+    options.skip_hidden_system = true
+    let tree = build_test_tree(&index, &options)
+    assert_eq(tree.root().files, 1 as u32)?
+    assert_eq(tree.root().size, 4 as u64)?
+    assert(find_child(&tree, ["keep.txt"][0..1]).is_some())?
+
+    let all = build_test_tree(&index, &ScanOptions.new())
+    assert_eq(all.root().files, 3 as u32)?
+    return Result.Ok(())
+}
+
+test "a_subfolder_can_be_the_scan_root" {
+    let root = synth_fref(ROOT_RECORD, 5)
+    let mut entries: List<(u64, List<u8>)> = .new()
+    entries.push((ROOT_RECORD, synth_root()))
+    entries.push((20, RecordBuilder.new(true).info(0, 0).with_name(root, "Users", 3).build()))
+    entries.push(
+        (21, RecordBuilder.new(false).info(0, 0).with_name(synth_fref(20, 1), "a.txt", 3).resident_data(5).build()),
+    )
+    entries.push(
+        (22, RecordBuilder.new(false).info(0, 0).with_name(root, "outside.txt", 3).resident_data(50).build()),
+    )
+    let index = synth_index(synth_image(entries))
+    assert(index.is_dir(20))?
+    assert(!index.is_dir(21))?
+    let sub = build_subtree(
+        &index,
+        20,
+        &path.Path.new(r#"C:\Users"#),
+        r#"C:\Users"#,
+        4096,
+        &Progress.new(),
+        &ScanOptions.new(),
+    )
+    assert_eq(sub.root().files, 1 as u32)?
+    assert_eq(sub.root().size, 5 as u64)?
+    return Result.Ok(())
+}
+
+test "mft_layout_reads_runs_and_the_attribute_list" {
+    let mut entry: List<u8> = .with_capacity(32)
+    for _ in 0..32 {
+        entry.push(0 as u8)
+    }
+    write_u32_le(&mut entry, 0, ATTR_DATA)
+    write_u16_le(&mut entry, 4, 32)
+    write_u64_le(&mut entry, 16, synth_fref(40, 1))
+    let mut base_entry = entry.clone()
+    write_u64_le(&mut base_entry, 16, synth_fref(0, 1))
+    let mut list: List<u8> = .new()
+    list.append(base_entry)
+    list.append(entry)
+
+    let r0: [u8; 5] = [33, 8, 0, 1, 0]
+    let mut rec0 = RecordBuilder
+        .new(false)
+        .attribute_list(list.as_slice())
+        .data("", 64 * (SYNTH_REC as u64), 0, 0, 0, 0, r0[0..5])
+        .build()
+    assert(apply_fixup(&mut rec0))?
+    let mut layout = MftLayout.new()
+    mft_layout(rec0.as_slice(), &mut layout)
+    assert_eq(layout.size, 64 * (SYNTH_REC as u64))?
+    match mem.take(&mut layout.list) {
+        Option.Some(AttrList.Resident(lb)) => {
+            let recs = data_records_in_list(lb.as_slice(), 0)
+            assert_eq(recs.len(), 1 as usize)?
+            assert_eq(recs[0], 40 as u64)?
+        }
+        _ => panic("expected resident attribute list"),
+    }
+
+    let r40: [u8; 5] = [33, 8, 64, 1, 0]
+    let mut rec40 = RecordBuilder.new(false).extension_of(0).data("", 0, 0, 0, 0, 8, r40[0..5]).build()
+    assert(apply_fixup(&mut rec40))?
+    mft_layout(rec40.as_slice(), &mut layout)
+    let runs = merged_runs(&mut layout.segments)
+    assert_eq(runs.len(), 2 as usize)?
+    assert_eq(runs[0].lcn, Option.Some(256 as u64))?
+    assert_eq(runs[0].clusters, 8 as u64)?
+    assert_eq(runs[1].lcn, Option.Some(320 as u64))?
+    assert_eq(runs[1].clusters, 8 as u64)?
+    return Result.Ok(())
+}
+
+test "excluded_dirs_are_skipped_by_full_path" {
+    let root = synth_fref(ROOT_RECORD, 5)
+    let mut entries: List<(u64, List<u8>)> = .new()
+    entries.push((ROOT_RECORD, synth_root()))
+    entries.push((20, RecordBuilder.new(true).info(0, 0).with_name(root, "Windows", 3).build()))
+    entries.push(
+        (21, RecordBuilder.new(false).info(0, 0).with_name(synth_fref(20, 1), "big.dll", 3).resident_data(64).build()),
+    )
+    let index = synth_index(synth_image(entries))
+    let ctx_root = path.Path.new(r#"C:\"#)
+    let ctx = BuildCtx {
+        cluster: 4096,
+        options: ScanOptions.new(),
+        links: LinkTracker.new(),
+        excluded_dirs: List.from([ExcludedDir.new(&ctx_root.join("Windows")).unwrap()]),
+    }
+    let arena = Mutex<Arena>.new(Arena.new())
+    let node = build_dir(&index, &ctx, &Progress.new(), &arena, ROOT_RECORD, ctx_root.as_str(), 0, 0)
+    assert_eq(node.files, 0 as u32)?
+    assert_eq(node.dirs, 0 as u32)?
+    return Result.Ok(())
+}

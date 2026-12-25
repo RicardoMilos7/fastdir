@@ -1,0 +1,1608 @@
+/// Command-line argument parsing.
+///
+/// Hand-rolled on purpose: the grammar is small, and keeping it dependency-free
+/// keeps the GUI binary (which forwards subcommands here) lean. Options accept
+/// both `--name value` and `--name=value`; `--` ends option parsing.
+
+use std.path.Path
+
+use fastdir_core.duplicates
+use fastdir_core.filter.{Filter, parse_age, parse_modified, parse_size}
+use fastdir_core.scanner.ScanOptions
+
+/// Subcommand names (and flags) that switch the `fastdir` binary from the GUI
+/// to the command line. Anything else (no argument, or a folder path) keeps
+/// opening the window.
+const CLI_WORDS: [str; 16] = [
+    "scan",
+    "top",
+    "duplicates",
+    "diff",
+    "snapshot",
+    "history",
+    "mcp",
+    "config",
+    "help",
+    "version",
+    "--help",
+    "-h",
+    "-?",
+    "/?",
+    "--version",
+    "-V",
+]
+
+/// Whether `args` (without the program name) asks for the command line
+/// rather than the GUI.
+fn is_cli_invocation(args: &List<String>): bool {
+    if args.is_empty() {
+        return false
+    }
+    let first = args[0].as_str()
+    for word in CLI_WORDS.iter() {
+        if word == first {
+            return true
+        }
+    }
+    false
+}
+
+/// Output format of `scan`, `top` and the other command documents.
+enum Format : Copy, Clone, Eq, Debug {
+    Json,
+    Csv,
+    /// One self-contained HTML report (scan only).
+    Html,
+    /// Versioned binary scan (`.fdscan`), written by `scan` and read by
+    /// `diff` and the GUI's "Open scan…".
+    Binary,
+    /// Newline-delimited JSON, one record per line. `scan` streams entries
+    /// while it runs; `top` writes one file per line.
+    Ndjson,
+}
+
+/// Where `--config` reads scan settings from.
+enum ConfigSource : Clone, Eq, Debug {
+    /// `%APPDATA%\FastDir\config.toml` (or the platform equivalent).
+    Default,
+    File(Path),
+}
+
+/// Options shared by every command that runs a scan.
+struct ScanArgs : Clone, Eq, Debug {
+    path: Path,
+    threads: Option<usize>,
+    exclude: List<String>,
+    follow_junctions: bool,
+    cross_volumes: bool,
+    skip_hidden_system: bool,
+    skip_windows_dir: bool,
+    collect_owners: bool,
+    /// `--mft` / `--no-mft`: `None` keeps the default (read the NTFS MFT
+    /// when possible, falling back to a walk); a flag overrides the config.
+    use_mft: Option<bool>,
+    /// `--streams`: measure NTFS alternate data streams.
+    count_streams: bool,
+    quiet: bool,
+    /// `--config`: layer the `[scan]` section of a config file underneath
+    /// these flags. `None` leaves config files alone.
+    config: Option<ConfigSource>,
+}
+
+ScanArgs {
+    fn scan_options(&self): ScanOptions {
+        ScanOptions {
+            excluded_globs: self.exclude.clone(),
+            skip_hidden_system: self.skip_hidden_system,
+            follow_junctions: self.follow_junctions,
+            cross_volumes: self.cross_volumes,
+            threads: self.threads,
+            collect_owners: self.collect_owners,
+            skip_windows_dir: self.skip_windows_dir,
+            use_mft: self.use_mft orelse true,
+            count_streams: self.count_streams,
+        }
+    }
+}
+
+/// Where and how to write a command's result.
+struct OutputArgs : Clone, Eq, Debug {
+    format: Format,
+    /// `None` means stdout (`-o -` or no `--output`).
+    output: Option<Path>,
+    pretty: bool,
+}
+
+struct ScanCommand : Clone, Eq, Debug {
+    scan: ScanArgs,
+    out: OutputArgs,
+    max_depth: Option<usize>,
+    include_files: bool,
+    /// Name, size, extension and date restrictions (matches everything when
+    /// inactive).
+    filter: Filter,
+}
+
+struct TopCommand : Clone, Eq, Debug {
+    scan: ScanArgs,
+    out: OutputArgs,
+    limit: usize,
+    /// Chooses which files are ranked.
+    filter: Filter,
+}
+
+/// `fastdir diff <old-scan> <new-scan|path>`; a saved scan may be JSON or a
+/// binary `.fdscan` file.
+struct DiffCommand : Clone, Eq, Debug {
+    /// Saved scan to compare against (the baseline).
+    old: Path,
+    /// Saved scan or live folder to compare it with.
+    new: Path,
+    /// Scan options for when `new` is a folder rather than a saved scan.
+    scan: ScanArgs,
+    out: OutputArgs,
+    /// Hide changes smaller than this many bytes.
+    min_change: u64,
+    max_depth: Option<usize>,
+    /// Cap on the number of entries (`None` = all).
+    limit: Option<usize>,
+}
+
+struct DuplicatesCommand : Clone, Eq, Debug {
+    scan: ScanArgs,
+    out: OutputArgs,
+    /// Smallest file to hash; zero-byte files are always skipped.
+    min_size: u64,
+    /// Only files with one of these extensions (repeatable, empty = all).
+    extensions: List<String>,
+    /// Most groups to report (`None` = all).
+    limit: Option<usize>,
+}
+
+/// `fastdir snapshot <path>`: scan and save a timestamped snapshot.
+struct SnapshotCommand : Clone, Eq, Debug {
+    scan: ScanArgs,
+    /// Snapshot folder (`--dir`); `None` = the configured or default one.
+    dir: Option<Path>,
+    /// `--keep <n>`: snapshots to keep for this root (`0` = no limit).
+    keep: Option<u32>,
+    /// `--max-age <age>` in days (`0` = no limit).
+    max_age_days: Option<u32>,
+    /// Deepest level written (`None` = everything).
+    max_depth: Option<usize>,
+    include_files: bool,
+    pretty: bool,
+}
+
+/// `fastdir history <path>`: the size of `<path>` in every saved snapshot.
+struct HistoryCommand : Clone, Eq, Debug {
+    path: Path,
+    dir: Option<Path>,
+    /// `--config`: read the snapshot folder from `[snapshots]`.
+    config: Option<ConfigSource>,
+    out: OutputArgs,
+}
+
+struct McpCommand : Clone, Eq, Debug {
+    /// Expose `recycle_path` / `delete_path`. Off by default.
+    allow_destructive: bool,
+    /// `--config`: scan settings applied to every scan the server runs.
+    config: Option<ConfigSource>,
+}
+
+/// `fastdir config`: print the effective scan options.
+struct ConfigCommand : Clone, Eq, Debug {
+    /// Defaults to the standard config file.
+    source: ConfigSource,
+}
+
+/// Which help text to print.
+enum HelpTopic : Copy, Clone, Eq, Debug {
+    General,
+    Scan,
+    Top,
+    Duplicates,
+    Diff,
+    Snapshot,
+    History,
+    Mcp,
+    Config,
+}
+
+enum Command : Clone, Eq, Debug {
+    Help(HelpTopic),
+    Version,
+    Scan(ScanCommand),
+    Top(TopCommand),
+    Duplicates(DuplicatesCommand),
+    Diff(DiffCommand),
+    Snapshot(SnapshotCommand),
+    History(HistoryCommand),
+    Mcp(McpCommand),
+    Config(ConfigCommand),
+}
+
+/// Default number of files `top` reports.
+const DEFAULT_TOP_LIMIT: usize = 20
+
+/// Default smallest file `duplicates` hashes.
+const DEFAULT_DUPLICATE_MIN_SIZE: u64 = duplicates.DEFAULT_MIN_SIZE
+
+/// A usage error, printed with a hint to run `--help`. Exit code 2.
+error enum UsageError : Clone, Eq, Debug {
+    Msg { message: String } "{message}",
+}
+
+UsageError {
+    fn new(msg: str): UsageError {
+        UsageError.Msg { message: msg.to_string() }
+    }
+
+    fn text(&self): str {
+        match *self {
+            UsageError.Msg { message } => message.as_str(),
+        }
+    }
+}
+
+priv fn usage_err<T>(msg: str): Result<T, UsageError> {
+    Result.Err(UsageError.new(msg))
+}
+
+priv fn main_sep(): char {
+    if target.os == target.Os.Windows {
+        '\\'
+    } else {
+        '/'
+    }
+}
+
+/// Turns `C:` into `C:\` (a bare drive letter means "current directory on
+/// that drive" to Windows, which is never what a user typing it means) and
+/// strips stray quotes left by shells.
+fn normalize_path(raw: str): Path {
+    let mut trimmed = raw.trim()
+    while trimmed.starts_with("\"") {
+        trimmed = trimmed[1..trimmed.len()]
+    }
+    while trimmed.ends_with("\"") {
+        trimmed = trimmed[0..trimmed.len() - 1]
+    }
+    let mut arg = trimmed.to_string()
+    if arg.len() == 2 && arg.ends_with(":") {
+        arg.push(main_sep())
+    }
+    Path.new(arg)
+}
+
+/// Splits `--name=value` into its parts.
+priv fn split_eq(arg: str): (str, Option<str>) {
+    if let Option.Some(eq) = arg.find('=') {
+        let name = arg[0..eq]
+        let value = arg[(eq + 1)..arg.len()]
+        if name.starts_with("--") {
+            return (name, Option.Some(value))
+        }
+    }
+    (arg, Option.None)
+}
+
+priv struct Cursor {
+    args: List<String>,
+    pos: usize,
+}
+
+Cursor {
+    fn new(args: List<String>): Cursor {
+        Cursor { args: args, pos: 0 }
+    }
+
+    fn next(&mut self): Option<String> {
+        if self.pos < self.args.len() {
+            let item = self.args[self.pos].clone()
+            self.pos += 1
+            Option.Some(item)
+        } else {
+            Option.None
+        }
+    }
+
+    fn peek(&self): Option<str> {
+        if self.pos < self.args.len() {
+            Option.Some(self.args[self.pos].as_str())
+        } else {
+            Option.None
+        }
+    }
+
+    /// The value of `name`: the inline `=value` or the next argument.
+    fn value(&mut self, name: str, inline: Option<str>): Result<String, UsageError> {
+        if let Option.Some(v) = inline {
+            return Result.Ok(v.to_string())
+        }
+        match self.next() {
+            Option.Some(v) => Result.Ok(v),
+            Option.None => usage_err("{name} needs a value"),
+        }
+    }
+
+    /// `--config` takes an optional file: `--config=<file>`, or a following
+    /// argument ending in `.toml`. A bare `--config` means the default file.
+    /// (Any other following argument stays a path to scan.)
+    fn config_source(&mut self, inline: Option<str>): ConfigSource {
+        if let Option.Some(v) = inline {
+            return ConfigSource.File(normalize_path(v))
+        }
+        let next_is_toml = match self.peek() {
+            Option.Some(a) => a.to_lowercase().ends_with(".toml"),
+            Option.None => false,
+        }
+        if next_is_toml {
+            if let Option.Some(v) = self.next() {
+                return ConfigSource.File(normalize_path(v))
+            }
+        }
+        ConfigSource.Default
+    }
+}
+
+priv fn parse_number(name: str, raw: str, min: usize): Result<usize, UsageError> {
+    let trimmed = raw.trim()
+    match usize.parse(trimmed) {
+        Result.Ok(n) => {
+            if n >= min {
+                Result.Ok(n)
+            } else if min > 0 {
+                usage_err("{name} expects a whole number of at least {min}, got \"{raw}\"")
+            } else {
+                usage_err("{name} expects a whole number, got \"{raw}\"")
+            }
+        }
+        Result.Err(_) => {
+            if min > 0 {
+                usage_err("{name} expects a whole number of at least {min}, got \"{raw}\"")
+            } else {
+                usage_err("{name} expects a whole number, got \"{raw}\"")
+            }
+        }
+    }
+}
+
+priv fn parse_format(raw: str): Result<Format, UsageError> {
+    match raw.to_lowercase().as_str() {
+        "json" => Result.Ok(Format.Json),
+        "csv" => Result.Ok(Format.Csv),
+        "bin" | "binary" | "fdscan" => Result.Ok(Format.Binary),
+        "html" => Result.Ok(Format.Html),
+        "ndjson" | "jsonl" => Result.Ok(Format.Ndjson),
+        _ => usage_err("--format expects json, csv, ndjson, bin or html, got \"{raw}\""),
+    }
+}
+
+/// `top` writes a list, so it can be streamed line by line but is not a
+/// saved tree.
+priv fn parse_top_format(raw: str): Result<Format, UsageError> {
+    match raw.to_lowercase().as_str() {
+        "json" => Result.Ok(Format.Json),
+        "csv" => Result.Ok(Format.Csv),
+        "ndjson" | "jsonl" => Result.Ok(Format.Ndjson),
+        "html" => usage_err("--format html is only available for `fastdir scan`"),
+        _ => usage_err("--format expects json, csv or ndjson, got \"{raw}\""),
+    }
+}
+
+/// Commands whose output is not a saved tree (`top`, `duplicates`, `diff`,
+/// `history`) accept neither the binary scan format nor the HTML report.
+priv fn parse_non_binary_format(raw: str): Result<Format, UsageError> {
+    match raw.to_lowercase().as_str() {
+        "json" => Result.Ok(Format.Json),
+        "csv" => Result.Ok(Format.Csv),
+        "html" => usage_err("--format html is only available for `fastdir scan`"),
+        _ => usage_err("--format expects json or csv, got \"{raw}\""),
+    }
+}
+
+/// Parse the arguments after the program name.
+fn parse(args: &List<String>): Result<Command, UsageError> {
+    let mut cur = Cursor.new((*args).clone())
+    let Option.Some(first) = cur.next() else {
+        return Result.Ok(Command.Help(HelpTopic.General))
+    }
+    match first.as_str() {
+        "--help" | "-h" | "-?" | "/?" => Result.Ok(Command.Help(HelpTopic.General)),
+        "--version" | "-V" | "version" => Result.Ok(Command.Version),
+        "help" => match cur.next() {
+            Option.None => Result.Ok(Command.Help(HelpTopic.General)),
+            Option.Some(topic) => match topic.as_str() {
+                "scan" => Result.Ok(Command.Help(HelpTopic.Scan)),
+                "top" => Result.Ok(Command.Help(HelpTopic.Top)),
+                "duplicates" => Result.Ok(Command.Help(HelpTopic.Duplicates)),
+                "diff" => Result.Ok(Command.Help(HelpTopic.Diff)),
+                "snapshot" => Result.Ok(Command.Help(HelpTopic.Snapshot)),
+                "history" => Result.Ok(Command.Help(HelpTopic.History)),
+                "mcp" => Result.Ok(Command.Help(HelpTopic.Mcp)),
+                "config" => Result.Ok(Command.Help(HelpTopic.Config)),
+                other => usage_err("unknown command \"{other}\""),
+            }
+        }
+        "scan" => parse_scan_like(cur, HelpTopic.Scan),
+        "top" => parse_scan_like(cur, HelpTopic.Top),
+        "duplicates" => parse_duplicates(cur),
+        "diff" => parse_diff(cur),
+        "snapshot" => parse_snapshot(cur),
+        "history" => parse_history(cur),
+        "mcp" => parse_mcp(cur),
+        "config" => parse_config(cur),
+        other => {
+            if other.starts_with("-") {
+                usage_err("unknown option \"{other}\"")
+            } else {
+                usage_err("unknown command \"{other}\"")
+            }
+        }
+    }
+}
+
+priv fn parse_scan_like(cur_in: Cursor, topic: HelpTopic): Result<Command, UsageError> {
+    let mut cur = cur_in
+    let mut path_opt: Option<String> = Option.None
+    let mut threads: Option<usize> = Option.None
+    let mut exclude = List<String>.new()
+    let mut follow_junctions = false
+    let mut cross_volumes = false
+    let mut skip_hidden_system = false
+    let mut skip_windows_dir = false
+    let mut use_mft: Option<bool> = Option.None
+    let mut count_streams = false
+    let mut collect_owners = false
+    let mut quiet = false
+    let mut config: Option<ConfigSource> = Option.None
+    let mut format = Format.Json
+    let mut output: Option<Path> = Option.None
+    let mut pretty = false
+    let mut max_depth: Option<usize> = Option.None
+    let mut include_files = true
+    let mut limit: usize = DEFAULT_TOP_LIMIT
+    let mut name_filter = String.new()
+    let mut min_size: u64 = 0
+    let mut extensions = List<String>.new()
+    let mut newer_than: Option<i64> = Option.None
+    let mut older_than: Option<i64> = Option.None
+    let is_scan = topic == HelpTopic.Scan
+    let mut positional_only = false
+
+    while let Option.Some(arg) = cur.next() {
+        if positional_only || !arg.starts_with("-") || arg == "-" {
+            if path_opt.is_some() {
+                return usage_err("unexpected extra argument \"{arg}\"")
+            }
+            path_opt = Option.Some(arg)
+            continue
+        }
+        let (name, inline) = split_eq(arg.as_str())
+        let takes_value = match name {
+            "--threads"
+                | "--config"
+                | "--exclude"
+                | "--format"
+                | "--output"
+                | "-o"
+                | "--max-depth"
+                | "--limit"
+                | "-n"
+                | "--name"
+                | "--min-size"
+                | "--ext"
+                | "--newer-than"
+                | "--older-than" => true,
+            _ => false,
+        }
+        if inline.is_some() && !takes_value {
+            return usage_err("{name} does not take a value")
+        }
+        match name {
+            "--" => positional_only = true,
+            "--help" | "-h" => return Result.Ok(Command.Help(topic)),
+            "--threads" => {
+                let raw = cur.value(name, inline)?
+                let n = parse_number(name, raw, 1)?
+                if n > 64 {
+                    return usage_err("--threads expects a number between 1 and 64")
+                }
+                threads = Option.Some(n)
+            }
+            "--exclude" => exclude.push(cur.value(name, inline)?),
+            "--follow-junctions" => follow_junctions = true,
+            "--cross-volumes" => cross_volumes = true,
+            "--skip-hidden" | "--skip-system" | "--skip-hidden-system" => skip_hidden_system = true,
+            "--skip-windows" => skip_windows_dir = true,
+            "--mft" => use_mft = Option.Some(true),
+            "--no-mft" => use_mft = Option.Some(false),
+            "--streams" => count_streams = true,
+            "--owners" => collect_owners = true,
+            "--quiet" | "-q" => quiet = true,
+            "--config" => config = Option.Some(cur.config_source(inline)),
+            "--format" => {
+                let raw = cur.value(name, inline)?
+                format = if is_scan { parse_format(raw)? } else { parse_top_format(raw)? }
+            }
+            "--output" | "-o" => {
+                let v = cur.value(name, inline)?
+                output = if v == "-" { Option.None } else { Option.Some(Path.new(v)) }
+            }
+            "--pretty" => pretty = true,
+            "--max-depth" => {
+                if !is_scan {
+                    return usage_err("unknown option \"{name}\"")
+                }
+                let raw = cur.value(name, inline)?
+                max_depth = Option.Some(parse_number(name, raw, 0)?)
+            }
+            "--no-files" => {
+                if !is_scan {
+                    return usage_err("unknown option \"{name}\"")
+                }
+                include_files = false
+            }
+            "--limit" | "-n" => {
+                if is_scan {
+                    return usage_err("unknown option \"{name}\"")
+                }
+                let raw = cur.value(name, inline)?
+                limit = parse_number(name, raw, 1)?
+            }
+            "--name" => name_filter = cur.value(name, inline)?,
+            "--min-size" => {
+                let raw = cur.value(name, inline)?
+                if let Option.Some(sz) = parse_size(raw) {
+                    min_size = sz
+                } else {
+                    return usage_err("--min-size expects a size such as 500MB or 1.5GiB, got \"{raw}\"")
+                }
+            }
+            "--ext" => extensions.push(cur.value(name, inline)?),
+            "--newer-than" => {
+                let raw = cur.value(name, inline)?
+                if let Option.Some(ts) = parse_modified(raw, false) {
+                    newer_than = Option.Some(ts)
+                } else {
+                    return usage_err(
+                        "--newer-than expects a date such as 2026-01-01 or an age such as 30d, 6m or 1y, got \"{raw}\"",
+                    )
+                }
+            }
+            "--older-than" => {
+                let raw = cur.value(name, inline)?
+                if let Option.Some(ts) = parse_modified(raw, true) {
+                    older_than = Option.Some(ts)
+                } else {
+                    return usage_err(
+                        "--older-than expects a date such as 2026-01-01 or an age such as 30d, 6m or 1y, got \"{raw}\"",
+                    )
+                }
+            }
+            _ => return usage_err("unknown option \"{name}\""),
+        }
+    }
+    if let Option.Some(after) = newer_than {
+        if let Option.Some(before) = older_than {
+            if after > before {
+                return usage_err("--newer-than is later than --older-than")
+            }
+        }
+    }
+    let Option.Some(path_val) = path_opt else {
+        return usage_err("missing <path> to scan")
+    }
+    let filter = Filter.with_extensions(name_filter, min_size, extensions.as_slice(), newer_than, older_than)
+    let scan = ScanArgs {
+        path: normalize_path(path_val),
+        threads: threads,
+        exclude: exclude,
+        follow_junctions: follow_junctions,
+        cross_volumes: cross_volumes,
+        skip_hidden_system: skip_hidden_system,
+        skip_windows_dir: skip_windows_dir,
+        collect_owners: collect_owners,
+        use_mft: use_mft,
+        count_streams: count_streams,
+        quiet: quiet,
+        config: config,
+    }
+    let out = OutputArgs {
+        format: format,
+        output: output,
+        pretty: pretty,
+    }
+    if is_scan {
+        Result.Ok(Command.Scan(ScanCommand {
+                scan: scan,
+                out: out,
+                max_depth: max_depth,
+                include_files: include_files,
+                filter: filter,
+            }))
+    } else {
+        Result.Ok(Command.Top(TopCommand {
+                scan: scan,
+                out: out,
+                limit: limit,
+                filter: filter,
+            }))
+    }
+}
+
+priv fn parse_duplicates(cur_in: Cursor): Result<Command, UsageError> {
+    let mut cur = cur_in
+    let mut path_opt: Option<String> = Option.None
+    let mut threads: Option<usize> = Option.None
+    let mut exclude = List<String>.new()
+    let mut follow_junctions = false
+    let mut cross_volumes = false
+    let mut skip_hidden_system = false
+    let mut skip_windows_dir = false
+    let mut use_mft: Option<bool> = Option.None
+    let mut count_streams = false
+    let mut quiet = false
+    let mut config: Option<ConfigSource> = Option.None
+    let mut format = Format.Json
+    let mut output: Option<Path> = Option.None
+    let mut pretty = false
+    let mut min_size: u64 = DEFAULT_DUPLICATE_MIN_SIZE
+    let mut extensions = List<String>.new()
+    let mut limit: Option<usize> = Option.None
+    let mut positional_only = false
+
+    while let Option.Some(arg) = cur.next() {
+        if positional_only || !arg.starts_with("-") || arg == "-" {
+            if path_opt.is_some() {
+                return usage_err("unexpected extra argument \"{arg}\"")
+            }
+            path_opt = Option.Some(arg)
+            continue
+        }
+        let (name, inline) = split_eq(arg.as_str())
+        let takes_value = match name {
+            "--threads"
+                | "--config"
+                | "--exclude"
+                | "--format"
+                | "--output"
+                | "-o"
+                | "--min-size"
+                | "--ext"
+                | "--limit"
+                | "-n" => true,
+            _ => false,
+        }
+        if inline.is_some() && !takes_value {
+            return usage_err("{name} does not take a value")
+        }
+        match name {
+            "--" => positional_only = true,
+            "--help" | "-h" => return Result.Ok(Command.Help(HelpTopic.Duplicates)),
+            "--threads" => {
+                let raw = cur.value(name, inline)?
+                let n = parse_number(name, raw, 1)?
+                if n > 64 {
+                    return usage_err("--threads expects a number between 1 and 64")
+                }
+                threads = Option.Some(n)
+            }
+            "--exclude" => exclude.push(cur.value(name, inline)?),
+            "--follow-junctions" => follow_junctions = true,
+            "--cross-volumes" => cross_volumes = true,
+            "--skip-hidden" | "--skip-system" | "--skip-hidden-system" => skip_hidden_system = true,
+            "--skip-windows" => skip_windows_dir = true,
+            "--mft" => use_mft = Option.Some(true),
+            "--no-mft" => use_mft = Option.Some(false),
+            "--streams" => count_streams = true,
+            "--quiet" | "-q" => quiet = true,
+            "--config" => config = Option.Some(cur.config_source(inline)),
+            "--format" => {
+                let raw = cur.value(name, inline)?
+                format = parse_non_binary_format(raw)?
+            }
+            "--output" | "-o" => {
+                let v = cur.value(name, inline)?
+                output = if v == "-" { Option.None } else { Option.Some(Path.new(v)) }
+            }
+            "--pretty" => pretty = true,
+            "--min-size" => {
+                let raw = cur.value(name, inline)?
+                if let Option.Some(sz) = parse_size(raw) {
+                    min_size = sz
+                } else {
+                    return usage_err("--min-size expects a size such as 500MB or 1 GiB, got \"{raw}\"")
+                }
+            }
+            "--ext" => extensions.push(cur.value(name, inline)?),
+            "--limit" | "-n" => {
+                let raw = cur.value(name, inline)?
+                limit = Option.Some(parse_number(name, raw, 1)?)
+            }
+            _ => return usage_err("unknown option \"{name}\""),
+        }
+    }
+    let Option.Some(path_val) = path_opt else {
+        return usage_err("missing <path> to scan")
+    }
+    Result.Ok(Command.Duplicates(DuplicatesCommand {
+            scan: ScanArgs {
+                path: normalize_path(path_val),
+                threads: threads,
+                exclude: exclude,
+                follow_junctions: follow_junctions,
+                cross_volumes: cross_volumes,
+                skip_hidden_system: skip_hidden_system,
+                skip_windows_dir: skip_windows_dir,
+                collect_owners: false,
+                use_mft: use_mft,
+                count_streams: count_streams,
+                quiet: quiet,
+                config: config,
+            },
+            out: OutputArgs {
+                format: format,
+                output: output,
+                pretty: pretty,
+            },
+            min_size: min_size,
+            extensions: extensions,
+            limit: limit,
+        }))
+}
+
+priv fn parse_diff(cur_in: Cursor): Result<Command, UsageError> {
+    let mut cur = cur_in
+    let mut positional = List<String>.new()
+    let mut threads: Option<usize> = Option.None
+    let mut exclude = List<String>.new()
+    let mut follow_junctions = false
+    let mut cross_volumes = false
+    let mut skip_hidden_system = false
+    let mut skip_windows_dir = false
+    let mut use_mft: Option<bool> = Option.None
+    let mut count_streams = false
+    let mut collect_owners = false
+    let mut quiet = false
+    let mut config: Option<ConfigSource> = Option.None
+    let mut format = Format.Json
+    let mut output: Option<Path> = Option.None
+    let mut pretty = false
+    let mut min_change: u64 = 0
+    let mut max_depth: Option<usize> = Option.None
+    let mut limit: Option<usize> = Option.None
+    let mut positional_only = false
+
+    while let Option.Some(arg) = cur.next() {
+        if positional_only || !arg.starts_with("-") || arg == "-" {
+            positional.push(arg)
+            continue
+        }
+        let (name, inline) = split_eq(arg.as_str())
+        let takes_value = match name {
+            "--threads"
+                | "--config"
+                | "--exclude"
+                | "--format"
+                | "--output"
+                | "-o"
+                | "--min-change"
+                | "--max-depth"
+                | "--limit"
+                | "-n" => true,
+            _ => false,
+        }
+        if inline.is_some() && !takes_value {
+            return usage_err("{name} does not take a value")
+        }
+        match name {
+            "--" => positional_only = true,
+            "--help" | "-h" => return Result.Ok(Command.Help(HelpTopic.Diff)),
+            "--threads" => {
+                let raw = cur.value(name, inline)?
+                let n = parse_number(name, raw, 1)?
+                if n > 64 {
+                    return usage_err("--threads expects a number between 1 and 64")
+                }
+                threads = Option.Some(n)
+            }
+            "--exclude" => exclude.push(cur.value(name, inline)?),
+            "--follow-junctions" => follow_junctions = true,
+            "--cross-volumes" => cross_volumes = true,
+            "--skip-hidden" | "--skip-system" | "--skip-hidden-system" => skip_hidden_system = true,
+            "--skip-windows" => skip_windows_dir = true,
+            "--mft" => use_mft = Option.Some(true),
+            "--no-mft" => use_mft = Option.Some(false),
+            "--streams" => count_streams = true,
+            "--owners" => collect_owners = true,
+            "--quiet" | "-q" => quiet = true,
+            "--config" => config = Option.Some(cur.config_source(inline)),
+            "--format" => {
+                let raw = cur.value(name, inline)?
+                format = parse_non_binary_format(raw)?
+            }
+            "--output" | "-o" => {
+                let v = cur.value(name, inline)?
+                output = if v == "-" { Option.None } else { Option.Some(Path.new(v)) }
+            }
+            "--pretty" => pretty = true,
+            "--min-change" => {
+                let raw = cur.value(name, inline)?
+                if let Option.Some(sz) = parse_size(raw) {
+                    min_change = sz
+                } else {
+                    return usage_err("--min-change expects a size such as 500MB or 1.5GB, got \"{raw}\"")
+                }
+            }
+            "--max-depth" => {
+                let raw = cur.value(name, inline)?
+                max_depth = Option.Some(parse_number(name, raw, 0)?)
+            }
+            "--limit" | "-n" => {
+                let raw = cur.value(name, inline)?
+                limit = Option.Some(parse_number(name, raw, 1)?)
+            }
+            _ => return usage_err("unknown option \"{name}\""),
+        }
+    }
+    if positional.len() != 2 {
+        return usage_err("diff needs <old-scan> and <new-scan|path>")
+    }
+    let new_path = normalize_path(positional[1])
+    let scan = ScanArgs {
+        path: new_path.clone(),
+        threads: threads,
+        exclude: exclude,
+        follow_junctions: follow_junctions,
+        cross_volumes: cross_volumes,
+        skip_hidden_system: skip_hidden_system,
+        skip_windows_dir: skip_windows_dir,
+        collect_owners: collect_owners,
+        use_mft: use_mft,
+        count_streams: count_streams,
+        quiet: quiet,
+        config: config,
+    }
+    Result.Ok(Command.Diff(DiffCommand {
+            old: normalize_path(positional[0]),
+            new: new_path,
+            scan: scan,
+            out: OutputArgs {
+                format: format,
+                output: output,
+                pretty: pretty,
+            },
+            min_change: min_change,
+            max_depth: max_depth,
+            limit: limit,
+        }))
+}
+
+/// `--max-age`: an age such as `90d`, `6m` or `1y` as whole days (rounded
+/// up), or `0` for no limit.
+priv fn parse_max_age(raw: str): Result<u32, UsageError> {
+    if raw.trim() == "0" {
+        return Result.Ok(0)
+    }
+    if let Option.Some(secs) = parse_age(raw) {
+        if secs > 0 {
+            let days = (secs + 86399) / 86400
+            let max_u32: i64 = 4294967295
+            let max_u32_val: u32 = 4294967295
+            return Result.Ok(if days > max_u32 { max_u32_val } else { days as u32 })
+        }
+    }
+    usage_err("--max-age expects an age such as 90d, 6m or 1y (or 0 for no limit), got \"{raw}\"")
+}
+
+priv fn parse_snapshot(cur_in: Cursor): Result<Command, UsageError> {
+    let mut cur = cur_in
+    let mut path_opt: Option<String> = Option.None
+    let mut threads: Option<usize> = Option.None
+    let mut exclude = List<String>.new()
+    let mut follow_junctions = false
+    let mut cross_volumes = false
+    let mut skip_hidden_system = false
+    let mut skip_windows_dir = false
+    let mut use_mft: Option<bool> = Option.None
+    let mut count_streams = false
+    let mut collect_owners = false
+    let mut quiet = false
+    let mut config: Option<ConfigSource> = Option.None
+    let mut pretty = false
+    let mut dir: Option<Path> = Option.None
+    let mut keep: Option<u32> = Option.None
+    let mut max_age_days: Option<u32> = Option.None
+    let mut max_depth: Option<usize> = Option.None
+    let mut include_files = true
+    let mut positional_only = false
+
+    while let Option.Some(arg) = cur.next() {
+        if positional_only || !arg.starts_with("-") || arg == "-" {
+            if path_opt.is_some() {
+                return usage_err("unexpected extra argument \"{arg}\"")
+            }
+            path_opt = Option.Some(arg)
+            continue
+        }
+        let (name, inline) = split_eq(arg.as_str())
+        let takes_value = match name {
+            "--threads" | "--config" | "--exclude" | "--dir" | "--keep" | "--max-age" | "--max-depth" => true,
+            _ => false,
+        }
+        if inline.is_some() && !takes_value {
+            return usage_err("{name} does not take a value")
+        }
+        match name {
+            "--" => positional_only = true,
+            "--help" | "-h" => return Result.Ok(Command.Help(HelpTopic.Snapshot)),
+            "--threads" => {
+                let raw = cur.value(name, inline)?
+                let n = parse_number(name, raw, 1)?
+                if n > 64 {
+                    return usage_err("--threads expects a number between 1 and 64")
+                }
+                threads = Option.Some(n)
+            }
+            "--exclude" => exclude.push(cur.value(name, inline)?),
+            "--follow-junctions" => follow_junctions = true,
+            "--cross-volumes" => cross_volumes = true,
+            "--skip-hidden" | "--skip-system" | "--skip-hidden-system" => skip_hidden_system = true,
+            "--skip-windows" => skip_windows_dir = true,
+            "--mft" => use_mft = Option.Some(true),
+            "--no-mft" => use_mft = Option.Some(false),
+            "--streams" => count_streams = true,
+            "--owners" => collect_owners = true,
+            "--quiet" | "-q" => quiet = true,
+            "--config" => config = Option.Some(cur.config_source(inline)),
+            "--pretty" => pretty = true,
+            "--dir" => dir = Option.Some(normalize_path(cur.value(name, inline)?)),
+            "--keep" => {
+                let raw = cur.value(name, inline)?
+                let n = parse_number(name, raw, 0)?
+                let max_u32: usize = 4294967295
+                let max_u32_val: u32 = 4294967295
+                keep = Option.Some(if n > max_u32 { max_u32_val } else { n as u32 })
+            }
+            "--max-age" => {
+                let raw = cur.value(name, inline)?
+                max_age_days = Option.Some(parse_max_age(raw)?)
+            }
+            "--max-depth" => {
+                let raw = cur.value(name, inline)?
+                max_depth = Option.Some(parse_number(name, raw, 0)?)
+            }
+            "--no-files" => include_files = false,
+            _ => return usage_err("unknown option \"{name}\""),
+        }
+    }
+    let Option.Some(path_val) = path_opt else {
+        return usage_err("missing <path> to scan")
+    }
+    Result.Ok(Command.Snapshot(SnapshotCommand {
+            scan: ScanArgs {
+                path: normalize_path(path_val),
+                threads: threads,
+                exclude: exclude,
+                follow_junctions: follow_junctions,
+                cross_volumes: cross_volumes,
+                skip_hidden_system: skip_hidden_system,
+                skip_windows_dir: skip_windows_dir,
+                collect_owners: collect_owners,
+                use_mft: use_mft,
+                count_streams: count_streams,
+                quiet: quiet,
+                config: config,
+            },
+            dir: dir,
+            keep: keep,
+            max_age_days: max_age_days,
+            max_depth: max_depth,
+            include_files: include_files,
+            pretty: pretty,
+        }))
+}
+
+priv fn parse_history(cur_in: Cursor): Result<Command, UsageError> {
+    let mut cur = cur_in
+    let mut path_opt: Option<String> = Option.None
+    let mut dir: Option<Path> = Option.None
+    let mut config: Option<ConfigSource> = Option.None
+    let mut format = Format.Json
+    let mut output: Option<Path> = Option.None
+    let mut pretty = false
+    let mut positional_only = false
+
+    while let Option.Some(arg) = cur.next() {
+        if positional_only || !arg.starts_with("-") || arg == "-" {
+            if path_opt.is_some() {
+                return usage_err("unexpected extra argument \"{arg}\"")
+            }
+            path_opt = Option.Some(arg)
+            continue
+        }
+        let (name, inline) = split_eq(arg.as_str())
+        let takes_value = match name {
+            "--dir" | "--config" | "--format" | "--output" | "-o" => true,
+            _ => false,
+        }
+        if inline.is_some() && !takes_value {
+            return usage_err("{name} does not take a value")
+        }
+        match name {
+            "--" => positional_only = true,
+            "--help" | "-h" => return Result.Ok(Command.Help(HelpTopic.History)),
+            "--dir" => dir = Option.Some(normalize_path(cur.value(name, inline)?)),
+            "--config" => config = Option.Some(cur.config_source(inline)),
+            "--format" => {
+                let raw = cur.value(name, inline)?
+                format = parse_non_binary_format(raw)?
+            }
+            "--output" | "-o" => {
+                let v = cur.value(name, inline)?
+                output = if v == "-" { Option.None } else { Option.Some(Path.new(v)) }
+            }
+            "--pretty" => pretty = true,
+            _ => return usage_err("unknown option \"{name}\""),
+        }
+    }
+    let Option.Some(path_val) = path_opt else {
+        return usage_err("missing <path>")
+    }
+    Result.Ok(Command.History(HistoryCommand {
+            path: normalize_path(path_val),
+            dir: dir,
+            config: config,
+            out: OutputArgs {
+                format: format,
+                output: output,
+                pretty: pretty,
+            },
+        }))
+}
+
+priv fn parse_mcp(cur_in: Cursor): Result<Command, UsageError> {
+    let mut cur = cur_in
+    let mut allow_destructive = false
+    let mut config: Option<ConfigSource> = Option.None
+    while let Option.Some(arg) = cur.next() {
+        let (name, inline) = split_eq(arg.as_str())
+        match name {
+            "--help" | "-h" => return Result.Ok(Command.Help(HelpTopic.Mcp)),
+            "--allow-destructive" => {
+                if inline.is_some() {
+                    return usage_err("unknown option \"{name}\"")
+                }
+                allow_destructive = true
+            }
+            "--config" => config = Option.Some(cur.config_source(inline)),
+            other => {
+                if other.starts_with("-") {
+                    return usage_err("unknown option \"{other}\"")
+                } else {
+                    return usage_err("unexpected argument \"{other}\"")
+                }
+            }
+        }
+    }
+    Result.Ok(Command.Mcp(McpCommand {
+            allow_destructive: allow_destructive,
+            config: config,
+        }))
+}
+
+priv fn parse_config(cur_in: Cursor): Result<Command, UsageError> {
+    let mut cur = cur_in
+    let mut source = ConfigSource.Default
+    while let Option.Some(arg) = cur.next() {
+        let (name, inline) = split_eq(arg.as_str())
+        match name {
+            "--help" | "-h" => return Result.Ok(Command.Help(HelpTopic.Config)),
+            "--config" => source = cur.config_source(inline),
+            other => {
+                if other.starts_with("-") {
+                    return usage_err("unknown option \"{other}\"")
+                } else {
+                    // `fastdir config <file>` is accepted as shorthand.
+                    source = ConfigSource.File(normalize_path(other))
+                }
+            }
+        }
+    }
+    Result.Ok(Command.Config(ConfigCommand { source: source }))
+}
+
+const GENERAL_HELP: str = "FastDir - fast disk usage analyzer\n\nUsage:\n  fastdir [<folder>]              open the GUI (optionally scanning <folder>)\n  fastdir scan <path> [options]   scan <path> and print the tree as JSON, CSV\n                                  or a compact binary .fdscan\n  fastdir top <path> [options]    print the largest files under <path>\n  fastdir duplicates <path> [options]\n                                  list groups of identical files and the space they waste\n  fastdir diff <old> <new>        show what changed between two scans\n  fastdir snapshot <path> [options]\n                                  scan <path> and save a timestamped snapshot\n  fastdir history <path> [options]\n                                  the size of <path> in every saved snapshot\n  fastdir mcp [options]           run an MCP server on stdin/stdout\n  fastdir config [<file>]         print the scan options a config file gives\n  fastdir help [<command>]        show help for a command\n  fastdir --version               print the version\n\n`fastdir-cli` accepts the same commands and always stays in the terminal.\n\nExit codes:\n  0    success\n  1    error while scanning or writing the output\n  2    invalid arguments\n  3    path not found or not a directory\n  4    permission denied\n  130  cancelled with Ctrl+C\n"
+
+const SCAN_HELP: str = "Usage: fastdir scan <path> [options]\n\nScans <path> and writes the tree to stdout (JSON by default). Progress and a\nsummary go to stderr.\n\nOutput:\n  --format json|csv|ndjson|bin|html\n                          output format (default: json); ndjson streams one\n                          entry per line while the scan runs; bin writes the\n                          compact binary .fdscan form (slower to read for\n                          humans, faster to reopen for very large scans); html\n                          writes one self-contained report file with the\n                          summary totals, a treemap image, the largest files\n                          and a folder tree\n  -o, --output <file|->   write to a file instead of stdout\n  --pretty                indent the JSON (ignored for ndjson)\n  --max-depth <n>         only include entries up to <n> levels below <path>\n                          (0 = just <path>); sizes still count everything\n  --no-files              only include folders (also limits the html report)\n\nFiltering:\n  --name <text|glob>      only entries whose name matches; a glob when it\n                          contains * or ? (case-insensitive)\n  --min-size <size>       only entries at least this large (500MB, 1.5 GiB)\n  --ext <ext>             only files with this extension (repeatable)\n  --newer-than <when>     modified on/after a date (2026-01-01) or within an\n                          age (30d, 6m, 1y)\n  --older-than <when>     modified on/before a date or older than an age\n  Matching entries and their ancestors are kept; folder totals still count\n  everything below them. With ndjson only the matching entries are written.\n\nScanning:\n  --threads <n>           scan threads, 1-64 (default: automatic)\n  --exclude <glob>        skip entries whose name matches (repeatable)\n  --follow-junctions      descend into junctions and symlinked folders\n  --cross-volumes         with --follow-junctions, also enter other volumes\n  --skip-hidden           skip hidden and system entries (alias: --skip-system)\n  --skip-windows          skip the Windows folder (%SystemRoot%) for a faster\n                          system-drive scan\n  --mft                   read the NTFS Master File Table directly (much faster;\n                          the default; needs administrator rights, falls back\n                          to a normal scan otherwise)\n  --no-mft                always walk the folders instead of reading the MFT\n  --streams               measure NTFS alternate data streams, shown per folder\n                          as <Alternate streams> (free with --mft, slower\n                          otherwise)\n  --owners                record each file's owner (Owner column, per-user totals)\n  -q, --quiet             no progress or summary on stderr\n  --config[=<file>]       use the [scan] section of config.toml (default file, or\n                          <file>); flags override it, --exclude adds to it\n"
+
+const TOP_HELP: str = "Usage: fastdir top <path> [options]\n\nScans <path> and writes its largest files to stdout, largest first.\n\nOutput:\n  -n, --limit <n>         how many files to list (default: 20)\n  --format json|csv|ndjson\n                          output format (default: json); ndjson writes one\n                          file per line\n  -o, --output <file|->   write to a file instead of stdout\n  --pretty                indent the JSON\n\nFiltering (chooses which files are ranked):\n  --name <text|glob>, --min-size <size>, --ext <ext>,\n  --newer-than <when>, --older-than <when>   as for `fastdir scan`\n\nScanning:\n  --threads <n>, --exclude <glob>, --follow-junctions, --cross-volumes,\n  --skip-hidden, --skip-windows, --mft, --no-mft, --streams, --owners, -q/--quiet, --config\n                          as for `fastdir scan`\n"
+
+const DUPLICATES_HELP: str = "Usage: fastdir duplicates <path> [options]\n\nScans <path> and lists groups of byte-identical files, largest waste first.\nFiles are grouped by size, then the first and last 64 KB are hashed, and only\nthe files that still match get a full BLAKE3 hash. Zero-byte files and extra\nhard links to a file are not duplicates.\n\nOutput:\n  --format json|csv       output format (default: json)\n  -o, --output <file|->   write to a file instead of stdout\n  --pretty                indent the JSON\n\nDuplicates:\n  --min-size <size>       smallest file to consider (default: 1 MB);\n                          accepts 500MB or 1.5 GiB\n  --ext <ext>             only files with this extension (repeatable), e.g. .mp4\n  -n, --limit <groups>    how many groups to report (default: all);\n                          the totals still count every group found\n\nScanning:\n  --threads <n>, --exclude <glob>, --follow-junctions, --cross-volumes,\n  --skip-hidden, --skip-windows, --mft, --no-mft, --streams, -q/--quiet, --config\n                          as for `fastdir scan`\n"
+
+const DIFF_HELP: str = "Usage: fastdir diff <old> <new> [options]\n\nCompares a saved scan (the baseline) with another saved scan or with a fresh\nscan of a folder or drive, and lists what was added, removed, grew or shrank.\nA saved scan may be JSON or a binary .fdscan document. Entries are matched by\nrelative path, so the baseline may come from another machine.\n\nOutput:\n  --format json|csv       output format (default: json)\n  -o, --output <file|->   write to a file instead of stdout\n  --pretty                indent the JSON\n  --min-change <size>     hide changes smaller than <size> (e.g. 20GB)\n  --max-depth <n>         only entries up to <n> levels below the root\n                          (0 = the root row only)\n  -n, --limit <n>         cap the number of entries (largest change first)\n\nScanning (only when <new> is a folder):\n  --threads <n>           scan threads, 1-64 (default: automatic)\n  --exclude <glob>        skip entries whose name matches (repeatable)\n  --follow-junctions      descend into junctions and symlinked folders\n  --cross-volumes         with --follow-junctions, also enter other volumes\n  --skip-hidden           skip hidden and system entries (alias: --skip-system)\n  --skip-windows          skip the Windows folder (%SystemRoot%) for a faster\n                          system-drive scan\n  --mft                   read the NTFS Master File Table directly (much faster;\n                          the default; needs administrator rights, falls back\n                          to a normal scan otherwise)\n  --no-mft                always walk the folders instead of reading the MFT\n  --streams               measure NTFS alternate data streams, shown per folder\n                          as <Alternate streams> (free with --mft, slower\n                          otherwise)\n  -q, --quiet             no progress or summary on stderr\n  --config[=<file>]       use the [scan] section of config.toml (default file, or\n                          <file>); flags override it, --exclude adds to it\n"
+
+const SNAPSHOT_HELP: str = "Usage: fastdir snapshot <path> [options]\n\nScans <path> and saves the result as a timestamped snapshot, for the GUI's\n\"Growth over time\" view, `fastdir history` and `fastdir diff`. Meant to be\nrun from a scheduled task. Prints a small JSON summary (schema\nfastdir.snapshot) with the new file and any snapshots removed by retention.\n\nSnapshots are written to <dir>\\<root key>\\<UTC time>.json. The default\n<dir> is %APPDATA%\\FastDir\\snapshots, or the [snapshots] dir of\nconfig.toml with --config.\n\nSnapshot:\n  --dir <folder>          snapshot folder (default: see above)\n  --keep <n>              keep at most <n> snapshots of this root (0 = no limit)\n  --max-age <age>         remove snapshots older than an age such as 90d, 6m\n                          or 1y (0 = no limit)\n                          Without --keep, --max-age or --config nothing is\n                          removed; the newest snapshot is always kept.\n  --max-depth <n>         only store entries up to <n> levels below <path>;\n                          sizes still count everything\n  --no-files              only store folders (much smaller snapshots)\n  --pretty                indent the JSON summary\n\nScanning:\n  --threads <n>, --exclude <glob>, --follow-junctions, --cross-volumes,\n  --skip-hidden, --skip-windows, --mft, --no-mft, --streams, --owners, -q/--quiet\n                          as for `fastdir scan`\n  --config[=<file>]       use the [scan] and [snapshots] sections of\n                          config.toml (dir, keep_count, max_age_days);\n                          flags override them\n"
+
+const HISTORY_HELP: str = "Usage: fastdir history <path> [options]\n\nPrints the size of <path> in every saved snapshot that contains it (its own\nsnapshots and those of any folder or drive above it), oldest first, with the\nchange since the previous snapshot. Nothing is scanned.\n\nOptions:\n  --dir <folder>          snapshot folder (default: %APPDATA%\\FastDir\\snapshots)\n  --config[=<file>]       take the folder from the [snapshots] section of\n                          config.toml\n  --format json|csv       output format (default: json)\n  -o, --output <file|->   write to a file instead of stdout\n  --pretty                indent the JSON\n"
+
+const CONFIG_HELP: str = "Usage: fastdir config [<file> | --config[=<file>]]\n\nPrints, as JSON, the scan options that `--config` would apply: the [scan]\nsection of the default config.toml (%APPDATA%\\FastDir\\config.toml on\nWindows) or of <file>. Other sections are ignored. A missing or invalid file\nis an error (exit code 2).\n\nCommands only read the file when given --config; without it nothing changes.\n"
+
+const MCP_HELP: str = "Usage: fastdir mcp [--allow-destructive] [--config[=<file>]]\n\nRuns a Model Context Protocol server over stdio (newline-delimited JSON-RPC).\nScans are kept in memory, so follow-up questions about the same folder do\nnot rescan it.\n\nTools: scan_path, get_children, largest_files, search, path_info,\nfind_duplicates, compare_scans, export_scan. With --allow-destructive,\nrecycle_path and delete_path are also offered; they are off by default.\n\n--config[=<file>] applies the [scan] section of config.toml (exclusions,\nhidden/system and Windows-folder skipping, junctions, volumes, threads) to every scan the server\nruns, so the agent sees the same scan as the app. Per-call arguments add to\nor override it. A missing or invalid file stops the server with exit code 2.\nWithout --config the file is ignored.\n"
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn mk_args(list: [str]): List<String> {
+    let mut out = List<String>.with_capacity(list.len())
+    for s in list {
+        out.push(s.to_string())
+    }
+    out
+}
+
+priv fn parse_ok(list: [str]): Command {
+    parse(&mk_args(list)).unwrap()
+}
+
+priv fn parse_err(list: [str]): String {
+    parse(&mk_args(list)).unwrap_err().text().to_string()
+}
+
+priv fn scan_cmd(list: [str]): ScanCommand {
+    match parse_ok(list) {
+        Command.Scan(c) => c,
+        other => panic("expected scan, got {other:?}"),
+    }
+}
+
+test "args: cli_invocation_detection" {
+    assert(is_cli_invocation(&mk_args(["scan", "C:\\"][0..2])))?
+    assert(is_cli_invocation(&mk_args(["top"][0..1])))?
+    assert(is_cli_invocation(&mk_args(["duplicates", "C:\\"][0..2])))?
+    assert(is_cli_invocation(&mk_args(["diff"][0..1])))?
+    assert(is_cli_invocation(&mk_args(["snapshot", "C:\\"][0..2])))?
+    assert(is_cli_invocation(&mk_args(["history", "C:\\"][0..2])))?
+    assert(is_cli_invocation(&mk_args(["mcp"][0..1])))?
+    assert(is_cli_invocation(&mk_args(["--version"][0..1])))?
+    assert(is_cli_invocation(&mk_args(["--help"][0..1])))?
+    let empty: [str; 0] = []
+    assert(!is_cli_invocation(&mk_args(empty[0..0])))?
+    assert(!is_cli_invocation(&mk_args(["C:\\Users"][0..1])))?
+    assert(!is_cli_invocation(&mk_args(["D:"][0..1])))?
+}
+
+test "args: help_and_version" {
+    let empty: [str; 0] = []
+    assert_eq(parse_ok(empty[0..0]), Command.Help(HelpTopic.General))?
+    assert_eq(parse_ok(["--help"][0..1]), Command.Help(HelpTopic.General))?
+    assert_eq(parse_ok(["-h"][0..1]), Command.Help(HelpTopic.General))?
+    assert_eq(parse_ok(["help", "scan"][0..2]), Command.Help(HelpTopic.Scan))?
+    assert_eq(parse_ok(["help", "top"][0..2]), Command.Help(HelpTopic.Top))?
+    assert_eq(parse_ok(["help", "diff"][0..2]), Command.Help(HelpTopic.Diff))?
+    assert_eq(parse_ok(["help", "duplicates"][0..2]), Command.Help(HelpTopic.Duplicates))?
+    assert_eq(parse_ok(["duplicates", "--help"][0..2]), Command.Help(HelpTopic.Duplicates))?
+    assert_eq(parse_ok(["scan", "--help"][0..2]), Command.Help(HelpTopic.Scan))?
+    assert_eq(parse_ok(["top", "x", "-h"][0..3]), Command.Help(HelpTopic.Top))?
+    assert_eq(parse_ok(["diff", "a", "b", "-h"][0..4]), Command.Help(HelpTopic.Diff))?
+    assert_eq(parse_ok(["mcp", "--help"][0..2]), Command.Help(HelpTopic.Mcp))?
+    assert_eq(parse_ok(["--version"][0..1]), Command.Version)?
+    assert_eq(parse_ok(["-V"][0..1]), Command.Version)?
+    assert_eq(parse_ok(["version"][0..1]), Command.Version)?
+}
+
+test "args: scan_defaults" {
+    let c = scan_cmd(["scan", "some/dir"][0..2])
+    assert_eq(c.scan.path, Path.new("some/dir"))?
+    assert_eq(c.out.format, Format.Json)?
+    assert_eq(c.out.output, Option.None)?
+    assert(!c.out.pretty)?
+    assert_eq(c.max_depth, Option.None)?
+    assert(c.include_files)?
+    assert_eq(c.scan.threads, Option.None)?
+    assert(c.scan.exclude.is_empty())?
+    assert(!c.scan.follow_junctions)?
+    assert(!c.scan.cross_volumes)?
+    assert(!c.scan.skip_hidden_system)?
+    assert(!c.scan.collect_owners)?
+    assert(!c.scan.quiet)?
+    assert(!c.filter.is_active())?
+}
+
+test "args: scan_accepts_binary_output" {
+    assert_eq(scan_cmd(["scan", "dir", "--format", "bin"][0..4]).out.format, Format.Binary)?
+    assert_eq(scan_cmd(["scan", "dir", "--format", "binary"][0..4]).out.format, Format.Binary)?
+    assert_eq(scan_cmd(["scan", "dir", "--format", "fdscan"][0..4]).out.format, Format.Binary)?
+    assert_eq(scan_cmd(["scan", "dir", "--format", "BIN"][0..4]).out.format, Format.Binary)?
+}
+
+test "args: ndjson_is_accepted_by_scan_and_top_only" {
+    assert_eq(scan_cmd(["scan", "dir", "--format", "ndjson"][0..4]).out.format, Format.Ndjson)?
+    assert_eq(scan_cmd(["scan", "dir", "--format", "JSONL"][0..4]).out.format, Format.Ndjson)?
+    match parse_ok(["top", "dir", "--format=ndjson"][0..3]) {
+        Command.Top(t) => assert_eq(t.out.format, Format.Ndjson)?,
+        other => panic("expected top, got {other:?}"),
+    }
+    assert(parse_err(["top", "dir", "--format", "bin"][0..4]).contains("ndjson"))?
+    assert(parse_err(["duplicates", "dir", "--format", "ndjson"][0..4]).contains("json or csv"))?
+    assert(parse_err(["diff", "a", "b", "--format", "ndjson"][0..5]).contains("json or csv"))?
+    assert(parse_err(["history", "dir", "--format", "ndjson"][0..4]).contains("json or csv"))?
+}
+
+test "args: scan_and_top_filters" {
+    let c = scan_cmd(
+        [
+            "scan",
+            "dir",
+            "--name",
+            "*.iso",
+            "--min-size",
+            "1.5 GiB",
+            "--ext",
+            "iso",
+            "--ext=.img",
+            "--newer-than",
+            "2026-01-01",
+            "--older-than",
+            "30d",
+        ][0..13],
+    )
+    assert_eq(c.filter.query(), "*.iso")?
+    let expected_size: u64 = 3 * 1024 * 1024 * 1024 / 2
+    assert_eq(c.filter.min_size(), expected_size)?
+    assert_eq(c.filter.extensions().len(), 2)?
+    assert_eq(c.filter.extensions()[0].as_str(), ".iso")?
+    assert_eq(c.filter.extensions()[1].as_str(), ".img")?
+    assert(c.filter.modified_after().is_some())?
+    assert(c.filter.modified_before().is_some())?
+    assert(c.filter.is_active())?
+
+    match parse_ok(["top", "dir", "--name", "readme", "--ext", ".TXT"][0..6]) {
+        Command.Top(t) => {
+            assert_eq(t.filter.query(), "readme")?
+            assert_eq(t.filter.extensions().len(), 1)?
+            assert_eq(t.filter.extensions()[0].as_str(), ".txt")?
+        }
+        other => panic("expected top, got {other:?}"),
+    }
+}
+
+test "args: scan_all_options" {
+    let c = scan_cmd(
+        [
+            "scan",
+            "--format=csv",
+            "-o",
+            "out.csv",
+            "--max-depth",
+            "2",
+            "--no-files",
+            "--threads=8",
+            "--exclude",
+            "node_modules",
+            "--exclude=*.tmp",
+            "--follow-junctions",
+            "--cross-volumes",
+            "--skip-system",
+            "--skip-windows",
+            "--mft",
+            "--streams",
+            "--owners",
+            "-q",
+            "--pretty",
+            "dir",
+        ][0..21],
+    )
+    assert_eq(c.out.format, Format.Csv)?
+    assert_eq(c.out.output, Option.Some(Path.new("out.csv")))?
+    assert(c.out.pretty)?
+    assert_eq(c.max_depth, Option.Some(2 as usize))?
+    assert(!c.include_files)?
+    assert_eq(c.scan.threads, Option.Some(8 as usize))?
+    assert_eq(c.scan.exclude.len(), 2)?
+    assert_eq(c.scan.exclude[0].as_str(), "node_modules")?
+    assert_eq(c.scan.exclude[1].as_str(), "*.tmp")?
+    assert(c.scan.follow_junctions && c.scan.cross_volumes)?
+    assert(c.scan.skip_hidden_system && c.scan.quiet && c.scan.collect_owners)?
+    assert(c.scan.skip_windows_dir && c.scan.scan_options().skip_windows_dir)?
+    assert(c.scan.use_mft == Option.Some(true) && c.scan.scan_options().use_mft)?
+    assert(c.scan.count_streams && c.scan.scan_options().count_streams)?
+    assert_eq(c.scan.path, Path.new("dir"))?
+    let opts = c.scan.scan_options()
+    assert_eq(opts.threads, Option.Some(8 as usize))?
+    assert(opts.skip_hidden_system && opts.follow_junctions && opts.cross_volumes)?
+    assert(opts.collect_owners)?
+}
+
+test "args: output_dash_means_stdout" {
+    assert_eq(scan_cmd(["scan", "d", "-o", "-"][0..4]).out.output, Option.None)?
+    assert_eq(scan_cmd(["scan", "d", "--output=-"][0..3]).out.output, Option.None)?
+}
+
+test "args: double_dash_allows_dash_paths" {
+    let c = scan_cmd(["scan", "--", "-weird"][0..3])
+    assert_eq(c.scan.path, Path.new("-weird"))?
+}
+
+test "args: drive_letter_gets_a_separator" {
+    let c = scan_cmd(["scan", "C:"][0..2])
+    let sep = main_sep()
+    assert_eq(c.scan.path, Path.new("C:{sep}"))?
+    assert_eq(normalize_path("\"D:\\Data\""), Path.new("D:\\Data"))?
+}
+
+test "args: top_options" {
+    match parse_ok(["top", "dir", "--limit", "5", "--format", "CSV"][0..6]) {
+        Command.Top(t) => {
+            assert_eq(t.limit, 5 as usize)?
+            assert_eq(t.out.format, Format.Csv)?
+            assert_eq(t.scan.path, Path.new("dir"))?
+        }
+        other => panic("expected top, got {other:?}"),
+    }
+    match parse_ok(["top", "dir"][0..2]) {
+        Command.Top(t) => assert_eq(t.limit, DEFAULT_TOP_LIMIT)?,
+        other => panic("expected top, got {other:?}"),
+    }
+    match parse_ok(["top", "-n", "3", "dir"][0..4]) {
+        Command.Top(t) => assert_eq(t.limit, 3 as usize)?,
+        other => panic("expected top, got {other:?}"),
+    }
+}
+
+test "args: duplicates_options" {
+    match parse_ok(["duplicates", "dir"][0..2]) {
+        Command.Duplicates(d) => {
+            assert_eq(d.scan.path, Path.new("dir"))?
+            assert_eq(d.out.format, Format.Json)?
+            assert_eq(d.min_size, DEFAULT_DUPLICATE_MIN_SIZE)?
+            assert(d.extensions.is_empty())?
+            assert_eq(d.limit, Option.None)?
+        }
+        other => panic("expected duplicates, got {other:?}"),
+    }
+    let c = match parse_ok(
+        [
+            "duplicates",
+            "D:\\",
+            "--min-size",
+            "1.5 GiB",
+            "--ext",
+            "mp4",
+            "--ext=.iso",
+            "-n",
+            "5",
+            "--format",
+            "csv",
+            "-o",
+            "dupes.csv",
+            "--threads",
+            "4",
+            "--exclude",
+            "node_modules",
+            "--skip-system",
+            "-q",
+            "--pretty",
+        ][0..20],
+    ) {
+        Command.Duplicates(d) => d,
+        other => panic("expected duplicates, got {other:?}"),
+    }
+    let expected_size: u64 = 3 * 1024 * 1024 * 1024 / 2
+    assert_eq(c.min_size, expected_size)?
+    assert_eq(c.extensions.len(), 2)?
+    assert_eq(c.extensions[0].as_str(), "mp4")?
+    assert_eq(c.extensions[1].as_str(), ".iso")?
+    assert_eq(c.limit, Option.Some(5 as usize))?
+    assert_eq(c.out.format, Format.Csv)?
+    assert_eq(c.out.output, Option.Some(Path.new("dupes.csv")))?
+    assert_eq(c.scan.threads, Option.Some(4 as usize))?
+    assert_eq(c.scan.exclude.len(), 1)?
+    assert_eq(c.scan.exclude[0].as_str(), "node_modules")?
+    assert(c.scan.skip_hidden_system && c.scan.quiet)?
+    assert(c.out.pretty)?
+
+    assert(parse_err(["duplicates"][0..1]).contains("missing <path>"))?
+    assert(parse_err(["duplicates", "d", "--min-size", "lots"][0..4]).contains("--min-size"))?
+    assert(parse_err(["duplicates", "d", "--limit", "0"][0..4]).contains("at least 1"))?
+    assert(parse_err(["duplicates", "d", "--max-depth", "2"][0..4]).contains("--max-depth"))?
+}
+
+test "args: diff_options" {
+    let c = match parse_ok(
+        [
+            "diff",
+            "old.json",
+            "C:\\Users",
+            "--format",
+            "csv",
+            "-o",
+            "out.csv",
+            "--pretty",
+            "--min-change",
+            "1.5GB",
+            "--max-depth",
+            "2",
+            "--limit",
+            "10",
+            "--threads",
+            "4",
+            "--exclude",
+            "node_modules",
+            "--owners",
+            "-q",
+        ][0..20],
+    ) {
+        Command.Diff(d) => d,
+        other => panic("expected diff, got {other:?}"),
+    }
+    assert_eq(c.old, Path.new("old.json"))?
+    assert_eq(c.new, Path.new("C:\\Users"))?
+    assert_eq(c.scan.path, Path.new("C:\\Users"))?
+    assert_eq(c.out.format, Format.Csv)?
+    assert_eq(c.out.output, Option.Some(Path.new("out.csv")))?
+    assert(c.out.pretty)?
+    let expected_change: u64 = 1024 * 1024 * 1024 * 3 / 2
+    assert_eq(c.min_change, expected_change)?
+    assert_eq(c.max_depth, Option.Some(2 as usize))?
+    assert_eq(c.limit, Option.Some(10 as usize))?
+    assert_eq(c.scan.threads, Option.Some(4 as usize))?
+    assert_eq(c.scan.exclude.len(), 1)?
+    assert_eq(c.scan.exclude[0].as_str(), "node_modules")?
+    assert(c.scan.quiet && c.scan.collect_owners)?
+
+    let defaults = match parse_ok(["diff", "old.json", "new.json"][0..3]) {
+        Command.Diff(d) => d,
+        other => panic("expected diff, got {other:?}"),
+    }
+    assert_eq(defaults.min_change, 0 as u64)?
+    assert_eq(defaults.max_depth, Option.None)?
+    assert_eq(defaults.limit, Option.None)?
+    assert_eq(defaults.out.format, Format.Json)?
+}
+
+test "args: snapshot_and_history_options" {
+    let c = match parse_ok(["snapshot", "D:"][0..2]) {
+        Command.Snapshot(s) => s,
+        other => panic("expected snapshot, got {other:?}"),
+    }
+    assert_eq(c.scan.path, normalize_path("D:"))?
+    assert_eq(c.dir, Option.None)?
+    assert_eq(c.keep, Option.None)?
+    assert_eq(c.max_age_days, Option.None)?
+    assert(c.include_files && c.max_depth.is_none() && !c.pretty)?
+
+    let c2 = match parse_ok(
+        [
+            "snapshot",
+            "C:\\Users",
+            "--dir",
+            "E:\\snaps",
+            "--keep=12",
+            "--max-age",
+            "6m",
+            "--max-depth",
+            "3",
+            "--no-files",
+            "--skip-windows",
+            "--exclude",
+            "node_modules",
+            "--config",
+            "-q",
+            "--pretty",
+        ][0..16],
+    ) {
+        Command.Snapshot(s) => s,
+        other => panic("expected snapshot, got {other:?}"),
+    }
+    assert_eq(c2.dir, Option.Some(Path.new("E:\\snaps")))?
+    assert_eq(c2.keep, Option.Some(12 as u32))?
+    assert_eq(c2.max_age_days, Option.Some(180 as u32))?
+    assert_eq(c2.max_depth, Option.Some(3 as usize))?
+    assert(!c2.include_files && c2.pretty && c2.scan.quiet && c2.scan.skip_windows_dir)?
+    assert_eq(c2.scan.config, Option.Some(ConfigSource.Default))?
+    assert_eq(c2.scan.exclude.len(), 1)?
+    assert_eq(c2.scan.exclude[0].as_str(), "node_modules")?
+    assert_eq(parse_max_age("0"), Result.Ok(0 as u32))?
+    assert(parse_max_age("36h").unwrap_err().text().contains("--max-age"))?
+    assert(parse_err(["snapshot"][0..1]).contains("missing <path>"))?
+    assert(parse_err(["snapshot", "a", "--keep", "x"][0..4]).contains("whole number"))?
+    assert(parse_err(["snapshot", "a", "--format", "csv"][0..4]).contains("--format"))?
+    assert_eq(parse_ok(["help", "snapshot"][0..2]), Command.Help(HelpTopic.Snapshot))?
+
+    let h = match parse_ok(["history", "C:\\Users", "--format", "csv", "--dir", "x"][0..6]) {
+        Command.History(hc) => hc,
+        other => panic("expected history, got {other:?}"),
+    }
+    assert_eq(h.path, Path.new("C:\\Users"))?
+    assert_eq(h.out.format, Format.Csv)?
+    assert_eq(h.dir, Option.Some(Path.new("x")))?
+    assert(parse_err(["history"][0..1]).contains("missing <path>"))?
+    assert(parse_err(["history", "a", "--keep", "1"][0..4]).contains("--keep"))?
+    assert_eq(parse_ok(["history", "-h"][0..2]), Command.Help(HelpTopic.History))?
+}
+
+test "args: mcp_options" {
+    assert_eq(
+        parse_ok(["mcp"][0..1]),
+        Command.Mcp(McpCommand { allow_destructive: false, config: Option.None }),
+    )?
+    assert_eq(
+        parse_ok(["mcp", "--allow-destructive"][0..2]),
+        Command.Mcp(McpCommand { allow_destructive: true, config: Option.None }),
+    )?
+    assert(parse_err(["mcp", "--nope"][0..2]).contains("--nope"))?
+}
+
+test "args: config_flag" {
+    let c = scan_cmd(["scan", "data", "--config"][0..3])
+    assert_eq(c.scan.config, Option.Some(ConfigSource.Default))?
+    assert_eq(c.scan.path, Path.new("data"))?
+    // A bare --config before the path must not swallow it.
+    let c2 = scan_cmd(["scan", "--config", "data"][0..3])
+    assert_eq(c2.scan.config, Option.Some(ConfigSource.Default))?
+    assert_eq(c2.scan.path, Path.new("data"))?
+    let c3 = scan_cmd(["scan", "--config=my.toml", "x"][0..3])
+    assert_eq(c3.scan.config, Option.Some(ConfigSource.File(Path.new("my.toml"))))?
+    let c4 = scan_cmd(["scan", "--config", "my.toml", "x"][0..4])
+    assert_eq(c4.scan.config, Option.Some(ConfigSource.File(Path.new("my.toml"))))?
+    assert_eq(scan_cmd(["scan", "x"][0..2]).scan.config, Option.None)?
+    assert_eq(
+        parse_ok(["mcp", "--config"][0..2]),
+        Command.Mcp(McpCommand { allow_destructive: false, config: Option.Some(ConfigSource.Default) }),
+    )?
+    assert_eq(
+        parse_ok(["config", "a.toml"][0..2]),
+        Command.Config(ConfigCommand { source: ConfigSource.File(Path.new("a.toml")) }),
+    )?
+    assert_eq(
+        parse_ok(["config"][0..1]),
+        Command.Config(ConfigCommand { source: ConfigSource.Default }),
+    )?
+}
+
+test "args: usage_errors" {
+    assert(parse_err(["scan"][0..1]).contains("missing <path>"))?
+    assert(parse_err(["scan", "a", "b"][0..3]).contains("extra argument"))?
+    assert(parse_err(["scan", "a", "--format", "xml"][0..4]).contains("json, csv, ndjson, bin or html"))?
+    // Only `scan` writes a saved tree, so only it accepts the binary form.
+    assert(parse_err(["top", "a", "--format", "bin"][0..4]).contains("json, csv or ndjson"))?
+    assert(parse_err(["duplicates", "a", "--format", "bin"][0..4]).contains("json or csv"))?
+    assert(parse_err(["diff", "a", "b", "--format", "bin"][0..5]).contains("json or csv"))?
+    assert(parse_err(["history", "--format", "bin"][0..3]).contains("json or csv"))?
+    // Likewise for the HTML report.
+    assert(parse_err(["top", "a", "--format", "html"][0..4]).contains("only available"))?
+    assert(parse_err(["duplicates", "a", "--format", "html"][0..4]).contains("only available"))?
+    assert(parse_err(["diff", "a", "b", "--format", "html"][0..5]).contains("only available"))?
+    assert(parse_err(["history", "a", "--format", "html"][0..4]).contains("only available"))?
+    assert(parse_err(["scan", "a", "--threads", "0"][0..4]).contains("at least 1"))?
+    assert(parse_err(["scan", "a", "--threads", "65"][0..4]).contains("between 1 and 64"))?
+    assert(parse_err(["scan", "a", "--threads"][0..3]).contains("needs a value"))?
+    assert(parse_err(["scan", "a", "--max-depth", "x"][0..4]).contains("whole number"))?
+    assert(parse_err(["scan", "a", "--quiet=yes"][0..3]).contains("does not take a value"))?
+    assert(parse_err(["scan", "a", "--bogus"][0..3]).contains("--bogus"))?
+    assert(parse_err(["scan", "a", "--min-size", "lots"][0..4]).contains("--min-size"))?
+    assert(parse_err(["top", "a", "--newer-than", "yesterday"][0..4]).contains("--newer-than"))?
+    assert(parse_err(["scan", "a", "--older-than", "soon"][0..4]).contains("--older-than"))?
+    assert(
+        parse_err(["scan", "a", "--newer-than", "2026-02-01", "--older-than", "2026-01-01"][0..6]).contains("later"),
+    )?
+    assert(parse_err(["duplicates", "a", "--name", "x"][0..4]).contains("--name"))?
+    // Options of the other command are rejected, not silently ignored.
+    assert(parse_err(["scan", "a", "--limit", "3"][0..4]).contains("--limit"))?
+    assert(parse_err(["top", "a", "--max-depth", "3"][0..4]).contains("--max-depth"))?
+    assert(parse_err(["top", "a", "--limit", "0"][0..4]).contains("at least 1"))?
+    assert(parse_err(["frobnicate"][0..1]).contains("unknown command"))?
+    assert(parse_err(["--frobnicate"][0..1]).contains("unknown option"))?
+    assert(parse_err(["help", "nope"][0..2]).contains("unknown command"))?
+    // diff has its own positional pair and options.
+    assert(parse_err(["diff", "old.json"][0..2]).contains("old-scan"))?
+    assert(parse_err(["diff", "a", "b", "c"][0..4]).contains("old-scan"))?
+    assert(parse_err(["diff", "a", "b", "--min-change", "lots"][0..5]).contains("size"))?
+    assert(parse_err(["diff", "a", "b", "--limit", "0"][0..5]).contains("at least 1"))?
+    assert(parse_err(["diff", "a", "b", "--max-depth", "x"][0..5]).contains("whole number"))?
+    assert(parse_err(["diff", "a", "b", "--no-files"][0..4]).contains("--no-files"))?
+}

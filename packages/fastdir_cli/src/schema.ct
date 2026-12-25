@@ -1,0 +1,856 @@
+/// The versioned JSON documents the CLI and the MCP server emit.
+///
+/// This is a slimmer, agent-oriented shape than `fastdir_core.export` (which
+/// is designed to round-trip back into the UI). Every document carries
+/// `schema` and `version`; fields are only ever added within a version, never
+/// renamed or removed.
+///
+/// The tree is serialized straight from `Tree` without building an
+/// intermediate copy, so exporting a multi-million-entry drive scan does not
+/// double its memory.
+
+use std.path.Path
+use std.rw.Write
+
+use fastdir_core
+use fastdir_core.duplicates.{DuplicateOptions, DuplicateReport}
+use fastdir_core.export
+use fastdir_core.filter.{Filter, FilterView}
+use fastdir_core.model.{Arena, DirBuilder, FileEntry, Node, NodeKind, OwnerTable, Subtree, Tree}
+use fastdir_core.page.{PAGE, Page, push_json_str, push_json_time, push_number}
+use json
+
+use jval.{JsonVal, push_json_opt_str}
+
+/// Version of every document below. Bump only on incompatible changes.
+const SCHEMA_VERSION: u32 = 1
+const SCAN_SCHEMA: str = "fastdir.scan"
+const TOP_SCHEMA: str = "fastdir.top"
+const DUPLICATES_SCHEMA: str = "fastdir.duplicates"
+
+/// `modified` as ISO-8601 UTC, or `None` when unknown.
+fn iso_time(unix: i64): Option<String> {
+    if unix <= 0 {
+        return Option.None
+    }
+    let text = export.iso_time(unix)
+    if text.is_empty() {
+        Option.None
+    } else {
+        Option.Some(text)
+    }
+}
+
+fn now_iso(): String {
+    let now = time.SystemTime.now().unix_secs()
+    export.iso_time(now)
+}
+
+/// Inverse of `iso_time` / `now_iso`: Unix seconds, or `None` when the
+/// text is not a timestamp this crate writes.
+fn parse_iso(text: str): Option<i64> {
+    export.parse_iso_secs(text)
+}
+
+fn kind_label(kind: NodeKind): str {
+    match kind {
+        NodeKind.Dir => "dir",
+        NodeKind.File => "file",
+        NodeKind.FreeSpace => "free_space",
+        NodeKind.Unknown => "unknown",
+        NodeKind.Streams => "streams",
+    }
+}
+
+/// How much of the tree to write.
+struct TreeShape : Copy, Clone, Debug {
+    /// Deepest level to list children for (`None` = everything). The root is
+    /// depth 0, so `Some(0)` writes the root alone.
+    max_depth: Option<usize>,
+    include_files: bool,
+}
+
+/// Facts about the scan itself, shared by every document.
+struct ScanMeta : Clone, Debug {
+    root: Path,
+    scanned_at: String,
+    elapsed_ms: u64,
+    errors: u64,
+}
+
+priv fn lists_children(shape: TreeShape, depth: usize): bool {
+    match shape.max_depth {
+        Option.Some(max) => depth < max,
+        Option.None => true,
+    }
+}
+
+priv fn has_visible_children(tree: &Tree, node: &Node, view: Option<&FilterView>): bool {
+    match view {
+        Option.Some(v) => {
+            for child in tree.children(node).iter() {
+                if v.shows(tree, &child) {
+                    return true
+                }
+            }
+            false
+        }
+        Option.None => node.has_children(),
+    }
+}
+
+/// A folder whose children are being written.
+priv struct Open : Copy, Clone {
+    node: &Node,
+    /// The child to look at next.
+    next: usize,
+    /// Length of the folder's path.
+    path: usize,
+    /// Whether a child was written already.
+    some: bool,
+}
+
+/// The members of one entry up to its children, for which it returns whether they are to be listed.
+priv fn write_entry(
+    page: &mut Page,
+    tree: &Tree,
+    node: &Node,
+    path: str,
+    depth: usize,
+    shape: TreeShape,
+    owner: u16,
+    view: Option<&FilterView>,
+): bool {
+    // Every level of the tree is an object in an array, below the document's own members.
+    let inner = depth * 2 + 2
+    page.buf.push('{')
+    page.text("name", tree.name(node), inner, first: true)
+    page.text("path", path, inner)
+    page.text("type", kind_label(node.kind()), inner)
+    page.number("size", node.size, inner)
+    page.number("disk_size", node.disk_size, inner)
+    page.number("items", node.items(), inner)
+    page.number("files", node.files as u64, inner)
+    page.number("folders", node.dirs as u64, inner)
+    page.key("modified", inner)
+    push_json_time(&mut page.buf, node.modified())
+    page.flag("error", node.error(), inner)
+    page.flag("hard_link", node.hard_link(), inner)
+    page.flag("cloud", node.cloud(), inner)
+    if let Option.Some(owner_name) = tree.owner_name(owner) {
+        page.text("owner", owner_name, inner)
+    }
+    if node.is_dir() {
+        let lists = lists_children(shape, depth)
+        page.flag("truncated", !lists && has_visible_children(tree, node, view), inner)
+        page.key("children", inner)
+        page.buf.push('[')
+        if lists {
+            return true
+        }
+        page.buf.push(']')
+    }
+    page.line(inner - 1)
+    page.buf.push('}')
+    false
+}
+
+/// An entry and all that is below it. Folders are kept in a list of their own rather than on the stack, which a
+/// tree of thousands of levels would overflow.
+priv fn write_tree<W: Write>(
+    out: &mut W,
+    page: &mut Page,
+    tree: &Tree,
+    node: &Node,
+    root: &Path,
+    shape: TreeShape,
+    owner: u16,
+    view: Option<&FilterView>,
+): Result<(), io.IoError> {
+    let mut p = (*root).clone()
+    let mut open = List<Open>.new()
+    if write_entry(page, tree, node, p.as_str(), 0, shape, owner, view) {
+        open.push(Open { node, next: 0, path: p.text.len(), some: false })
+    }
+    while !open.is_empty() {
+        let depth = open.len()
+        let top = open[depth - 1]
+        p.text.truncate(top.path)
+        let parent = top.node
+        let children = tree.children(parent)
+        if top.next == children.len() {
+            let inner = depth * 2
+            if top.some {
+                page.line(inner)
+            }
+            page.buf.push(']')
+            page.line(inner - 1)
+            page.buf.push('}')
+            let _ = open.pop()
+            continue
+        }
+        let i = top.next
+        open[depth - 1].next += 1
+        let child = &children[i]
+        if !child.is_dir() && !shape.include_files {
+            continue
+        }
+        if let Option.Some(v) = view {
+            if !v.shows(tree, child) {
+                continue
+            }
+        }
+        if top.some {
+            page.buf.push(',')
+        }
+        open[depth - 1].some = true
+        page.line(depth * 2 + 1)
+        step_into(&mut p, tree.name(child))
+        if write_entry(page, tree, child, p.as_str(), depth, shape, tree.child_owner(parent, i), view) {
+            open.push(Open { node: child, next: 0, path: p.text.len(), some: false })
+        }
+        page.spill(out, PAGE)?
+    }
+    Result.Ok(())
+}
+
+/// Append the name of an entry to the path of its folder.
+priv fn step_into(p: &mut Path, name: str) {
+    let last = p.text.as_bytes()
+    let n = last.len()
+    if n > 0 && last[n - 1] != 47 && !(p.is_windows && last[n - 1] == 92) {
+        let sep = p.separator()
+        p.text.push(sep)
+    }
+    p.text.push_str(name)
+}
+
+/// Stream `fastdir.scan` v1 JSON directly from `tree` to `out`.
+fn write_scan_json<W: Write>(
+    out: &mut W,
+    meta: &ScanMeta,
+    tree: &Tree,
+    subtree: [u32],
+    shape: TreeShape,
+    filter: Option<&FilterView>,
+    pretty: bool,
+): Result<(), io.IoError> {
+    let Option.Some(node) = tree.get(subtree) else {
+        return Result.Err(io.IoError.Read {
+            path: String.from("export root not found"),
+            kind: io.IoErrorKind.NotFound,
+            os_code: Option.None,
+        })
+    }
+    let root_p = tree.fs_path(subtree) orelse tree.root_path.clone()
+    let unreadable_paths = tree.unreadable_dirs_in(subtree)
+    let mut unreadable = List<String>.new()
+    for up in unreadable_paths.iter() {
+        if let Option.Some(fp) = tree.fs_path(up.as_slice()) {
+            unreadable.push(fp.as_str().to_string())
+        }
+    }
+
+    let mut page = Page.new(pretty)
+    page.buf.push('{')
+    page.text("schema", SCAN_SCHEMA, 1, first: true)
+    page.number("version", SCHEMA_VERSION as u64, 1)
+    page.text("fastdir_version", fastdir_core.version(), 1)
+    page.text("root", root_p.as_str(), 1)
+    page.text("scanned_at", meta.scanned_at.as_str(), 1)
+    page.number("elapsed_ms", meta.elapsed_ms, 1)
+    page.number("errors", meta.errors, 1)
+    page.key("unreadable", 1)
+    page.buf.push('[')
+    for (i, u) in unreadable.iter().enumerate() {
+        if i > 0 {
+            page.buf.push(',')
+        }
+        page.line(2)
+        push_json_str(&mut page.buf, u.as_str())
+    }
+    if !unreadable.is_empty() {
+        page.line(1)
+    }
+    page.buf.push(']')
+    page.key("tree", 1)
+    write_tree(out, &mut page, tree, node, &root_p, shape, tree.owner_at(subtree), filter)?
+    page.line(0)
+    page.buf.push('}')
+    page.spill(out, 0)
+}
+
+/// A node without its children, for MCP replies and `top` totals.
+fn entry_summary(tree: &Tree, node: &Node, p: &Path, owner: u16): JsonVal {
+    let mut v = JsonVal.obj()
+    v.set("name", JsonVal.str_val(tree.name(node)))
+    v.set("path", JsonVal.str_val(p.as_str()))
+    v.set("type", JsonVal.str_val(kind_label(node.kind())))
+    v.set("size", JsonVal.uint(node.size))
+    v.set("disk_size", JsonVal.uint(node.disk_size))
+    v.set("items", JsonVal.uint(node.items()))
+    v.set("files", JsonVal.uint(node.files as u64))
+    v.set("folders", JsonVal.uint(node.dirs as u64))
+    v.set("modified", JsonVal.opt_str(iso_time(node.modified())))
+    v.set("error", JsonVal.bool_val(node.error()))
+    v.set("hard_link", JsonVal.bool_val(node.hard_link()))
+    v.set("cloud", JsonVal.bool_val(node.cloud()))
+    if node.kind() == NodeKind.File {
+        if let Option.Some(ext) = tree.ext_name(node) {
+            v.set("extension", JsonVal.str_val(ext))
+        }
+    }
+    if let Option.Some(owner_name) = tree.owner_name(owner) {
+        v.set("owner", JsonVal.str_val(owner_name))
+    }
+    v
+}
+
+/// One file of a `top` list.
+fn file_entry(tree: &Tree, f: &FileEntry): JsonVal {
+    let p = tree.fs_path(f.path.as_slice()) orelse Path.new("")
+    let ext: Option<String> = if (f.ext as usize) < tree.exts.len() {
+        Option.Some(tree.exts[f.ext as usize].name.clone())
+    } else {
+        Option.None
+    }
+    let mut v = JsonVal.obj()
+    v.set("name", JsonVal.str_val(f.name.as_str()))
+    v.set("path", JsonVal.str_val(p.as_str()))
+    v.set("extension", JsonVal.opt_str(ext))
+    v.set("size", JsonVal.uint(f.size))
+    v.set("disk_size", JsonVal.uint(f.disk_size))
+    v.set("modified", JsonVal.opt_str(iso_time(f.modified)))
+    if let Option.Some(owner_name) = tree.owner_name(f.owner) {
+        v.set("owner", JsonVal.str_val(owner_name))
+    }
+    v
+}
+
+/// `fastdir top` output.
+fn top_doc(meta: &ScanMeta, tree: &Tree, files: [FileEntry], limit: usize): JsonVal {
+    let root = tree.root()
+    let mut total = JsonVal.obj()
+    total.set("size", JsonVal.uint(root.size))
+    total.set("disk_size", JsonVal.uint(root.disk_size))
+    total.set("files", JsonVal.uint(root.files as u64))
+    total.set("folders", JsonVal.uint(root.dirs as u64))
+
+    let mut file_arr = JsonVal.arr()
+    for f in files {
+        file_arr.push(file_entry(tree, &f))
+    }
+
+    let mut doc = JsonVal.obj()
+    doc.set("schema", JsonVal.str_val(TOP_SCHEMA))
+    doc.set("version", JsonVal.uint(SCHEMA_VERSION as u64))
+    doc.set("fastdir_version", JsonVal.str_val(fastdir_core.version()))
+    doc.set("root", JsonVal.str_val(meta.root.as_str()))
+    doc.set("scanned_at", JsonVal.str_val(meta.scanned_at.as_str()))
+    doc.set("elapsed_ms", JsonVal.uint(meta.elapsed_ms))
+    doc.set("errors", JsonVal.uint(meta.errors))
+    doc.set("total", total)
+    doc.set("limit", JsonVal.uint(limit as u64))
+    doc.set("files", file_arr)
+    doc
+}
+
+/// `fastdir duplicates` output.
+fn duplicates_doc(meta: &ScanMeta, report: &DuplicateReport, options: &DuplicateOptions): JsonVal {
+    let mut groups = JsonVal.arr()
+    for group in report.groups.iter() {
+        let mut files = JsonVal.arr()
+        for file in group.files.iter() {
+            let mut fv = JsonVal.obj()
+            fv.set("path", JsonVal.str_val(file.path.as_str()))
+            fv.set("modified", JsonVal.opt_str(iso_time(file.modified)))
+            files.push(fv)
+        }
+        let mut gv = JsonVal.obj()
+        gv.set("size", JsonVal.uint(group.size))
+        gv.set("hash", JsonVal.str_val(group.hash.as_str()))
+        gv.set("wasted", JsonVal.uint(group.wasted()))
+        gv.set("files", files)
+        groups.push(gv)
+    }
+
+    let mut doc = JsonVal.obj()
+    doc.set("schema", JsonVal.str_val(DUPLICATES_SCHEMA))
+    doc.set("version", JsonVal.uint(SCHEMA_VERSION as u64))
+    doc.set("fastdir_version", JsonVal.str_val(fastdir_core.version()))
+    doc.set("root", JsonVal.str_val(meta.root.as_str()))
+    doc.set("scanned_at", JsonVal.str_val(meta.scanned_at.as_str()))
+    doc.set("elapsed_ms", JsonVal.uint(meta.elapsed_ms))
+    doc.set("errors", JsonVal.uint(meta.errors))
+    doc.set("min_size", JsonVal.uint(options.min_size))
+    doc.set("extensions", JsonVal.str_arr(options.extensions.as_slice()))
+    doc.set("limit", JsonVal.opt_usize(options.limit))
+    doc.set("candidates", JsonVal.uint(report.candidates))
+    doc.set("total_groups", JsonVal.uint(report.total_groups as u64))
+    doc.set("total_wasted", JsonVal.uint(report.total_wasted))
+    doc.set("hashed_bytes", JsonVal.uint(report.bytes_hashed))
+    doc.set("hash_errors", JsonVal.uint(report.hash_errors))
+    doc.set("groups", groups)
+    doc
+}
+
+/// `fastdir duplicates --format csv` output: one row per file.
+fn duplicates_csv(report: &DuplicateReport): String {
+    let mut out = String.from("group,wasted,path,size,hash,modified_iso\n")
+    for (index, group) in report.groups.iter().enumerate() {
+        for file in group.files.iter() {
+            let mod_str = iso_time(file.modified) orelse String.new()
+            let row = index + 1
+            out.push_str("{row},{group.wasted()},")
+            out.push_str(csv_field(file.path.as_str()))
+            out.push_str(",{group.size},{group.hash},{mod_str}\n")
+        }
+    }
+    out
+}
+
+/// Quote one CSV field (RFC 4180).
+fn csv_field(field: str): String {
+    if field.contains("\"") || field.contains(",") || field.contains("\n") || field.contains("\r") {
+        let escaped = field.replace("\"", "\"\"")
+        "\"{escaped}\""
+    } else {
+        field.to_string()
+    }
+}
+
+/// `fastdir top --format csv` output.
+fn top_csv(tree: &Tree, files: [FileEntry]): String {
+    let with_owner = tree.has_owners()
+    let mut out = String.from("path,size,disk_size,modified_iso")
+    if with_owner {
+        out.push_str(",owner")
+    }
+    out.push('\n')
+    for f in files {
+        let p = tree.fs_path(f.path.as_slice()) orelse Path.new("")
+        out.push_str(csv_field(p.as_str()))
+        let mod_str = iso_time(f.modified) orelse String.new()
+        out.push_str(",{f.size},{f.disk_size},{mod_str}")
+        if with_owner {
+            out.push(',')
+            let owner_name = tree.owner_name(f.owner) orelse ""
+            out.push_str(csv_field(owner_name))
+        }
+        out.push('\n')
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// Test fixture shared by schema and stream tests:
+/// root/
+///   docs/ (a.txt 100, b.md 50)
+///   big.iso 1000
+fn sample_tree(): Tree {
+    let mut arena = Arena.default()
+    let mut docs = DirBuilder.new(1700000000)
+    docs.add_file("a.txt", 100, 4096, 1700000000)
+    docs.add_file("b.md", 50, 4096, 1600000000)
+    let docs_node = docs.commit(&mut arena)
+    let mut root = DirBuilder.new(1700000000)
+    root.add_dir("docs", docs_node)
+    root.add_file("big.iso", 1000, 1024, 1650000000)
+    let root_node = root.commit(&mut arena)
+    Tree.new(Subtree.new(arena, "root", root_node), Path.new("root"))
+}
+
+priv fn test_meta(): ScanMeta {
+    ScanMeta {
+        root: Path.new("root"),
+        scanned_at: String.from("2026-01-01T00:00:00Z"),
+        elapsed_ms: 12,
+        errors: 0,
+    }
+}
+
+priv fn scan_json_str(shape: TreeShape): String {
+    let tree = sample_tree()
+    let meta = test_meta()
+    let empty: [u32; 0] = []
+    let mut cur = rw.Cursor.empty()
+    write_scan_json(&mut cur, &meta, &tree, empty[0..0], shape, Option.None, false).unwrap()
+    String.from_utf8_lossy(cur.get_ref().as_slice())
+}
+
+test "a tree of thousands of levels does not overflow the stack" {
+    let mut arena = Arena.default()
+    let mut below = DirBuilder.new(1700000000)
+    below.add_file("last.txt", 10, 4096, 1700000000)
+    let mut node = below.commit(&mut arena)
+    for _ in 0..1500 {
+        let mut dir = DirBuilder.new(1700000000)
+        dir.add_dir("d", node)
+        node = dir.commit(&mut arena)
+    }
+    let tree = Tree.new(Subtree.new(arena, "root", node), Path.new("root"))
+    let empty: [u32; 0] = []
+    for pretty in [false, true] {
+        let mut cur = rw.Cursor.empty()
+        write_scan_json(&mut cur, &test_meta(), &tree, empty[0..0], FULL_SHAPE, Option.None, pretty).unwrap()
+        let text = String.from_utf8_lossy(cur.get_ref().as_slice())
+        assert_eq(text.split("\"children\"").count(), 1502)?
+        assert(text.contains("last.txt"))?
+    }
+}
+
+priv fn sorted_keys(v: &json.Value): List<String> {
+    let mut ks = List<String>.new()
+    if let Option.Some(obj) = v.as_object() {
+        for pair in obj {
+            ks.push(pair.0.clone())
+        }
+    }
+    ks.sort()
+    ks
+}
+
+priv fn assert_keys(v: &json.Value, expected: [str]): Result<()> {
+    let actual = sorted_keys(v)
+    if actual.len() != expected.len() {
+        panic("key count mismatch: {actual.len()} != {expected.len()}")
+    }
+    for i in 0..expected.len() {
+        if actual[i].as_str() != expected[i] {
+            panic("key mismatch at {i}: {actual[i]} != {expected[i]}")
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn main_sep(): str {
+    if target.os == target.Os.Windows {
+        "\\"
+    } else {
+        "/"
+    }
+}
+
+priv const FULL_SHAPE: TreeShape = TreeShape {
+    max_depth: Option.None,
+    include_files: true,
+}
+
+test "schema: scan_document_keys_are_stable" {
+    let raw = scan_json_str(FULL_SHAPE)
+    let doc = json.Document.parse(raw).unwrap()
+    let root_v = doc.root()
+    assert_keys(
+        root_v,
+        [
+            "elapsed_ms",
+            "errors",
+            "fastdir_version",
+            "root",
+            "scanned_at",
+            "schema",
+            "tree",
+            "unreadable",
+            "version",
+        ][0..9],
+    )?
+    assert_eq(doc.pointer("/schema").unwrap().unwrap().as_str(), Option.Some("fastdir.scan"))?
+    assert_eq(doc.pointer("/unreadable").unwrap().unwrap().as_array().unwrap().len(), 0)?
+    assert_eq(doc.pointer("/version").unwrap().unwrap().as_number().unwrap().as_i64(), Option.Some(1 as i64))?
+    let tree_v = doc.pointer("/tree").unwrap().unwrap()
+    assert_keys(
+        &tree_v,
+        [
+            "children",
+            "cloud",
+            "disk_size",
+            "error",
+            "files",
+            "folders",
+            "hard_link",
+            "items",
+            "modified",
+            "name",
+            "path",
+            "size",
+            "truncated",
+            "type",
+        ][0..14],
+    )?
+    let children = doc.pointer("/tree/children").unwrap().unwrap().as_array().unwrap()
+    let mut file_idx: usize = 0
+    for (i, c) in children.iter().enumerate() {
+        if c.get("type").unwrap().as_str() == Option.Some("file") {
+            file_idx = i
+            break
+        }
+    }
+    assert_keys(
+        &children[file_idx],
+        [
+            "cloud",
+            "disk_size",
+            "error",
+            "files",
+            "folders",
+            "hard_link",
+            "items",
+            "modified",
+            "name",
+            "path",
+            "size",
+            "type",
+        ][0..12],
+    )?
+}
+
+test "schema: scan_document_values" {
+    let raw = scan_json_str(FULL_SHAPE)
+    let doc = json.Document.parse(raw).unwrap()
+    assert_eq(doc.pointer("/tree/type").unwrap().unwrap().as_str(), Option.Some("dir"))?
+    assert_eq(doc.pointer("/tree/size").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1150 as u64))?
+    assert_eq(doc.pointer("/tree/files").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(3 as u64))?
+    assert_eq(doc.pointer("/tree/folders").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1 as u64))?
+    assert_eq(doc.pointer("/tree/items").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(4 as u64))?
+    assert_eq(doc.pointer("/tree/truncated").unwrap().unwrap().as_bool(), Option.Some(false))?
+    let children = doc.pointer("/tree/children").unwrap().unwrap().as_array().unwrap()
+    assert_eq(children[0].get("name").unwrap().as_str(), Option.Some("big.iso"))?
+    assert_eq(children[0].get("size").unwrap().as_number().unwrap().as_u64(), Option.Some(1000 as u64))?
+    assert_eq(children[0].get("disk_size").unwrap().as_number().unwrap().as_u64(), Option.Some(1024 as u64))?
+    assert_eq(children[0].get("modified").unwrap().as_str(), Option.Some("2022-04-15T05:20:00Z"))?
+    let sep = main_sep()
+    let docs = &children[1]
+    assert_eq(docs.get("name").unwrap().as_str(), Option.Some("docs"))?
+    assert_eq(docs.get("path").unwrap().as_str(), Option.Some("root{sep}docs"))?
+    let doc_kids = docs.get("children").unwrap().as_array().unwrap()
+    assert_eq(doc_kids[0].get("path").unwrap().as_str(), Option.Some("root{sep}docs{sep}a.txt"))?
+}
+
+test "schema: unreadable_folders_are_listed_even_below_max_depth" {
+    let mut arena = Arena.default()
+    let mut locked = DirBuilder.new(0)
+    locked.set_error()
+    let locked_node = locked.commit(&mut arena)
+    let mut sub = DirBuilder.new(0)
+    sub.add_dir("locked", locked_node)
+    let sub_node = sub.commit(&mut arena)
+    let mut root = DirBuilder.new(0)
+    root.add_dir("sub", sub_node)
+    root.add_file("a.txt", 10, 10, 0)
+    let root_node = root.commit(&mut arena)
+    let tree = Tree.new(Subtree.new(arena, "root", root_node), Path.new("root"))
+    let meta = test_meta()
+    let empty: [u32; 0] = []
+    let mut cur = rw.Cursor.empty()
+    let shape = TreeShape { max_depth: Option.Some(0), include_files: false }
+    write_scan_json(&mut cur, &meta, &tree, empty[0..0], shape, Option.None, false).unwrap()
+    let raw = String.from_utf8_lossy(cur.get_ref().as_slice())
+    let doc = json.Document.parse(raw).unwrap()
+    let sep = main_sep()
+    let un = doc.pointer("/unreadable").unwrap().unwrap().as_array().unwrap()
+    assert_eq(un.len(), 1)?
+    assert_eq(un[0].as_str(), Option.Some("root{sep}sub{sep}locked"))?
+    assert_eq(doc.pointer("/tree/truncated").unwrap().unwrap().as_bool(), Option.Some(true))?
+}
+
+test "schema: max_depth_truncates" {
+    let raw0 = scan_json_str(TreeShape { max_depth: Option.Some(0), include_files: true })
+    let doc0 = json.Document.parse(raw0).unwrap()
+    assert_eq(doc0.pointer("/tree/truncated").unwrap().unwrap().as_bool(), Option.Some(true))?
+    assert_eq(doc0.pointer("/tree/children").unwrap().unwrap().as_array().unwrap().len(), 0)?
+    assert_eq(doc0.pointer("/tree/size").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1150 as u64))?
+
+    let raw1 = scan_json_str(TreeShape { max_depth: Option.Some(1), include_files: true })
+    let doc1 = json.Document.parse(raw1).unwrap()
+    let kids1 = doc1.pointer("/tree/children").unwrap().unwrap().as_array().unwrap()
+    let docs = &kids1[1]
+    assert_eq(docs.get("truncated").unwrap().as_bool(), Option.Some(true))?
+    assert_eq(docs.get("files").unwrap().as_number().unwrap().as_u64(), Option.Some(2 as u64))?
+}
+
+test "schema: no_files_lists_folders_only" {
+    let raw = scan_json_str(TreeShape { max_depth: Option.None, include_files: false })
+    let doc = json.Document.parse(raw).unwrap()
+    let children = doc.pointer("/tree/children").unwrap().unwrap().as_array().unwrap()
+    assert_eq(children.len(), 1)?
+    assert_eq(children[0].get("name").unwrap().as_str(), Option.Some("docs"))?
+    assert_eq(children[0].get("children").unwrap().as_array().unwrap().len(), 0)?
+    assert_eq(children[0].get("truncated").unwrap().as_bool(), Option.Some(false))?
+    assert_eq(doc.pointer("/tree/files").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(3 as u64))?
+}
+
+test "schema: filter_keeps_matches_and_ancestors" {
+    let tree = sample_tree()
+    let filter = Filter.parse("*.md", "", "", "", "").unwrap()
+    let view = FilterView.new(&tree, &filter)
+    let meta = test_meta()
+    let empty: [u32; 0] = []
+    let mut cur = rw.Cursor.empty()
+    write_scan_json(&mut cur, &meta, &tree, empty[0..0], FULL_SHAPE, Option.Some(&view), false).unwrap()
+    let doc = json.Document.parse(String.from_utf8_lossy(cur.get_ref().as_slice())).unwrap()
+    let children = doc.pointer("/tree/children").unwrap().unwrap().as_array().unwrap()
+    assert_eq(children.len(), 1)?
+    assert_eq(children[0].get("name").unwrap().as_str(), Option.Some("docs"))?
+    let kids = children[0].get("children").unwrap().as_array().unwrap()
+    assert_eq(kids[0].get("name").unwrap().as_str(), Option.Some("b.md"))?
+    assert_eq(doc.pointer("/tree/size").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1150 as u64))?
+    assert_eq(children[0].get("size").unwrap().as_number().unwrap().as_u64(), Option.Some(150 as u64))?
+    assert_eq(children[0].get("files").unwrap().as_number().unwrap().as_u64(), Option.Some(2 as u64))?
+
+    let mut cur2 = rw.Cursor.empty()
+    let shape0 = TreeShape { max_depth: Option.Some(0), include_files: true }
+    write_scan_json(&mut cur2, &meta, &tree, empty[0..0], shape0, Option.Some(&view), false).unwrap()
+    let doc2 = json.Document.parse(String.from_utf8_lossy(cur2.get_ref().as_slice())).unwrap()
+    assert_eq(doc2.pointer("/tree/truncated").unwrap().unwrap().as_bool(), Option.Some(true))?
+}
+
+test "schema: top_document_shape" {
+    let tree = sample_tree()
+    let files = tree.top_files(2)
+    let raw = top_doc(&test_meta(), &tree, files.as_slice(), 2).to_compact()
+    let doc = json.Document.parse(raw).unwrap()
+    assert_keys(
+        doc.root(),
+        [
+            "elapsed_ms",
+            "errors",
+            "fastdir_version",
+            "files",
+            "limit",
+            "root",
+            "scanned_at",
+            "schema",
+            "total",
+            "version",
+        ][0..10],
+    )?
+    assert_eq(doc.pointer("/schema").unwrap().unwrap().as_str(), Option.Some("fastdir.top"))?
+    assert_eq(doc.pointer("/total/size").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1150 as u64))?
+    let farr = doc.pointer("/files").unwrap().unwrap().as_array().unwrap()
+    assert_eq(farr.len(), 2)?
+    assert_keys(&farr[0], ["disk_size", "extension", "modified", "name", "path", "size"][0..6])?
+    assert_eq(farr[0].get("name").unwrap().as_str(), Option.Some("big.iso"))?
+    assert_eq(farr[0].get("extension").unwrap().as_str(), Option.Some(".iso"))?
+    assert_eq(farr[1].get("name").unwrap().as_str(), Option.Some("a.txt"))?
+}
+
+test "schema: owner_fields_appear_only_when_collected" {
+    let mut table = OwnerTable.default()
+    let alice = table.intern("DOMAIN\\alice")
+    let mut arena = Arena.default()
+    let mut dir = DirBuilder.new(0)
+    dir.add_file_owned("a.txt", 10, 10, 0, alice)
+    let node = dir.commit(&mut arena)
+    arena.set_owners(table)
+    let tree = Tree.new(Subtree.new_owned(arena, "root", node, alice), Path.new("root"))
+    let meta = test_meta()
+    let empty: [u32; 0] = []
+    let mut cur = rw.Cursor.empty()
+    write_scan_json(&mut cur, &meta, &tree, empty[0..0], FULL_SHAPE, Option.None, false).unwrap()
+    let doc = json.Document.parse(String.from_utf8_lossy(cur.get_ref().as_slice())).unwrap()
+    assert_eq(doc.pointer("/tree/owner").unwrap().unwrap().as_str(), Option.Some("DOMAIN\\alice"))?
+    assert_eq(doc.pointer("/tree/children/0/owner").unwrap().unwrap().as_str(), Option.Some("DOMAIN\\alice"))?
+
+    let top_files = tree.top_files(5)
+    let top_raw = top_doc(&meta, &tree, top_files.as_slice(), 5).to_compact()
+    let top_j = json.Document.parse(top_raw).unwrap()
+    assert_eq(top_j.pointer("/files/0/owner").unwrap().unwrap().as_str(), Option.Some("DOMAIN\\alice"))?
+    assert(top_csv(&tree, top_files.as_slice()).starts_with("path,size,disk_size,modified_iso,owner\n"))?
+
+    let plain = sample_tree()
+    let mut cur2 = rw.Cursor.empty()
+    write_scan_json(&mut cur2, &meta, &plain, empty[0..0], FULL_SHAPE, Option.None, false).unwrap()
+    let doc2 = json.Document.parse(String.from_utf8_lossy(cur2.get_ref().as_slice())).unwrap()
+    assert(doc2.pointer("/tree/owner").unwrap().is_none())?
+    let pfiles = plain.top_files(5)
+    assert(!top_csv(&plain, pfiles.as_slice()).contains("owner"))?
+}
+
+test "schema: top_csv_quotes_paths" {
+    let mut arena = Arena.default()
+    let mut root = DirBuilder.new(0)
+    root.add_file("a,b.txt", 10, 10, 0)
+    let root_node = root.commit(&mut arena)
+    let tree = Tree.new(Subtree.new(arena, "r", root_node), Path.new("r"))
+    let files = tree.top_files(5)
+    let csv = top_csv(&tree, files.as_slice())
+    let sep = main_sep()
+    assert_eq(csv, "path,size,disk_size,modified_iso\n\"r{sep}a,b.txt\",10,10,\n")?
+}
+
+test "schema: duplicates_document_shape" {
+    let mut hash = String.new()
+    for _ in 0..32 {
+        hash.push_str("ab")
+    }
+    let mut files = List<fastdir_core.duplicates.DuplicateFile>.new()
+    files.push(fastdir_core.duplicates.DuplicateFile { path: Path.new("root/a.bin"), modified: 1700000000 })
+    files.push(fastdir_core.duplicates.DuplicateFile { path: Path.new("root/b.bin"), modified: 0 })
+    let mut groups = List<fastdir_core.duplicates.DuplicateGroup>.new()
+    groups.push(fastdir_core.duplicates.DuplicateGroup { size: 100, hash: hash, files: files })
+    let report = DuplicateReport {
+        groups: groups,
+        total_groups: 1,
+        total_wasted: 100,
+        candidates: 2,
+        bytes_hashed: 200,
+        hash_errors: 0,
+        elapsed: time.Duration.from_millis(5),
+        cancelled: false,
+    }
+    let mut exts = List<String>.new()
+    exts.push(String.from(".bin"))
+    let options = DuplicateOptions {
+        min_size: 50,
+        extensions: exts,
+        limit: Option.Some(10),
+        threads: Option.None,
+    }
+    let raw = duplicates_doc(&test_meta(), &report, &options).to_compact()
+    let doc = json.Document.parse(raw).unwrap()
+    assert_keys(
+        doc.root(),
+        [
+            "candidates",
+            "elapsed_ms",
+            "errors",
+            "extensions",
+            "fastdir_version",
+            "groups",
+            "hash_errors",
+            "hashed_bytes",
+            "limit",
+            "min_size",
+            "root",
+            "scanned_at",
+            "schema",
+            "total_groups",
+            "total_wasted",
+            "version",
+        ][0..16],
+    )?
+    assert_eq(doc.pointer("/schema").unwrap().unwrap().as_str(), Option.Some("fastdir.duplicates"))?
+    assert_eq(doc.pointer("/version").unwrap().unwrap().as_number().unwrap().as_i64(), Option.Some(1 as i64))?
+    assert_eq(doc.pointer("/total_wasted").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(100 as u64))?
+    assert_eq(doc.pointer("/groups/0/size").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(100 as u64))?
+    assert_eq(doc.pointer("/groups/0/wasted").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(100 as u64))?
+    assert_eq(doc.pointer("/groups/0/files/0/path").unwrap().unwrap().as_str(), Option.Some("root/a.bin"))?
+    assert_eq(
+        doc.pointer("/groups/0/files/0/modified").unwrap().unwrap().as_str(),
+        Option.Some("2023-11-14T22:13:20Z"),
+    )?
+    assert(doc.pointer("/groups/0/files/1/modified").unwrap().unwrap().is_null())?
+
+    let csv = duplicates_csv(&report)
+    let expected = "group,wasted,path,size,hash,modified_iso\n1,100,root/a.bin,100,abababababababababababababababababababababababababababababababab,2023-11-14T22:13:20Z\n1,100,root/b.bin,100,abababababababababababababababababababababababababababababababab,\n"
+    assert_eq(csv.as_str(), expected)?
+}
+
+test "schema: unknown_modified_is_null" {
+    assert_eq(iso_time(0), Option.None)?
+    assert_eq(iso_time(-5), Option.None)?
+    assert_eq(iso_time(86400), Option.Some(String.from("1970-01-02T00:00:00Z")))?
+}

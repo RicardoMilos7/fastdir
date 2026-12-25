@@ -1,0 +1,9 @@
+use fastdir_locale
+
+use cli
+
+fn main() {
+    let args = env.args()
+    let code = cli.run_cli(&args)
+    process.exit(code)
+}

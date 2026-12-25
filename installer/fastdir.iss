@@ -1,17 +1,21 @@
 ; Inno Setup script for FastDir.
-; Build: iscc /DAppVersion=0.4.1 /DSourceExe=..\target\release\fastdir.exe /DSourceCliExe=..\target\release\fastdir-cli.exe /DIconFile=..\target\fastdir.ico fastdir.iss
+; Build: iscc /DAppVersion=0.4.1 /DSourceExe=..\target\carrot\release\bin\fastdir.exe /DSourceCliExe=..\target\carrot\release\bin\fastdir_cli.exe /DSpeechDir=..\target\accesskit /DIconFile=..\assets\fastdir.ico fastdir.iss
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
 #ifndef SourceExe
-  #define SourceExe "..\target\release\fastdir.exe"
+  #define SourceExe "..\target\carrot\release\bin\fastdir.exe"
 #endif
 #ifndef SourceCliExe
-  #define SourceCliExe "..\target\release\fastdir-cli.exe"
+  #define SourceCliExe "..\target\carrot\release\bin\fastdir_cli.exe"
+#endif
+; AccessKit (screen readers), from packaging/accesskit.sh windows
+#ifndef SpeechDir
+  #define SpeechDir "..\target\accesskit"
 #endif
 #ifndef IconFile
-  #define IconFile "..\target\fastdir.ico"
+  #define IconFile "..\assets\fastdir.ico"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\dist"
@@ -62,7 +66,8 @@ Name: "contextmenu"; Description: "Add ""Analyze with FastDir"" to the folder ri
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; Flags: ignoreversion
 ; Console build of the command line (`fastdir-cli scan ...`, `fastdir-cli mcp`).
-Source: "{#SourceCliExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceCliExe}"; DestDir: "{app}"; DestName: "fastdir-cli.exe"; Flags: ignoreversion
+Source: "{#SpeechDir}\*"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

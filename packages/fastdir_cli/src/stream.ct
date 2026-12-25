@@ -1,0 +1,637 @@
+/// `--format ndjson`: newline-delimited JSON, one record per line.
+///
+/// `scan` writes each entry while the scan runs, as soon as it is final, so
+/// a script can start on the first folders long before a drive scan ends
+/// and never has to hold one huge document in memory. `top` cannot rank
+/// before the scan ends, but writes one file per line too.
+///
+/// Every stream is `start`, then the data records, then `end`. A stream
+/// without an `end` line was cut short (Ctrl+C or an error).
+
+use std.path.Path
+use std.rw.{BufWriter, Write}
+use std.sync.Mutex
+
+use fastdir_core
+use fastdir_core.filter.Filter
+use fastdir_core.model.{FileEntry, Node, NodeKind, Tree, extension_of}
+use fastdir_core.page.{push_json_str, push_json_time, push_number}
+use fastdir_core.scanner.{ObservedEntry, Progress, ScanObserver, replay}
+use json
+
+use jval.JsonVal
+use schema.{SCHEMA_VERSION, ScanMeta, kind_label}
+
+const SCAN_STREAM_SCHEMA: str = "fastdir.scan.ndjson"
+const TOP_STREAM_SCHEMA: str = "fastdir.top.ndjson"
+
+/// How long written lines may sit in the buffer before they are flushed,
+/// so a slow scan still reaches the reader promptly.
+priv const FLUSH_INTERVAL_MS: u64 = 100
+
+/// Destination sink for `ScanStream`. Using concrete `Option` fields keeps
+/// `ScanStream` `Sync` across scan threads without unsafe marker impls.
+struct StreamSink {
+    stdout: Option<BufWriter<io.Stdout>>,
+    file: Option<BufWriter<fs.File>>,
+    buffer: Option<Shared<Mutex<List<u8>>>>,
+    broken: bool,
+}
+
+StreamSink {
+    fn stdout(): StreamSink {
+        StreamSink {
+            stdout: Option.Some(BufWriter.with_capacity(65536, io.stdout())),
+            file: Option.None,
+            buffer: Option.None,
+            broken: false,
+        }
+    }
+
+    fn file(f: fs.File): StreamSink {
+        StreamSink {
+            stdout: Option.None,
+            file: Option.Some(BufWriter.new(f)),
+            buffer: Option.None,
+            broken: false,
+        }
+    }
+
+    fn buffer(buf: Shared<Mutex<List<u8>>>): StreamSink {
+        StreamSink {
+            stdout: Option.None,
+            file: Option.None,
+            buffer: Option.Some(buf),
+            broken: false,
+        }
+    }
+
+    fn broken(): StreamSink {
+        StreamSink {
+            stdout: Option.None,
+            file: Option.None,
+            buffer: Option.None,
+            broken: true,
+        }
+    }
+
+    fn write_all(&mut self, bytes: [u8]): Result<(), io.IoError> {
+        if self.broken {
+            return Result.Err(io.IoError.Write {
+                path: String.from("broken pipe"),
+                kind: io.IoErrorKind.BrokenPipe,
+                os_code: Option.None,
+            })
+        }
+        if let Option.Some(mut s) = self.stdout.take() {
+            let res = s.write_all(bytes)
+            self.stdout = Option.Some(s)
+            return res
+        }
+        if let Option.Some(mut f) = self.file.take() {
+            let res = f.write_all(bytes)
+            self.file = Option.Some(f)
+            return res
+        }
+        if let Option.Some(b) = self.buffer.take() {
+            b.get().lock(|v: &mut List<u8>| { v.extend_from_slice(bytes) })
+            self.buffer = Option.Some(b)
+        }
+        Result.Ok(())
+    }
+
+    fn flush(&mut self): Result<(), io.IoError> {
+        if let Option.Some(mut s) = self.stdout.take() {
+            let res = s.flush()
+            self.stdout = Option.Some(s)
+            return res
+        }
+        if let Option.Some(mut f) = self.file.take() {
+            let res = f.flush()
+            self.file = Option.Some(f)
+            return res
+        }
+        Result.Ok(())
+    }
+}
+
+/// Append one `entry` line for `node` to `out`.
+priv fn push_entry(
+    out: &mut String,
+    name: str,
+    p: &Path,
+    depth: usize,
+    node: &Node,
+    owner: Option<str>,
+) {
+    out.push_str(r#"{"record":"entry","name":"#)
+    push_json_str(out, name)
+    out.push_str(r#","path":"#)
+    push_json_str(out, p.as_str())
+    out.push_str(r#","type":"#)
+    push_json_str(out, kind_label(node.kind()))
+    for (name, value) in [
+        (r#","depth":"#, depth as u64),
+        (r#","size":"#, node.size),
+        (r#","disk_size":"#, node.disk_size),
+        (r#","items":"#, node.items()),
+        (r#","files":"#, node.files as u64),
+        (r#","folders":"#, node.dirs as u64),
+    ] {
+        out.push_str(name)
+        push_number(out, value)
+    }
+    out.push_str(r#","modified":"#)
+    push_json_time(out, node.modified())
+    out.push_str(r#","error":"#)
+    out.push_str(if node.error() { "true" } else { "false" })
+    out.push_str(r#","hard_link":"#)
+    out.push_str(if node.hard_link() { "true" } else { "false" })
+    out.push_str(r#","cloud":"#)
+    out.push_str(if node.cloud() { "true" } else { "false" })
+    if node.kind() == NodeKind.File {
+        out.push_str(r#","extension":"#)
+        let ext = extension_of(name)
+        match ext {
+            Option.Some(e) => push_json_str(out, e.as_str()),
+            Option.None => out.push_str("null"),
+        }
+    }
+    if let Option.Some(o) = owner {
+        out.push_str(r#","owner":"#)
+        push_json_str(out, o)
+    }
+    out.push_str("}}\n")
+}
+
+priv struct StreamOutput {
+    w: StreamSink,
+    last_flush: time.Instant,
+    /// Entry lines written so far.
+    entries: u64,
+    /// The first write error; later writes are skipped.
+    err: Option<io.IoError>,
+}
+
+/// Streams a `scan` as NDJSON. It is the scan's `ScanObserver`, so it is
+/// called from the scan threads; lines are formatted outside the lock and
+/// only the write itself is serialised.
+struct ScanStream {
+    root: Path,
+    max_depth: Option<usize>,
+    include_files: bool,
+    filter: Option<Filter>,
+    /// Cancelled when the output fails (e.g. the reader closed the pipe), so
+    /// the scan stops instead of running on for nothing.
+    progress: Mutex<Option<Shared<Progress>>>,
+    priv out: Mutex<StreamOutput>,
+}
+
+ScanStream {
+    fn new(
+        root: Path,
+        max_depth: Option<usize>,
+        include_files: bool,
+        filter: Option<Filter>,
+        w: StreamSink,
+    ): ScanStream {
+        ScanStream {
+            root: root,
+            max_depth: max_depth,
+            include_files: include_files,
+            filter: filter,
+            progress: Mutex.new(Option.None),
+            out: Mutex.new(StreamOutput {
+                w: w,
+                last_flush: time.Instant.now(),
+                entries: 0,
+                err: Option.None,
+            }),
+        }
+    }
+
+    /// Write the `start` line. Call once, before the scan.
+    fn start(&self, scanned_at: str, progress: &Shared<Progress>) {
+        self.progress.lock(|slot: &mut Option<Shared<Progress>>| {
+            if slot.is_none() {
+                *slot = Option.Some((*progress).clone())
+            }
+        })
+        let mut line = JsonVal.obj()
+        line.set("record", JsonVal.str_val("start"))
+        line.set("schema", JsonVal.str_val(SCAN_STREAM_SCHEMA))
+        line.set("version", JsonVal.uint(SCHEMA_VERSION as u64))
+        line.set("fastdir_version", JsonVal.str_val(fastdir_core.version()))
+        line.set("root", JsonVal.str_val(self.root.as_str()))
+        line.set("scanned_at", JsonVal.str_val(scanned_at))
+        let mut text = line.to_compact()
+        text.push('\n')
+        self.write(text.as_bytes(), 0, true)
+    }
+
+    /// Write the `end` line and flush. Returns the first write error.
+    fn finish(&self, meta: &ScanMeta, tree: &Tree): Result<(), io.IoError> {
+        let count = self.out.lock(|o: &mut StreamOutput|: u64 { o.entries })
+        let line = end_record(meta, tree, count)
+        let mut text = line.to_compact()
+        text.push('\n')
+        self.write(text.as_bytes(), 0, true)
+        self.out.lock(|o: &mut StreamOutput|: Result<(), io.IoError> {
+            if o.err.is_none() {
+                if let Result.Err(e) = o.w.flush() {
+                    o.err = Option.Some(e)
+                }
+            }
+            match o.err.take() {
+                Option.Some(e) => Result.Err(e),
+                Option.None => Result.Ok(()),
+            }
+        })
+    }
+
+    /// The first write error, if any.
+    fn take_error(&self): Option<io.IoError> {
+        self.out.lock(|o: &mut StreamOutput|: Option<io.IoError> { o.err.take() })
+    }
+
+    /// Levels below the scan root (`0` for the root itself).
+    priv fn depth(&self, p: &Path): usize {
+        let root_str = trim_trailing_seps(self.root.as_str())
+        let p_str = trim_trailing_seps(p.as_str())
+        if p_str.len() <= root_str.len() {
+            return 0
+        }
+        let rel = p_str[root_str.len()..p_str.len()]
+        let mut count: usize = 0
+        for seg in rel.split("/") {
+            for part in seg.split("\\") {
+                if !part.is_empty() {
+                    count += 1
+                }
+            }
+        }
+        count
+    }
+
+    priv fn within_depth(&self, depth: usize): bool {
+        match self.max_depth {
+            Option.Some(max) => depth <= max,
+            Option.None => true,
+        }
+    }
+
+    priv fn wanted(&self, name: str, node: &Node): bool {
+        if !node.is_dir() && !self.include_files {
+            return false
+        }
+        match self.filter {
+            Option.Some(f) => {
+                let ext = if node.kind() == NodeKind.File { extension_of(name) } else { Option.None }
+                match ext {
+                    Option.Some(e) => f.matches(name, node, Option.Some(e.as_str())),
+                    Option.None => f.matches(name, node, Option.None),
+                }
+            }
+            Option.None => true,
+        }
+    }
+
+    priv fn write(&self, bytes: [u8], entries: u64, flush: bool) {
+        if bytes.is_empty() {
+            return
+        }
+        let failed = self.out.lock(|o: &mut StreamOutput|: bool {
+            if o.err.is_some() {
+                return false
+            }
+            let mut res = o.w.write_all(bytes)
+            if res.is_ok() && (flush || o.last_flush.elapsed().as_millis() >= FLUSH_INTERVAL_MS) {
+                res = o.w.flush()
+                o.last_flush = time.Instant.now()
+            }
+            match res {
+                Result.Ok(()) => {
+                    o.entries += entries
+                    false
+                }
+                Result.Err(e) => {
+                    o.err = Option.Some(e)
+                    true
+                }
+            }
+        })
+        if failed {
+            self.progress.lock(|slot: &mut Option<Shared<Progress>>| {
+                if let Option.Some(prog) = *slot {
+                    prog.get().cancel.store(true)
+                }
+            })
+        }
+    }
+}
+
+priv fn trim_trailing_seps(raw: str): str {
+    let bs = raw.bytes()
+    let mut end = bs.len()
+    while end > 0 && (bs[end - 1] == 47 || bs[end - 1] == 92) {
+        end -= 1
+    }
+    raw[0..end]
+}
+
+ScanStream : ScanObserver {
+    fn entries(&self, dir: &Path, entries: [ObservedEntry]) {
+        let depth = self.depth(dir) + 1
+        if !self.within_depth(depth) {
+            return
+        }
+        let mut buf = String.new()
+        let mut count: u64 = 0
+        for entry in entries {
+            if !self.wanted(entry.name, entry.node) {
+                continue
+            }
+            let full = dir.join(entry.name)
+            push_entry(&mut buf, entry.name, &full, depth, entry.node, entry.owner)
+            count += 1
+        }
+        self.write(buf.as_bytes(), count, false)
+    }
+
+    fn dir_done(&self, p: &Path, node: &Node, owner: Option<str>) {
+        let depth = self.depth(p)
+        if !self.within_depth(depth) {
+            return
+        }
+        // The root is named by its full path, as in `fastdir.scan`.
+        let name = if depth == 0 { p.as_str().to_string() } else { p.file_name() orelse p.as_str().to_string() }
+        if !self.wanted(name.as_str(), node) {
+            return
+        }
+        let mut buf = String.new()
+        push_entry(&mut buf, name.as_str(), p, depth, node, owner)
+        self.write(buf.as_bytes(), 1, false)
+    }
+}
+
+priv fn total_obj(tree: &Tree): JsonVal {
+    let root = tree.root()
+    let mut t = JsonVal.obj()
+    t.set("size", JsonVal.uint(root.size))
+    t.set("disk_size", JsonVal.uint(root.disk_size))
+    t.set("items", JsonVal.uint(root.items()))
+    t.set("files", JsonVal.uint(root.files as u64))
+    t.set("folders", JsonVal.uint(root.dirs as u64))
+    t
+}
+
+/// The `end` line of a `scan` stream.
+priv fn end_record(meta: &ScanMeta, tree: &Tree, entries: u64): JsonVal {
+    let unreadable_paths = tree.unreadable_dirs()
+    let mut unreadable = JsonVal.arr()
+    for up in unreadable_paths.iter() {
+        if let Option.Some(fp) = tree.fs_path(up.as_slice()) {
+            unreadable.push(JsonVal.str_val(fp.as_str()))
+        }
+    }
+    let mut end = JsonVal.obj()
+    end.set("record", JsonVal.str_val("end"))
+    end.set("elapsed_ms", JsonVal.uint(meta.elapsed_ms))
+    end.set("errors", JsonVal.uint(meta.errors))
+    end.set("unreadable", unreadable)
+    end.set("entries", JsonVal.uint(entries))
+    end.set("total", total_obj(tree))
+    end
+}
+
+/// `fastdir top --format ndjson`: `start`, one `file` line per file
+/// (largest first, the fields of a `fastdir.top` file), then `end`.
+fn write_top<W: Write>(
+    w: &mut W,
+    meta: &ScanMeta,
+    tree: &Tree,
+    files: [FileEntry],
+    limit: usize,
+): Result<(), io.IoError> {
+    let mut start = JsonVal.obj()
+    start.set("record", JsonVal.str_val("start"))
+    start.set("schema", JsonVal.str_val(TOP_STREAM_SCHEMA))
+    start.set("version", JsonVal.uint(SCHEMA_VERSION as u64))
+    start.set("fastdir_version", JsonVal.str_val(fastdir_core.version()))
+    start.set("root", JsonVal.str_val(meta.root.as_str()))
+    start.set("scanned_at", JsonVal.str_val(meta.scanned_at.as_str()))
+    let mut line = start.to_compact()
+    line.push('\n')
+    w.write_all(line.as_bytes())?
+
+    for f in files {
+        let mut rec = JsonVal.obj()
+        rec.set("record", JsonVal.str_val("file"))
+        let fv = schema.file_entry(tree, &f)
+        match fv {
+            JsonVal.Obj(pairs) => {
+                for pair in pairs {
+                    rec.set(pair.0.as_str(), pair.1.clone())
+                }
+            }
+            _ => {}
+        }
+        let mut fline = rec.to_compact()
+        fline.push('\n')
+        w.write_all(fline.as_bytes())?
+    }
+
+    let mut end = JsonVal.obj()
+    end.set("record", JsonVal.str_val("end"))
+    end.set("elapsed_ms", JsonVal.uint(meta.elapsed_ms))
+    end.set("errors", JsonVal.uint(meta.errors))
+    end.set("limit", JsonVal.uint(limit as u64))
+    end.set("count", JsonVal.uint(files.len() as u64))
+    end.set("total", total_obj(tree))
+    let mut eline = end.to_compact()
+    eline.push('\n')
+    w.write_all(eline.as_bytes())?
+    w.flush()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn stream_meta(): ScanMeta {
+    ScanMeta {
+        root: Path.new("root"),
+        scanned_at: String.from("2026-01-01T00:00:00Z"),
+        elapsed_ms: 7,
+        errors: 0,
+    }
+}
+
+priv fn run_stream(
+    max_depth: Option<usize>,
+    include_files: bool,
+    filter: Option<Filter>,
+): List<json.Document> {
+    let tree = schema.sample_tree()
+    let buf = Shared.new(Mutex.new(List<u8>.new()))
+    let s = ScanStream.new(Path.new("root"), max_depth, include_files, filter, StreamSink.buffer(buf.clone()))
+    let prog = Shared.new(Progress.default())
+    s.start("2026-01-01T00:00:00Z", &prog)
+    let empty: [u32; 0] = []
+    replay(&tree, empty[0..0], &s)
+    s.finish(&stream_meta(), &tree).unwrap()
+    let text = buf.get().lock(|b: &mut List<u8>|: String { String.from_utf8_lossy(b.as_slice()) })
+    let mut docs = List<json.Document>.new()
+    for line in text.lines() {
+        docs.push(json.Document.parse(line).unwrap())
+    }
+    docs
+}
+
+priv fn main_sep(): str {
+    if target.os == target.Os.Windows {
+        "\\"
+    } else {
+        "/"
+    }
+}
+
+test "stream: scan_stream_shape" {
+    let lines = run_stream(Option.None, true, Option.None)
+    assert_eq(lines[0].pointer("/record").unwrap().unwrap().as_str(), Option.Some("start"))?
+    assert_eq(lines[0].pointer("/schema").unwrap().unwrap().as_str(), Option.Some("fastdir.scan.ndjson"))?
+    assert_eq(lines[0].pointer("/version").unwrap().unwrap().as_number().unwrap().as_i64(), Option.Some(1 as i64))?
+    assert_eq(lines[0].pointer("/root").unwrap().unwrap().as_str(), Option.Some("root"))?
+    let end = &lines[lines.len() - 1]
+    assert_eq(end.pointer("/record").unwrap().unwrap().as_str(), Option.Some("end"))?
+    assert_eq(end.pointer("/total/size").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1150 as u64))?
+    assert_eq(end.pointer("/total/files").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(3 as u64))?
+    assert_eq(end.pointer("/entries").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(5 as u64))?
+
+    let mut file_idx: usize = 0
+    let mut a_idx: usize = 0
+    let mut docs_pos: usize = 0
+    let mut a_pos: usize = 0
+    let mut b_pos: usize = 0
+    for i in 1..(lines.len() - 1) {
+        let nm_val = lines[i].pointer("/name").unwrap().unwrap()
+        let nm = nm_val.as_str() orelse ""
+        if nm == "big.iso" {
+            file_idx = i
+        } else if nm == "a.txt" {
+            a_idx = i
+            a_pos = i
+        } else if nm == "b.md" {
+            b_pos = i
+        } else if nm == "docs" {
+            docs_pos = i
+        }
+    }
+    let file = &lines[file_idx]
+    let mut keys = List<String>.new()
+    for pair in file.root().as_object().unwrap() {
+        keys.push(pair.0.clone())
+    }
+    keys.sort()
+    let expected = [
+        "cloud",
+        "depth",
+        "disk_size",
+        "error",
+        "extension",
+        "files",
+        "folders",
+        "hard_link",
+        "items",
+        "modified",
+        "name",
+        "path",
+        "record",
+        "size",
+        "type",
+    ]
+    assert_eq(keys.len(), expected.len())?
+    for i in 0..expected.len() {
+        assert_eq(keys[i].as_str(), expected[i])?
+    }
+    assert_eq(file.pointer("/extension").unwrap().unwrap().as_str(), Option.Some(".iso"))?
+    assert_eq(file.pointer("/depth").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1 as u64))?
+    let sep = main_sep()
+    let a = &lines[a_idx]
+    assert_eq(a.pointer("/path").unwrap().unwrap().as_str(), Option.Some("root{sep}docs{sep}a.txt"))?
+    assert_eq(a.pointer("/depth").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(2 as u64))?
+    assert(docs_pos > a_pos && docs_pos > b_pos)?
+    let root = &lines[lines.len() - 2]
+    assert_eq(root.pointer("/name").unwrap().unwrap().as_str(), Option.Some("root"))?
+    assert_eq(root.pointer("/depth").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(0 as u64))?
+    assert_eq(root.pointer("/size").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(1150 as u64))?
+    assert(root.pointer("/extension").unwrap().is_none())?
+}
+
+priv fn entry_names(lines: [json.Document]): List<String> {
+    let mut out = List<String>.new()
+    for l in lines {
+        if l.pointer("/record").unwrap().unwrap().as_str() == Option.Some("entry") {
+            out.push(l.pointer("/name").unwrap().unwrap().as_str().unwrap().to_string())
+        }
+    }
+    out
+}
+
+test "stream: scan_stream_depth_files_and_filter" {
+    let n0 = entry_names(run_stream(Option.Some(0), true, Option.None).as_slice())
+    assert_eq(n0.len(), 1)?
+    assert_eq(n0[0].as_str(), "root")?
+
+    let mut n1 = entry_names(run_stream(Option.Some(1), true, Option.None).as_slice())
+    n1.sort()
+    assert_eq(n1.len(), 3)?
+    assert_eq(n1[0].as_str(), "big.iso")?
+    assert_eq(n1[1].as_str(), "docs")?
+    assert_eq(n1[2].as_str(), "root")?
+
+    let mut nf = entry_names(run_stream(Option.None, false, Option.None).as_slice())
+    nf.sort()
+    assert_eq(nf.len(), 2)?
+    assert_eq(nf[0].as_str(), "docs")?
+    assert_eq(nf[1].as_str(), "root")?
+
+    let filter = Filter.parse("*.md", "", "", "", "").unwrap()
+    let nm = entry_names(run_stream(Option.None, true, Option.Some(filter)).as_slice())
+    assert_eq(nm.len(), 1)?
+    assert_eq(nm[0].as_str(), "b.md")?
+}
+
+test "stream: a_failed_write_cancels_the_scan" {
+    let s = ScanStream.new(Path.new("root"), Option.None, true, Option.None, StreamSink.broken())
+    let progress = Shared.new(Progress.default())
+    s.start("2026-01-01T00:00:00Z", &progress)
+    assert(progress.get().cancelled())?
+    let err = s.take_error().unwrap()
+    assert_eq(err.kind(), io.IoErrorKind.BrokenPipe)?
+}
+
+test "stream: top_stream_shape" {
+    let tree = schema.sample_tree()
+    let files = tree.top_files(2)
+    let mut cur = rw.Cursor.empty()
+    write_top(&mut cur, &stream_meta(), &tree, files.as_slice(), 2).unwrap()
+    let text = String.from_utf8_lossy(cur.get_ref().as_slice())
+    let mut lines = List<json.Document>.new()
+    for line in text.lines() {
+        lines.push(json.Document.parse(line).unwrap())
+    }
+    assert_eq(lines.len(), 4)?
+    assert_eq(lines[0].pointer("/schema").unwrap().unwrap().as_str(), Option.Some("fastdir.top.ndjson"))?
+    assert_eq(lines[1].pointer("/record").unwrap().unwrap().as_str(), Option.Some("file"))?
+    assert_eq(lines[1].pointer("/name").unwrap().unwrap().as_str(), Option.Some("big.iso"))?
+    assert_eq(lines[1].pointer("/extension").unwrap().unwrap().as_str(), Option.Some(".iso"))?
+    assert_eq(lines[2].pointer("/name").unwrap().unwrap().as_str(), Option.Some("a.txt"))?
+    assert_eq(lines[3].pointer("/record").unwrap().unwrap().as_str(), Option.Some("end"))?
+    assert_eq(lines[3].pointer("/count").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(2 as u64))?
+    assert_eq(lines[3].pointer("/limit").unwrap().unwrap().as_number().unwrap().as_u64(), Option.Some(2 as u64))?
+    assert_eq(
+        lines[3].pointer("/total/size").unwrap().unwrap().as_number().unwrap().as_u64(),
+        Option.Some(1150 as u64),
+    )?
+}

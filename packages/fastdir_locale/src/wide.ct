@@ -1,0 +1,30 @@
+/// Text for and from the wide-character Windows API.
+
+use std.encoding
+
+/// `s` as UTF-16 with a terminating zero.
+fn encode_utf16_z(s: str): List<u16> {
+    let mut out = encoding.to_utf16(s)
+    out.push(0)
+    out
+}
+
+/// The text of `units` up to the first zero.
+fn decode_utf16_z(units: [u16]): String {
+    let mut n = units.len()
+    for i in 0..units.len() {
+        if units[i] == 0 {
+            n = i
+            break
+        }
+    }
+    encoding.from_utf16_lossy(units[0..n])
+}
+
+test "wide text survives a round trip" {
+    let units = encode_utf16_z("añ😀")
+    assert_eq(units.len(), 5)?
+    assert_eq(decode_utf16_z(units.as_slice()), String.from("añ😀"))?
+    let broken: [u16; 3] = [0x41, 0xD83D, 0x42]
+    assert_eq(encoding.from_utf16_lossy(broken[0..3]), String.from("A\u{FFFD}B"))?
+}

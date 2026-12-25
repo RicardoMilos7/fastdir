@@ -1,0 +1,311 @@
+/// The whole window: title bar, toolbar, the home, scanning or results view, and the status bar.
+
+use fastdir_core.elevate
+use radish.{DisplayList, Element, Input, Key, Kind, Rect}
+use radish.events.EventHandler
+
+use app.{FastDir, Focus, Msg, Phase, Split, TITLE_BAR_H, act}
+use colors.fade
+use icon.Icon
+use kit.{Btn, Look, Size, gap, leaf, tall}
+
+/// Smallest and largest sizes of the resizable panels.
+priv const LISTS_MIN: f64 = 120.0
+priv const MAP_MIN: f64 = 80.0
+priv const TREE_MIN: f64 = 400.0
+priv const EXT_MIN: f64 = 200.0
+priv const EXT_MAX: f64 = 700.0
+
+/// A split between two panels: the size of the measured one, and the room it was measured in once
+/// it was dragged. From then on both panels keep their share when the window changes.
+struct SplitSize : Copy {
+    size: f64,
+    of: Option<f64>,
+}
+
+SplitSize {
+    fn new(saved: &List<f32>, at: usize, fallback: f64): SplitSize {
+        let mut size = fallback
+        if at < saved.len() {
+            let v = saved[at] as f64
+            if v > 0.0 && v < 1.0e6 {
+                size = v
+            }
+        }
+        SplitSize { size, of: Option.None }
+    }
+
+    fn within(self, room: f64): f64 {
+        match self.of {
+            Option.Some(total) if total > 0.0 => self.size * room / total,
+            _ => self.size,
+        }
+    }
+}
+
+FastDir {
+    fn window_view(&self): Element<Msg> {
+        let ui = &self.ui
+        let (width, height) = (self.width, self.height)
+        let mut root = Element<Msg>.new(Kind.Stack)
+        let bg = ui.c.background
+        root.children.push(
+            leaf(width, height, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                f.rect(r.x, r.y, r.width, r.height, 0.0, bg)
+            }).at(0.0, 0.0),
+        )
+        let bar = self.toolbar(width)
+        let status = self.status_bar(width)
+        let (bar_h, status_h) = (tall(&bar), tall(&status))
+        let top = self.ui.px(TITLE_BAR_H) + bar_h
+        let room = (height - top - status_h).max(0.0)
+        let body = match self.phase {
+            Phase.Home => self.home_view(width, room),
+            Phase.Scanning(_) => {
+                if self.settings.scan.show_partial_results && self.tree.is_some() {
+                    self.results_view(width, room)
+                } else {
+                    self.scanning_view(width, room)
+                }
+            }
+            Phase.Ready => self.results_view(width, room),
+        }
+        root.children.push(self.title_bar(width).at(0.0, 0.0))
+        root.children.push(bar.at(0.0, self.ui.px(TITLE_BAR_H)))
+        root.children.push(body.at(0.0, top))
+        root.children.push(status.at(0.0, height - status_h))
+        // Screen readers read changes to this name politely.
+        let mut told = gap(1.0, 1.0).key("announcer").named(self.announcement)
+        told.skip_self_hit = true
+        root.children.push(told.live_region().at(0.0, 0.0))
+        for el in self.overlays().into_iter() {
+            root.children.push(el)
+        }
+        root.event_handler = Option.Some(EventHandler.Bounds(self.root_handler()))
+        root.focusable = true
+        root.focus_on_mount = true
+        root.width(width).height(height).key("fastdir").named("FastDir")
+    }
+
+    /// Keys nobody consumed, and the end of keyboard focus rings on a press.
+    priv fn root_handler(&self): Fn(Input, Rect): Option<Msg> {
+        let ui = self.ui.clone()
+        let floating = !self.dialogs.is_empty()
+        let menu = self.popup.is_some()
+        let fixed = match self.dialogs.last() {
+            Option.Some(d) => !d.closable,
+            Option.None => false,
+        }
+        |input: Input, _r: Rect|: Option<Msg> {
+            match input {
+                Input.Down(_, _) => {
+                    if ui.ring_on() {
+                        ui.show_ring(false)
+                        return Option.Some(Msg.Noop)
+                    }
+                    Option.None
+                }
+                Input.KeyDown(key, mods) => {
+                    if key == Key.Tab && !mods.ctrl && floating && !menu {
+                        ui.show_ring(true)
+                        return Option.None
+                    }
+                    if floating && !menu {
+                        return match key {
+                            Key.Enter | Key.KeypadEnter | Key.Escape if !fixed => {
+                                Option.Some(act(|app: &mut FastDir| app.dialog_key(key)))
+                            }
+                            _ => Option.None,
+                        }
+                    }
+                    Option.Some(act(|app: &mut FastDir| {
+                            app.focus = Focus.Main
+                            app.key(key, mods)
+                        }))
+                }
+                _ => Option.None,
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Results
+    // ------------------------------------------------------------------
+
+    priv fn results_view(&self, width: f64, height: f64): Element<Msg> {
+        let mut page = Element<Msg>.new(Kind.Stack)
+        let mut top = 0.0
+        let mut banner = self.compare_banner(width)
+        if banner.is_none() {
+            banner = self.saved_banner(width)
+        }
+        if banner.is_none() {
+            banner = self.elevate_banner(width)
+        }
+        if let Option.Some(el) = banner {
+            top = tall(&el)
+            page.children.push(el.at(0.0, 0.0))
+        }
+        let room = (height - top).max(0.0)
+        // List-only layout for small screens or very large scans.
+        let lists_h = if self.settings.treemap.show { self.lists_height(room) } else { room }
+        let ext_w = self.ext_width(width)
+        // Radish puts the panels on whole pixels; their contents keep the fraction.
+        let exact = (width - self.ui.px(ext_w)).max(0.0)
+        let list_w = self.ui.px(exact)
+        let slip = exact - list_w
+        page.children.push(self.list_view(exact, lists_h).at(0.0, top))
+        page.children.push(self.ext_view(width - list_w, lists_h, slip).at(list_w, top))
+        let done = act(|app: &mut FastDir| app.remember_split(Split.Top))
+        page.children.push(
+            self.ui
+                .divider_band("top-split", false, lists_h, self.reduce_motion, done, |x: f64| {
+                    act(|app: &mut FastDir| app.drag_split(Split.Top, x))
+                })
+                .at(list_w - 4.0, top),
+        )
+        if self.settings.treemap.show {
+            let map_h = room - lists_h
+            page.children.push(self.map_view(width, map_h).at(0.0, top + lists_h))
+            let done = act(|app: &mut FastDir| app.remember_split(Split.Main))
+            let begin = self.ui.px(TITLE_BAR_H) + self.ui.s(42.0) + top
+            page.children.push(
+                self.ui
+                    .divider_band("main-split", true, width, self.reduce_motion, done, |y: f64| {
+                        act(|app: &mut FastDir| app.drag_split(Split.Main, y - begin))
+                    })
+                    .at(0.0, top + lists_h - 4.0),
+            )
+        }
+        page.width(width).height(height)
+    }
+
+    /// Height of the lists above the map.
+    priv fn lists_height(&self, room: f64): f64 {
+        self.ui.px(self.main_split.within(room).min(room - MAP_MIN).max(LISTS_MIN).min(room))
+    }
+
+    /// Where the panel at a height of the window ends: the lists or the map below them.
+    fn panel_end(&self, y: f64): f64 {
+        let end = self.height - self.ui.s(26.0)
+        if !self.settings.treemap.show {
+            return end
+        }
+        let room = self.results_room()
+        let split = end - room + self.lists_height(room)
+        if y < split {
+            split
+        } else {
+            end
+        }
+    }
+
+    /// Width of the extension panel.
+    priv fn ext_width(&self, width: f64): f64 {
+        self.top_split.within(width).min(width - TREE_MIN).clamp(EXT_MIN, EXT_MAX)
+    }
+
+    priv fn drag_split(&mut self, split: Split, at: f64) {
+        match split {
+            Split.Top => {
+                let size = (self.width - at).min(self.width - TREE_MIN).clamp(EXT_MIN, EXT_MAX)
+                self.top_split = SplitSize { size, of: Option.Some(self.width) }
+            }
+            Split.Main => {
+                let room = self.results_room()
+                let size = at.min(room - MAP_MIN).max(LISTS_MIN)
+                self.main_split = SplitSize { size, of: Option.Some(room) }
+            }
+        }
+    }
+
+    /// Height left for the lists and the map.
+    priv fn results_room(&self): f64 {
+        let ui = &self.ui
+        let mut room = self.height - self.ui.px(TITLE_BAR_H) - ui.s(42.0) - ui.s(26.0)
+        for el in [self.compare_banner(self.width), self.saved_banner(self.width), self.elevate_banner(self.width)] {
+            if let Option.Some(b) = el {
+                room -= tall(&b)
+                break
+            }
+        }
+        room.max(0.0)
+    }
+
+    /// Once the results have been on screen, the panels keep their proportions when a banner
+    /// comes or goes and when the window changes size.
+    fn pin_splits(&mut self) {
+        let shown = match self.phase {
+            Phase.Home => false,
+            Phase.Scanning(_) => self.settings.scan.show_partial_results && self.tree.is_some(),
+            Phase.Ready => true,
+        }
+        if !shown {
+            return
+        }
+        if self.top_split.of.is_none() {
+            self.top_split = SplitSize { size: self.ext_width(self.width), of: Option.Some(self.width) }
+        }
+        if self.main_split.of.is_none() && self.settings.treemap.show {
+            let room = self.results_room()
+            self.main_split = SplitSize { size: self.lists_height(room), of: Option.Some(room) }
+        }
+    }
+
+    /// Persist the panel sizes after a drag.
+    priv fn remember_split(&mut self, split: Split) {
+        match split {
+            Split.Main => {
+                let room = self.results_room()
+                let first = self.lists_height(room)
+                self.settings.panels.main = List.from([first as f32, (room - first) as f32])
+            }
+            Split.Top => {
+                let ext = self.ext_width(self.width)
+                self.settings.panels.top = List.from([(self.width - ext) as f32, ext as f32])
+            }
+        }
+        self.settings.save()
+    }
+
+    /// Shown when folders could not be read. Offers to relaunch elevated with the same scan.
+    priv fn elevate_banner(&self, width: f64): Option<Element<Msg>> {
+        let errors = match self.phase {
+            Phase.Scanning(s) => s.progress.get().errors.load(),
+            Phase.Ready => self.last_errors,
+            Phase.Home => 0,
+        }
+        if errors == 0 {
+            return Option.None
+        }
+        let ui = &self.ui
+        let mut buttons = List<Btn>.new()
+        if self.is_ready() {
+            buttons.push(
+                ui
+                    .button("show-unreadable")
+                    .look(Look.Ghost)
+                    .size(Size.Small)
+                    .icon(Icon.FolderOpen)
+                    .label(self.tr("banner.show_unreadable"))
+                    .tooltip(self.tr("unreadable.title"))
+                    .on(act(|app: &mut FastDir| app.show_unreadable())),
+            )
+        }
+        if !elevate.is_elevated() {
+            buttons.push(
+                ui
+                    .button("restart-admin-ready")
+                    .look(Look.Outline)
+                    .size(Size.Small)
+                    .icon(Icon.Shield)
+                    .label(self.tr("banner.restart_admin"))
+                    .tooltip(self.tr("banner.restart_tip"))
+                    .on(act(|app: &mut FastDir| app.restart_here())),
+            )
+        }
+        let mut lines = List<(String, u32)>.new()
+        lines.push((self.tr_fmt("banner.limited", [("errors", self.count(errors))]), ui.c.warning))
+        Option.Some(self.banner(width, fade(ui.c.warning, 0.12), lines, buttons))
+    }
+}

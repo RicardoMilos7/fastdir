@@ -1,0 +1,214 @@
+use fastdir_locale.wide.{encode_utf16_z}
+
+use fsops
+/// Moving one item to the Recycle Bin with the shell's `IFileOperation`.
+///
+/// The older `SHFileOperationW` cannot take long paths, and deletes what does not fit in the bin
+/// for good without a word. Here such an item stays and the caller hears about it.
+
+priv struct Guid : C, Copy {
+    a: u32,
+    b: u16,
+    c: u16,
+    d: [u8; 8],
+}
+
+c {
+    fn CoInitializeEx(reserved: CPtr<CVoid>, mode: u32): i32
+    fn CoUninitialize()
+    fn CoCreateInstance(
+        class: CPtr<Guid>,
+        outer: CPtr<CVoid>,
+        context: u32,
+        id: CPtr<Guid>,
+        out: CPtr<usize>,
+    ): i32
+    fn SHCreateItemFromParsingName(
+        name: CPtr<u16>,
+        context: CPtr<CVoid>,
+        id: CPtr<Guid>,
+        out: CPtr<usize>,
+    ): i32
+}
+
+const FILE_OPERATION: Guid = Guid {
+    a: 0x3AD05575,
+    b: 0x8857,
+    c: 0x4850,
+    d: [0x92, 0x77, 0x11, 0xB8, 0x5B, 0xDB, 0x8E, 0x09],
+}
+const IFILE_OPERATION: Guid = Guid {
+    a: 0x947AAB5F,
+    b: 0x0A5C,
+    c: 0x4C13,
+    d: [0xB4, 0xD6, 0x4B, 0xF7, 0x83, 0x6F, 0xC9, 0xF8],
+}
+const ISHELL_ITEM: Guid = Guid {
+    a: 0x43826D1E,
+    b: 0xE718,
+    c: 0x42EE,
+    d: [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE],
+}
+
+const APARTMENT_THREADED_NO_DDE: u32 = 0x6
+const CLSCTX_ALL: u32 = 0x17
+/// No windows of any kind, use the bin, and stop rather than delete for good.
+const FLAGS: u32 = 0x614 | 0x40 | 0x4000
+
+const RELEASE: usize = 2
+const SET_OPERATION_FLAGS: usize = 5
+const DELETE_ITEM: usize = 18
+const PERFORM_OPERATIONS: usize = 21
+const GET_ANY_OPERATIONS_ABORTED: usize = 22
+
+/// A COM object, released when dropped.
+priv struct Com {
+    raw: usize,
+}
+
+Com {
+    unsafe fn slot(&self, index: usize): CPtr<CVoid> {
+        let table = *(self.raw as CPtr<CPtr<CPtr<CVoid>>>)
+        *(table + index)
+    }
+
+    fn this(&self): CPtr<CVoid> {
+        unsafe { self.raw as CPtr<CVoid> }
+    }
+}
+
+Com : Drop {
+    fn drop(&mut self) {
+        if self.raw != 0 {
+            unsafe {
+                let release = self.slot(RELEASE) as c fn(CPtr<CVoid>): u32
+                let _ = release(self.this())
+            }
+        }
+    }
+}
+
+/// COM for the current thread while this lives; a thread that already chose another mode keeps it.
+priv struct Apartment {
+    entered: bool,
+}
+
+Apartment : Drop {
+    fn drop(&mut self) {
+        if self.entered {
+            unsafe { CoUninitialize() }
+        }
+    }
+}
+
+priv fn failure(what: str): String {
+    "Error during a `trash` operation: {what}"
+}
+
+priv fn check(code: i32): Result<(), String> {
+    if code >= 0 {
+        return Result.Ok(())
+    }
+    let text = io.os_message(code)
+    Result.Err(failure("Os {{ code: {code}, description: \"windows error: {text} (0x{code as u32:08X})\" }}"))
+}
+
+/// `p` as the shell wants it: absolute, its parent resolved, without `\\?\`.
+priv fn shell_name(p: str): Result<String, String> {
+    let full = path.Path.new(fsops.absolute(p)?)
+    let parent = match full.parent() {
+        Option.Some(dir) => dir,
+        Option.None => return Result.Err(failure("TargetedRoot")),
+    }
+    let real = match fs.canonicalize(parent.as_str()) {
+        Result.Ok(dir) => dir,
+        Result.Err(_) => return Result.Err(failure("CanonicalizePath {{ original: {parent.as_str():?} }}")),
+    }
+    let name = full.file_name() orelse String.new()
+    let joined = path.Path.new(real).join(name)
+    let text = joined.as_str()
+    if text.starts_with(r#"\\?\UNC\"#) {
+        return Result.Ok("\\\\{text[8..text.len()]}")
+    }
+    if text.starts_with(r#"\\?\"#) {
+        return Result.Ok(text[4..text.len()].to_string())
+    }
+    Result.Ok(text.to_string())
+}
+
+/// Move the file or folder at `p` to the Recycle Bin.
+fn recycle(p: str): Result<(), String> {
+    let name = encode_utf16_z(shell_name(p)?)
+    let null = unsafe { 0 as CPtr<CVoid> }
+    let (class, operation_id, item_id) = (FILE_OPERATION, IFILE_OPERATION, ISHELL_ITEM)
+    let _apartment = Apartment { entered: unsafe { CoInitializeEx(null, APARTMENT_THREADED_NO_DDE) } >= 0 }
+    let mut raw: usize = 0
+    check(
+        unsafe {
+            CoCreateInstance(
+                &class as CPtr<Guid>,
+                null,
+                CLSCTX_ALL,
+                &operation_id as CPtr<Guid>,
+                &mut raw as CPtr<usize>,
+            )
+        },
+    )?
+    let operation = Com { raw }
+    check(
+        unsafe {
+            let set_flags = operation.slot(SET_OPERATION_FLAGS) as c fn(CPtr<CVoid>, u32): i32
+            set_flags(operation.this(), FLAGS)
+        },
+    )?
+    let mut item_raw: usize = 0
+    check(
+        unsafe {
+            SHCreateItemFromParsingName(
+                &name[0] as CPtr<u16>,
+                null,
+                &item_id as CPtr<Guid>,
+                &mut item_raw as CPtr<usize>,
+            )
+        },
+    )?
+    let item = Com { raw: item_raw }
+    check(
+        unsafe {
+            let delete_item = operation.slot(DELETE_ITEM) as c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>): i32
+            delete_item(operation.this(), item.this(), null)
+        },
+    )?
+    check(
+        unsafe {
+            let perform = operation.slot(PERFORM_OPERATIONS) as c fn(CPtr<CVoid>): i32
+            perform(operation.this())
+        },
+    )?
+    let mut aborted: i32 = 0
+    check(
+        unsafe {
+            let any_aborted = operation.slot(GET_ANY_OPERATIONS_ABORTED) as c fn(CPtr<CVoid>, CPtr<i32>): i32
+            any_aborted(operation.this(), &mut aborted as CPtr<i32>)
+        },
+    )?
+    if aborted != 0 {
+        return Result.Err(failure("Unknown {{ description: \"Some operations were aborted\" }}"))
+    }
+    Result.Ok(())
+}
+
+test "names for the shell are plain and errors name the cause" {
+    if target.os == target.Os.Windows {
+        let here = fs.canonicalize(".") orelse panic("no current folder")
+        let plain = if here.starts_with(r#"\\?\"#) { here[4..here.len()].to_string() } else { (*(&here)).clone() }
+        assert_eq(shell_name("a.txt"), Result.Ok(plain + r#"\a.txt"#))?
+        assert_eq(
+            shell_name(r#"C:\"#),
+            Result.Err(String.from("Error during a `trash` operation: TargetedRoot")),
+        )?
+        let missing = recycle("missing.txt").unwrap_err()
+        assert(missing.contains("code: -2147024894"))?
+        assert(missing.ends_with("(0x80070002)\" }}"))?
+    }
+}

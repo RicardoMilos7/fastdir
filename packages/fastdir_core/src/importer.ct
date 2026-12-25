@@ -1,0 +1,603 @@
+/// Reading an exported JSON snapshot back into a tree.
+///
+/// The tree is built while the text is read, without a document in between. The folders that are still open are
+/// kept in a list rather than on the stack, so a snapshot may nest as deep as it likes.
+
+use std.path
+
+use export.{ExportError, ImportedScan, JSON_VERSION, parse_iso_secs, parse_kind}
+use model.{Arena, DirBuilder, NO_OWNER, Node, NodeKind, OwnerTable, Subtree, Tree}
+
+/// A string of the document: the text between its quotes.
+priv struct Span : Copy, Clone {
+    from: usize,
+    to: usize,
+    escaped: bool,
+}
+
+priv enum Field : Copy, Clone, Eq {
+    Name,
+    Kind,
+    Size,
+    DiskSize,
+    Modified,
+    Failed,
+    HardLink,
+    Cloud,
+    Owner,
+    Children,
+    Other,
+}
+
+priv fn field_named(key: str): Field {
+    match key {
+        "name" => .Name,
+        "kind" | "type" => .Kind,
+        "size" => .Size,
+        "disk_size" => .DiskSize,
+        "modified" => .Modified,
+        "error" | "unreadable" => .Failed,
+        "hard_link" => .HardLink,
+        "cloud" => .Cloud,
+        "owner" => .Owner,
+        "children" => .Children,
+        _ => .Other,
+    }
+}
+
+/// A node whose object is being read.
+priv struct Frame {
+    name: Option<Span>,
+    kind: Option<NodeKind>,
+    size: Option<u64>,
+    disk_size: Option<u64>,
+    modified: i64,
+    failed: bool,
+    hard_link: bool,
+    cloud: bool,
+    owner: Option<Span>,
+    /// Index of `owner`, which only the root looks up last.
+    owner_idx: u16,
+    /// Members read so far.
+    members: usize,
+    in_children: bool,
+    children: DirBuilder,
+}
+
+Frame {
+    fn new(): Frame {
+        Frame {
+            name: Option.None,
+            kind: Option.None,
+            size: Option.None,
+            disk_size: Option.None,
+            modified: 0,
+            failed: false,
+            hard_link: false,
+            cloud: false,
+            owner: Option.None,
+            owner_idx: NO_OWNER,
+            members: 0,
+            in_children: false,
+            children: DirBuilder.new(0),
+        }
+    }
+}
+
+/// The folder at the top of a document, with everything below it.
+priv struct Root {
+    arena: Arena,
+    node: Node,
+    owner: u16,
+    name: String,
+}
+
+priv struct Reader {
+    text: str,
+    bytes: [u8],
+    pos: usize,
+}
+
+Reader {
+    fn fail(&self, what: str): ExportError {
+        let end = if self.pos < self.bytes.len() { self.pos } else { self.bytes.len() }
+        let mut line: usize = 1
+        let mut column: usize = 0
+        for i in 0..end {
+            column += 1
+            if self.bytes[i] == 10 {
+                line += 1
+                column = 0
+            }
+        }
+        // Up to and with the byte that does not fit.
+        if end < self.bytes.len() {
+            column += 1
+        }
+        ExportError.invalid("invalid export: {what} at line {line} column {column}")
+    }
+
+    /// The next byte that is not white space, or 0 at the end.
+    fn peek(&mut self): u8 {
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos]
+            if b != 32 && b != 10 && b != 13 && b != 9 {
+                return b
+            }
+            self.pos += 1
+        }
+        0
+    }
+
+    fn expect(&mut self, b: u8, what: str): Result<(), ExportError> {
+        if self.peek() != b {
+            let ended = self.pos >= self.bytes.len()
+            return Result.Err(self.fail(if ended { "EOF while parsing a value" } else { what }))
+        }
+        self.pos += 1
+        Result.Ok(())
+    }
+
+    fn string(&mut self): Result<Span, ExportError> {
+        self.expect(34, "expected a string")?
+        let from = self.pos
+        let mut escaped = false
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos]
+            if b == 34 {
+                self.pos += 1
+                return Result.Ok(Span { from, to: self.pos - 1, escaped })
+            }
+            if b < 32 {
+                return Result.Err(self.fail("control character in a string"))
+            }
+            if b == 92 {
+                escaped = true
+                self.pos += 1
+            }
+            self.pos += 1
+        }
+        Result.Err(self.fail("EOF while parsing a string"))
+    }
+
+    fn four_hex(&self, at: usize): Result<u32, ExportError> {
+        let mut value: u32 = 0
+        for i in at..at + 4 {
+            let b = if i < self.bytes.len() { self.bytes[i] } else { 0 }
+            let digit: u8 = if b >= 48 && b <= 57 {
+                b - 48
+            } else if b >= 97 && b <= 102 {
+                b - 87
+            } else if b >= 65 && b <= 70 {
+                b - 55
+            } else {
+                return Result.Err(self.fail("invalid escape"))
+            }
+            value = value * 16 + digit as u32
+        }
+        Result.Ok(value)
+    }
+
+    fn unescape(&self, span: Span): Result<String, ExportError> {
+        let mut out = String.with_capacity(span.to - span.from)
+        let mut from = span.from
+        let mut i = span.from
+        while i < span.to {
+            if self.bytes[i] != 92 {
+                i += 1
+                continue
+            }
+            out.push_str(self.text[from..i])
+            let b = self.bytes[i + 1]
+            i += 2
+            match b {
+                34 | 92 | 47 => out.push(b as char),
+                110 => out.push('\n'),
+                114 => out.push('\r'),
+                116 => out.push('\t'),
+                98 => out.push(8 as u8 as char),
+                102 => out.push(12 as u8 as char),
+                117 => {
+                    let mut code = self.four_hex(i)?
+                    i += 4
+                    if code >= 0xD800 && code < 0xDC00 && i + 1 < span.to {
+                        if self.bytes[i] == 92 && self.bytes[i + 1] == 117 {
+                            let low = self.four_hex(i + 2)?
+                            if low >= 0xDC00 && low < 0xE000 {
+                                code = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00)
+                                i += 6
+                            }
+                        }
+                    }
+                    let Option.Some(c) = code.to_char() else {
+                        return Result.Err(self.fail("invalid unicode code point"))
+                    }
+                    out.push(c)
+                }
+                _ => return Result.Err(self.fail("invalid escape")),
+            }
+            from = i
+        }
+        out.push_str(self.text[from..span.to])
+        Result.Ok(out)
+    }
+
+    /// The digits, sign, point and exponent that start here.
+    fn number(&mut self): Result<str, ExportError> {
+        let first = self.peek()
+        let from = self.pos
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos]
+            if !((b >= 48 && b <= 57) || b == 45 || b == 43 || b == 46 || b == 101 || b == 69) {
+                break
+            }
+            self.pos += 1
+        }
+        if first != 45 && (first < 48 || first > 57) {
+            return Result.Err(self.fail("expected a value"))
+        }
+        Result.Ok(self.text[from..self.pos])
+    }
+
+    fn unsigned(&mut self): Result<u64, ExportError> {
+        self.peek()
+        let from = self.pos
+        let mut value: u64 = 0
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos]
+            if b < 48 || b > 57 {
+                break
+            }
+            // 19 digits always fit.
+            if self.pos - from >= 19 {
+                self.pos = from
+                let text = self.number()?
+                let Result.Ok(big) = u64.parse(text) else {
+                    return Result.Err(self.fail("number out of range"))
+                }
+                return Result.Ok(big)
+            }
+            value = value * 10 + (b - 48) as u64
+            self.pos += 1
+        }
+        let next = if self.pos < self.bytes.len() { self.bytes[self.pos] } else { 0 }
+        if self.pos == from || next == 46 || next == 101 || next == 69 {
+            return Result.Err(self.fail("expected a whole number"))
+        }
+        Result.Ok(value)
+    }
+
+    fn word(&mut self, word: str): Result<(), ExportError> {
+        self.peek()
+        if !self.bytes[self.pos..self.bytes.len()].starts_with(word.as_bytes()) {
+            return Result.Err(self.fail("expected a value"))
+        }
+        self.pos += word.len()
+        Result.Ok(())
+    }
+
+    fn flag(&mut self): Result<bool, ExportError> {
+        if self.peek() == 116 {
+            self.word("true")?
+            return Result.Ok(true)
+        }
+        self.word("false")?
+        Result.Ok(false)
+    }
+
+    /// Unix seconds as a number, or an ISO-8601 text. 0 for anything else.
+    fn moment(&mut self): Result<i64, ExportError> {
+        let first = self.peek()
+        if first == 34 {
+            let span = self.string()?
+            return Result.Ok(parse_iso_secs(self.text[span.from..span.to]) orelse 0)
+        }
+        if first == 45 || (first >= 48 && first <= 57) {
+            return match i64.parse(self.number()?) {
+                Result.Ok(secs) => Result.Ok(secs),
+                Result.Err(_) => Result.Ok(0),
+            }
+        }
+        self.skip()?
+        Result.Ok(0)
+    }
+
+    /// The key of the next member and its colon.
+    fn key(&mut self): Result<Span, ExportError> {
+        let key = self.string()?
+        self.expect(58, "expected `:`")?
+        Result.Ok(key)
+    }
+
+    /// Pass over a value of any kind.
+    fn skip(&mut self): Result<(), ExportError> {
+        // The brackets that close what is open.
+        let mut open = List<u8>.new()
+        loop {
+            match self.peek() {
+                123 => {
+                    self.pos += 1
+                    if self.peek() != 125 {
+                        open.push(125)
+                        let _ = self.key()?
+                        continue
+                    }
+                    self.pos += 1
+                }
+                91 => {
+                    self.pos += 1
+                    if self.peek() != 93 {
+                        open.push(93)
+                        continue
+                    }
+                    self.pos += 1
+                }
+                34 => {
+                    let _ = self.string()?
+                }
+                116 => self.word("true")?,
+                102 => self.word("false")?,
+                110 => self.word("null")?,
+                _ => {
+                    let _ = self.number()?
+                }
+            }
+            // After a value: more of what is open, or its end.
+            loop {
+                let Option.Some(close) = open.last() else {
+                    return Result.Ok(())
+                }
+                let close = *close
+                let b = self.peek()
+                if b == close {
+                    self.pos += 1
+                    let _ = open.pop()
+                    continue
+                }
+                self.expect(44, if close == 125 { "expected `,` or `}}`" } else { "expected `,` or `]`" })?
+                if close == 125 {
+                    let _ = self.key()?
+                }
+                break
+            }
+        }
+    }
+
+    /// Read one member of a node. `children` only opens the list.
+    fn member(&mut self, node: &mut Frame, owners: &mut OwnerTable, top: bool): Result<(), ExportError> {
+        if node.members > 0 {
+            self.expect(44, "expected `,` or `}}`")?
+            if self.peek() == 125 {
+                return Result.Err(self.fail("trailing comma"))
+            }
+        }
+        node.members += 1
+        let key = self.key()?
+        match field_named(self.text[key.from..key.to]) {
+            .Name => node.name = Option.Some(self.string()?),
+            .Kind => {
+                let kind = self.string()?
+                let Option.Some(known) = parse_kind(self.text[kind.from..kind.to]) else {
+                    return Result.Err(ExportError.invalid("unknown node kind"))
+                }
+                node.kind = Option.Some(known)
+            }
+            .Size => node.size = Option.Some(self.unsigned()?),
+            .DiskSize => node.disk_size = Option.Some(self.unsigned()?),
+            .Modified => node.modified = self.moment()?,
+            .Failed => node.failed = self.flag()?,
+            .HardLink => node.hard_link = self.flag()?,
+            .Cloud => node.cloud = self.flag()?,
+            .Owner => {
+                if self.peek() == 110 {
+                    return self.word("null")
+                }
+                let name = self.string()?
+                node.owner = Option.Some(name)
+                if !top {
+                    node.owner_idx = self.owner(name, owners)?
+                }
+            }
+            .Children => {
+                if node.kind.is_some_and(|k| *k != NodeKind.Dir) {
+                    return self.skip()
+                }
+                self.expect(91, "expected a list")?
+                node.in_children = true
+            }
+            .Other => self.skip()?,
+        }
+        Result.Ok(())
+    }
+
+    fn owner(&self, name: Span, owners: &mut OwnerTable): Result<u16, ExportError> {
+        if name.escaped {
+            let plain = self.unescape(name)?
+            return Result.Ok(owners.intern(plain.as_str()))
+        }
+        Result.Ok(owners.intern(self.text[name.from..name.to]))
+    }
+
+    /// Add a node whose object ended to its folder.
+    fn add(&self, folder: &mut DirBuilder, node: Frame, arena: &mut Arena): Result<(), ExportError> {
+        let span = self.checked(&node)?
+        let mut plain = String.new()
+        let mut name = self.text[span.from..span.to]
+        if span.escaped {
+            plain = self.unescape(span)?
+            name = plain.as_str()
+        }
+        let size = node.size orelse 0
+        let disk_size = node.disk_size orelse 0
+        match node.kind orelse NodeKind.File {
+            NodeKind.Dir => {
+                let owner = node.owner_idx
+                folder.add_dir_owned(name, commit(node, arena), owner)
+            }
+            NodeKind.File => {
+                if node.hard_link {
+                    folder.add_hard_link_owned(name, node.modified, node.owner_idx)
+                } else if node.cloud {
+                    folder.add_cloud_file_owned(name, size, disk_size, node.modified, node.owner_idx)
+                } else {
+                    folder.add_file_owned(name, size, disk_size, node.modified, node.owner_idx)
+                }
+            }
+            kind => folder.add_special(kind, name, size, disk_size, node.modified),
+        }
+        Result.Ok(())
+    }
+
+    /// The name of a node that has everything it needs.
+    fn checked(&self, node: &Frame): Result<Span, ExportError> {
+        let missing = if node.name.is_none() {
+            "name"
+        } else if node.kind.is_none() {
+            "kind"
+        } else if node.size.is_none() {
+            "size"
+        } else if node.disk_size.is_none() {
+            "disk_size"
+        } else {
+            ""
+        }
+        if missing != "" {
+            return Result.Err(self.fail("missing field `{missing}`"))
+        }
+        let name = node.name.unwrap()
+        if name.from == name.to {
+            return Result.Err(ExportError.invalid("node without a name"))
+        }
+        Result.Ok(name)
+    }
+
+    fn tree(&mut self): Result<Root, ExportError> {
+        let mut arena = Arena.new()
+        let mut owners = OwnerTable.new()
+        let mut open = List<Frame>.new()
+        self.expect(123, "expected an object")?
+        let mut node = Frame.new()
+        loop {
+            if node.in_children {
+                if self.peek() == 93 {
+                    self.pos += 1
+                    node.in_children = false
+                    continue
+                }
+                if node.children.entry_count() > 0 {
+                    self.expect(44, "expected `,` or `]`")?
+                    if self.peek() == 93 {
+                        return Result.Err(self.fail("trailing comma"))
+                    }
+                }
+                self.expect(123, "expected an object")?
+                open.push(node)
+                node = Frame.new()
+                continue
+            }
+            if self.peek() != 125 {
+                self.member(&mut node, &mut owners, open.is_empty())?
+                continue
+            }
+            self.pos += 1
+            let Option.Some(folder) = open.pop() else {
+                break
+            }
+            let mut folder = folder
+            self.add(&mut folder.children, node, &mut arena)?
+            node = folder
+        }
+        let span = match node.name {
+            Option.Some(n) if n.from == n.to => return Result.Err(ExportError.invalid("export without a root name")),
+            _ => self.checked(&node)?,
+        }
+        if node.kind != Option.Some(NodeKind.Dir) {
+            return Result.Err(ExportError.invalid("export root must be a folder"))
+        }
+        let name = self.unescape(span)?
+        let owner = match node.owner {
+            Option.Some(o) => self.owner(o, &mut owners)?,
+            Option.None => NO_OWNER,
+        }
+        let root = commit(node, &mut arena)
+        arena.set_owners(owners)
+        Result.Ok(Root { arena, node: root, owner, name })
+    }
+}
+
+priv fn commit(node: Frame, arena: &mut Arena): Node {
+    let mut children = node.children
+    children.set_modified(node.modified)
+    if node.failed {
+        children.set_error()
+    }
+    children.commit(arena)
+}
+
+/// A snapshot of `export.export_json` or a `fastdir.scan` document of the CLI. The first has a `root_path` and the
+/// tree under `root`; the second has the path as `root` and the tree under `tree`.
+fn read_scan(text: str): Result<ImportedScan, ExportError> {
+    let mut r = Reader { text, bytes: text.as_bytes(), pos: 0 }
+    r.expect(123, "expected an object")?
+    let mut version = Option<u64>.None
+    let mut root_path = Option<Span>.None
+    let mut scanned_path = Option<Span>.None
+    let mut exported_at: i64 = 0
+    let mut scanned_at: i64 = 0
+    let mut root = Option<Root>.None
+    let mut tree = Option<Root>.None
+    let mut members = 0
+    while r.peek() != 125 {
+        if members > 0 {
+            r.expect(44, "expected `,` or `}}`")?
+        }
+        members += 1
+        let key = r.key()?
+        let first = r.peek()
+        match text[key.from..key.to] {
+            "version" => {
+                let v = r.unsigned()?
+                if v != JSON_VERSION as u64 {
+                    return Result.Err(ExportError.invalid("unsupported export version {v}"))
+                }
+                version = Option.Some(v)
+            }
+            "root_path" if first == 34 => root_path = Option.Some(r.string()?),
+            "exported_at" => exported_at = r.moment()?,
+            "scanned_at" => scanned_at = r.moment()?,
+            "root" if first == 34 => scanned_path = Option.Some(r.string()?),
+            "root" if first == 123 => root = Option.Some(r.tree()?),
+            "tree" if first == 123 => tree = Option.Some(r.tree()?),
+            _ => r.skip()?,
+        }
+    }
+    r.pos += 1
+    let _ = r.peek()
+    if r.pos < text.len() {
+        return Result.Err(r.fail("trailing characters"))
+    }
+    if version.is_none() {
+        return Result.Err(r.fail("missing field `version`"))
+    }
+    let (found, at, when) = if let Option.Some(export) = root {
+        let Option.Some(p) = root_path else {
+            return Result.Err(ExportError.invalid("export without a root path"))
+        }
+        (export, p, exported_at)
+    } else {
+        let Option.Some(scan) = tree else {
+            return Result.Err(ExportError.invalid("export without a tree"))
+        }
+        let Option.Some(p) = scanned_path else {
+            return Result.Err(ExportError.invalid("export without a tree"))
+        }
+        (scan, p, scanned_at)
+    }
+    Result.Ok(ImportedScan {
+        tree: Tree.new(
+            Subtree.new_owned(found.arena, found.name.as_str(), found.node, found.owner),
+            path.Path.new(r.unescape(at)?),
+        ),
+        scanned_at: when,
+    })
+}

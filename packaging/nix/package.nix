@@ -2,67 +2,86 @@
 # nixpkgs submission would fetch the release tag instead of `src` below.
 {
   lib,
-  rustPlatform,
-  pkg-config,
+  stdenv,
+  carrot,
+  fetchurl,
   makeWrapper,
+  unzip,
   fontconfig,
   freetype,
+  harfbuzz,
   libxkbcommon,
   wayland,
-  vulkan-loader,
   xorg,
 }:
 
 let
-  workspace = lib.importTOML ../../Cargo.toml;
+  workspace = lib.importTOML ../../carrot.toml;
   # Opened with dlopen at run time, so they are not in the binary's RUNPATH.
   runtimeLibs = [
-    vulkan-loader
-    wayland
+    fontconfig
+    freetype
+    harfbuzz
+    stdenv.cc.cc.lib
     libxkbcommon
+    wayland
     xorg.libX11
-    xorg.libxcb
+    xorg.libXcursor
+    xorg.libXi
   ];
+  # Screen reader support, loaded from ../lib/fastdir. Radish is written for
+  # exactly this version (see packaging/accesskit.sh).
+  accesskitVersion = "0.24.0";
+  accesskit = fetchurl {
+    url = "https://github.com/AccessKit/accesskit-c/releases/download/${accesskitVersion}/accesskit-c-${accesskitVersion}.zip";
+    sha256 = "648da01c966ad94aef91d15b3af3ffb1f988c137368608b441e3ca4e949cc186";
+  };
 in
-rustPlatform.buildRustPackage {
+stdenv.mkDerivation {
   pname = "fastdir";
   inherit (workspace.workspace.package) version;
 
   src = lib.fileset.toSource {
     root = ../..;
     fileset = lib.fileset.unions [
-      ../../Cargo.toml
-      ../../Cargo.lock
-      ../../build.rs
+      ../../carrot.toml
+      ../../carrot.lock
       ../../src
-      ../../crates
+      ../../packages
       ../../assets
       ../../packaging/linux
     ];
   };
 
-  cargoLock.lockFile = ../../Cargo.lock;
-
   nativeBuildInputs = [
-    pkg-config
+    carrot
     makeWrapper
+    unzip
   ];
-  buildInputs = [
-    fontconfig
-    freetype
-  ]
-  ++ runtimeLibs;
+
+  buildPhase = ''
+    runHook preBuild
+    export HOME=$TMPDIR
+    carrot build --release --locked -j $NIX_BUILD_CORES
+    runHook postBuild
+  '';
 
   # The test suite is run by the project's CI; the GUI tests need a display.
   doCheck = false;
 
-  postInstall = ''
+  installPhase = ''
+    runHook preInstall
+    install -Dm755 target/carrot/release/bin/fastdir $out/bin/fastdir
+    install -Dm755 target/carrot/release/bin/fastdir_cli $out/bin/fastdir-cli
+    unzip -qj ${accesskit} '*/lib/linux/x86_64/shared/libaccesskit.so'
+    install -Dm644 libaccesskit.so $out/lib/fastdir/libaccesskit-${accesskitVersion}.so
     install -Dm644 packaging/linux/io.github.enekocm7.FastDir.desktop \
       $out/share/applications/io.github.enekocm7.FastDir.desktop
     install -Dm644 packaging/linux/io.github.enekocm7.FastDir.metainfo.xml \
       $out/share/metainfo/io.github.enekocm7.FastDir.metainfo.xml
     install -Dm644 assets/logo.svg \
       $out/share/icons/hicolor/scalable/apps/io.github.enekocm7.FastDir.svg
+    runHook postInstall
   '';
 
   postFixup = ''

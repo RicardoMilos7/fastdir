@@ -1,0 +1,15 @@
+[package]
+name = "fastdir_ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fastdir_core.workspace = true
+fastdir_treemap.workspace = true
+fastdir_settings.workspace = true
+fastdir_locale.workspace = true
+fastdir_updater.workspace = true
+
+[target.windows.link]
+libs = ["user32", "shell32", "kernel32", "secur32", "crypt32", "ncrypt", "bcrypt"]

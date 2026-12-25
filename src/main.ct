@@ -1,0 +1,14 @@
+use fastdir_cli
+use fastdir_ui
+use fastdir_updater
+
+fn main() {
+    let args = env.args()
+    if fastdir_cli.is_cli_invocation(&args) {
+        fastdir_cli.attach_parent_console()
+        let code = fastdir_cli.run_cli(&args)
+        process.exit(code)
+    }
+    fastdir_updater.cleanup()
+    fastdir_ui.run()
+}

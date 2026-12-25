@@ -1,0 +1,276 @@
+/// The deletion basket: collect items while browsing, review them in one dialog, then recycle or
+/// delete everything in a single confirmed step.
+
+use std.path
+
+use fastdir_core.basket.BasketItem
+use fastdir_core.model.Tree
+use radish.{DisplayList, Element, Kind, Rect}
+
+use app.{FastDir, Msg, act}
+use colors.over
+use icon.Icon
+use kit.{Btn, Look, Size, fill_space, hflex, leaf, tall, vflex}
+use overlay.Dialog
+use paint.{At, SEMIBOLD, Ui}
+use select.Target
+
+FastDir {
+    /// Whether every selected item is already in the basket (so the shortcut takes them out).
+    fn selection_in_basket(&self): bool {
+        let targets = self.targets()
+        for t in targets.iter() {
+            if !self.basket.contains(&path.Path.new(t.fs)) {
+                return false
+            }
+        }
+        !targets.is_empty()
+    }
+
+    /// Add the selection to the basket, or take it out again when all of it is already there.
+    fn toggle_basket(&mut self) {
+        if !self.is_ready() || self.tree.is_none() {
+            return
+        }
+        let targets = self.targets()
+        if targets.is_empty() {
+            self.show_basket()
+            return
+        }
+        let removing = self.selection_in_basket()
+        for t in targets.into_iter() {
+            let fs = path.Path.new(t.fs)
+            if removing {
+                let _ = self.basket.remove(&fs)
+            } else if !t.path.is_empty() {
+                let _ = self.basket.add(BasketItem { path: fs, is_dir: t.is_dir, size: t.size, items: t.items })
+            }
+        }
+        let text = self.tr_basket(if removing { "basket.removed" } else { "basket.added" })
+        self.say(text)
+        self.announce(text)
+    }
+
+    /// A basket string with `{n}` (items) and `{size}` (bytes) filled in.
+    priv fn tr_basket(&self, key: str): String {
+        self.tr_fmt(key, [
+            ("n", self.count(self.basket.effective().len() as u64)),
+            ("size", self.bytes(self.basket.total_size())),
+        ])
+    }
+
+    /// Drop basket items that left the scan and refresh the sizes of the rest.
+    fn sync_basket(&mut self) {
+        if self.basket.is_empty() {
+            return
+        }
+        let tree = self.tree.clone() orelse return
+        let basket = &mut self.basket
+        tree.get().read(|t: &Tree| {
+                let _ = basket.sync(|fs: &path.Path|: Option<(u64, u64)> {
+                    let at = t.find(fs) orelse return Option.None
+                    let node = t.get(at.as_slice()) orelse return Option.None
+                    if at.is_empty() || node.is_special() {
+                        return Option.None
+                    }
+                    Option.Some((node.size, if node.is_dir() { node.items() + 1 } else { 1 }))
+                })
+            })
+    }
+
+    /// The basket as file operations see it: nothing inside another basket folder, and only what
+    /// the current scan still contains.
+    priv fn basket_targets(&self): List<Target> {
+        let mut out = List<Target>.new()
+        let tree = self.tree.clone() orelse return out
+        for it in self.basket.effective().into_iter() {
+            let found = tree.get().read(|t: &Tree|: Option<Target> {
+                    let at = t.find(&it.path) orelse return Option.None
+                    let node = t.get(at.as_slice()) orelse return Option.None
+                    Option.Some(Target {
+                        fs: it.path.as_str().to_string(),
+                        is_dir: node.is_dir(),
+                        size: node.size,
+                        items: if node.is_dir() { node.items() + 1 } else { 1 },
+                        path: at,
+                    })
+                })
+            if let Option.Some(t) = found {
+                out.push(t)
+            }
+        }
+        out
+    }
+
+    priv fn delete_basket(&mut self, permanent: bool) {
+        self.close_dialog()
+        let targets = self.basket_targets()
+        self.confirm_delete_targets(targets, permanent)
+    }
+
+    /// Opens the review dialog and, once something is collected, shows the count and total size.
+    fn basket_button(&self, ui: &Ui): Btn {
+        let b = ui
+            .tool("basket", Icon.Inbox, self.mod_tip("tb.basket_tip"))
+            .disabled(!self.is_ready())
+            .on(act(|app: &mut FastDir| app.show_basket()))
+        if self.basket.is_empty() {
+            return b
+        }
+        let n = self.count(self.basket.effective().len() as u64)
+        b.label("{n} · {self.bytes(self.basket.total_size())}")
+    }
+
+    fn show_basket(&mut self) {
+        if !self.is_ready() {
+            return
+        }
+        let title = self.tr("basket.title")
+        self.open_dialog(
+            Dialog
+                .new(title, 680.0)
+                .body(|app: &FastDir, w: f64|: Element<Msg> app.basket_body(w))
+                .footer(|app: &FastDir, w: f64|: Element<Msg> {
+                    let ui = app.ui.carrying(0.0, BELOW_SUMMARY)
+                    let none = app.basket.is_empty()
+                    let recycle = app.tr_fmt("dlg.title_recycle", [("trash", app.trash_name())])
+                    let gap = ui.s(8.0)
+                    hflex(List.from([
+                            ui
+                                .button("basket-clear")
+                                .look(Look.Outline)
+                                .icon(Icon.Close)
+                                .label(app.tr("basket.clear"))
+                                .disabled(none)
+                                .on(act(|app: &mut FastDir| app.basket.clear()))
+                                .build(),
+                            fill_space(),
+                            ui
+                                .button("basket-close")
+                                .look(Look.Outline)
+                                .label(app.tr("action.close"))
+                                .on(act(|app: &mut FastDir| app.close_dialog()))
+                                .build(),
+                            ui
+                                .button("basket-recycle")
+                                .look(Look.Primary)
+                                .icon(Icon.Recycle)
+                                .label(recycle)
+                                .disabled(none)
+                                .on(act(|app: &mut FastDir| app.delete_basket(false)))
+                                .build(),
+                            ui
+                                .button("basket-delete")
+                                .look(Look.Danger)
+                                .icon(Icon.Trash)
+                                .label(app.tr("dlg.ok_delete"))
+                                .disabled(none)
+                                .on(act(|app: &mut FastDir| app.delete_basket(true)))
+                                .build(),
+                        ]), gap).width(w)
+                }),
+        )
+    }
+
+    priv fn basket_body(&self, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let bg = ui.c.background
+        if self.basket.is_empty() {
+            let style = ui.style(12.0, ui.c.muted_fg, bg)
+            let text = ui.paragraph(self.mod_tip("basket.empty"), style, width)
+            let h = tall(&text)
+            let mut box = Element<Msg>.new(Kind.Stack)
+            box.children.push(text.at(0.0, ui.s(16.0)))
+            return box.width(width).height(h + 2.0 * ui.s(16.0))
+        }
+        let edge = ui.hair()
+        let pad = edge + ui.s(4.0)
+        let inner = width - 2.0 * pad
+        let mut rows = Element<Msg>.new(Kind.Stack)
+        let mut y = 0.0
+        let items = self.basket.items()
+        for ix in 0..items.len() {
+            let row = self.basket_row(ix, inner)
+            let h = tall(&row)
+            rows.children.push(row.at(0.0, y))
+            y += h
+        }
+        let room = y.min(ui.s(360.0) - 2.0 * pad)
+        let paint_ui = self.ui.clone()
+        let mut list = Element<Msg>.new(Kind.Stack)
+        list.children.push(
+            leaf(width, room + 2.0 * pad, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                paint_ui.boxed(f, r, paint_ui.s(6.0), 0, paint_ui.c.border, bg)
+            }).at(0.0, 0.0),
+        )
+        let rows = rows.width(inner).height(y)
+        if y > room {
+            list.children.push(ui.scroll_box("basket-list", rows, inner, y).width(inner).height(room).at(pad, pad))
+        } else {
+            list.children.push(rows.at(pad, pad))
+        }
+        vflex(List.from([
+                ui.paragraph(self.tr_basket("basket.summary"), ui.style(12.0, ui.c.foreground, bg, SEMIBOLD), width),
+                list.width(width).height(room + 2.0 * pad),
+            ]), ui.s(8.0))
+    }
+
+    priv fn basket_row(&self, ix: usize, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let bg = ui.c.background
+        let items = self.basket.items()
+        let entry = &items[ix]
+        let covered = if self.basket.is_covered(&entry.path) { self.tr("basket.covered") } else { String.new() }
+        let (name, size, is_dir) = (self.display_fs_path(entry.path.as_str()), self.bytes(entry.size), entry.is_dir)
+        let each = ui.line_height(ui.style(12.0, 0, 0).size)
+        let words = if covered.is_empty() { each } else { 2.0 * each }
+        let height = words.max(ui.s(24.0)) + 2.0 * ui.s(2.0)
+        let paint_ui = ui.carrying(0.0, BELOW_SUMMARY)
+        let mut row = Element<Msg>.new(Kind.Stack)
+        row.children.push(leaf(width, height, |f: &mut DisplayList, r: Rect, hovered: bool, _p: bool, _o: bool| {
+                let ui = &paint_ui
+                let base = if hovered { over(ui.c.list_hover, bg) } else { bg }
+                if hovered {
+                    ui.fill(f, r, ui.s(4.0), base)
+                }
+                let side = ui.s(14.0)
+                let pad = ui.s(8.0)
+                ui.icon(
+                    f,
+                    if is_dir { Icon.Folder } else { Icon.File },
+                    r.x + pad,
+                    r.y + (r.height - side) / 2.0,
+                    side,
+                    ui.c.muted_fg,
+                )
+                let muted = ui.style(12.0, ui.c.muted_fg, base)
+                let right = r.x + r.width - pad - ui.s(24.0) - pad
+                let size_w = ui.text_w(size, &muted)
+                let _ = ui.text(f, Rect.new(right - size_w, r.y, size_w + 1.0, r.height), size, &muted)
+                let left = r.x + pad + side + pad
+                let top = r.y + (r.height - words) / 2.0
+                // GPUI cuts the path one gap earlier than it has to.
+                let room = (right - size_w - 2.0 * pad - left).max(0.0)
+                let _ = ui.text(f, Rect.new(left, top, room, each), name, &ui.style(12.0, ui.c.foreground, base))
+                if !covered.is_empty() {
+                    let _ = ui.text(f, Rect.new(left, top + each, room, each), covered, &muted)
+                }
+            }).at(0.0, 0.0))
+        let fs = entry.path.clone()
+        let close = ui
+            .button("basket-remove-{ix}")
+            .look(Look.Ghost)
+            .size(Size.Small)
+            .icon(Icon.Close)
+            .tooltip(self.tr("basket.remove"))
+            .on(act(|app: &mut FastDir| {
+                    app.drop_tip()
+                    let _ = app.basket.remove(&fs)
+                }))
+        row.children.push(close.build().at(width - ui.s(8.0) - ui.s(24.0), ui.px((height - ui.s(24.0)) / 2.0)))
+        row.width(width).height(height)
+    }
+}
+
+/// Everything below the summary sits half a pixel further down than whole pixels.
+priv const BELOW_SUMMARY: f64 = 0.5

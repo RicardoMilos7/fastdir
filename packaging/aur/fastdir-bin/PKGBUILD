@@ -9,9 +9,8 @@ pkgdesc="Blazing fast disk usage analyzer with a WinDirStat-style treemap (GUI a
 arch=('x86_64')
 url="https://github.com/enekocm7/fastdir"
 license=('GPL-3.0-or-later')
-depends=('glibc' 'gcc-libs' 'fontconfig' 'freetype2' 'libxcb' 'libxkbcommon'
-         'libxkbcommon-x11' 'wayland' 'vulkan-icd-loader')
-optdepends=('vulkan-driver: hardware-accelerated rendering')
+depends=('glibc' 'fontconfig' 'freetype2' 'harfbuzz' 'libx11' 'libxcursor' 'libxi'
+         'libxkbcommon' 'wayland')
 provides=('fastdir')
 conflicts=('fastdir')
 options=('!strip' '!debug')

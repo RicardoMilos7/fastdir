@@ -1,0 +1,147 @@
+/// Right-click menu of the list and the map.
+
+use app.{FastDir, Msg, act}
+use icon.Icon
+use kit.{Entry, item}
+use overlay.Rows
+
+FastDir {
+    /// Open the menu of the selected items at the pointer.
+    fn open_item_menu(&mut self, x: f64, y: f64) {
+        let list: Fn(&FastDir): List<Entry> + Send + Sync = |app: &FastDir| app.item_rows()
+        let base = self.panel_end(y)
+        self.context_menu_at(x, y, base, Shared.new(Rows { list }))
+    }
+
+    priv fn item_rows(&self): List<Entry> {
+        let multi = self.is_multi()
+        let special = self.selected_is_special()
+        // A saved scan may not touch items that are gone from this machine.
+        let offline = !self.can_touch_selected()
+        let is_root = self.only_root()
+        let no_ops = is_root || special
+        let is_dir =
+            !multi
+            && !special
+            && match self.selected_fs_path() {
+                Option.Some((_, _, d)) => d,
+                Option.None => false,
+            }
+        let mut rows = List<Entry>.new()
+        rows.push(
+            item(self.tr("menu.open"), act(|app: &mut FastDir| app.open_selected()))
+                .icon(Icon.ExternalLink)
+                .keys("Ctrl+Enter")
+                .disabled(multi || special || offline)
+                .row(),
+        )
+        rows.push(
+            item(self.reveal_label(), act(|app: &mut FastDir| app.reveal_selected()))
+                .icon(Icon.FolderOpen)
+                .keys("Ctrl+E")
+                .disabled(multi || special || offline)
+                .row(),
+        )
+        rows.push(
+            item(self.tr("menu.copy_path"), act(|app: &mut FastDir| app.copy_path()))
+                .icon(Icon.Copy)
+                .keys("Ctrl+Shift+C")
+                .disabled(special)
+                .row(),
+        )
+        rows.push(
+            item(self.tr("menu.copy_name"), act(|app: &mut FastDir| app.copy_name()))
+                .icon(Icon.Copy)
+                .disabled(special)
+                .row(),
+        )
+        let runs = self.run_rows()
+        if !runs.is_empty() {
+            rows.push(Entry.Rule)
+            rows.push(item(self.tr("menu.run"), Msg.Noop).icon(Icon.Play).submenu(runs).row())
+        }
+        rows.push(Entry.Rule)
+        rows.push(
+            item(self.tr("menu.zoom_in"), act(|app: &mut FastDir| app.zoom_in()))
+                .icon(Icon.ZoomIn)
+                .keys("Z")
+                .disabled(!self.can_zoom_in())
+                .row(),
+        )
+        rows.push(
+            item(self.tr("menu.zoom_out"), act(|app: &mut FastDir| app.zoom_out()))
+                .icon(Icon.ZoomOut)
+                .keys("Shift+Z")
+                .disabled(self.map.zoom.is_empty())
+                .row(),
+        )
+        rows.push(Entry.Rule)
+        rows.push(
+            item(self.tr("menu.rename"), act(|app: &mut FastDir| app.rename_item()))
+                .icon(Icon.Pencil)
+                .keys("F2")
+                .disabled(is_root || multi || special || offline)
+                .row(),
+        )
+        rows.push(
+            item(self.tr("menu.move_to"), act(|app: &mut FastDir| app.move_item()))
+                .icon(Icon.FolderInput)
+                .keys("Ctrl+M")
+                .disabled(no_ops || offline)
+                .row(),
+        )
+        rows.push(
+            item(self.tr("menu.refresh"), act(|app: &mut FastDir| app.refresh_item()))
+                .icon(Icon.RefreshCw)
+                .keys("F5")
+                .disabled(!is_dir || offline)
+                .row(),
+        )
+        if self.can_compress_selected() {
+            rows.push(Entry.Rule)
+            rows.push(
+                item(self.tr("menu.compress"), act(|app: &mut FastDir| app.compress_item())).icon(Icon.Download).row(),
+            )
+            rows.push(
+                item(self.tr("menu.uncompress"), act(|app: &mut FastDir| app.uncompress_item()))
+                    .icon(Icon.ArrowUp)
+                    .row(),
+            )
+        }
+        rows.push(Entry.Rule)
+        rows.push(
+            item(self.tr("menu.export"), act(|app: &mut FastDir| app.open_export()))
+                .icon(Icon.Download)
+                .keys("Ctrl+Shift+E")
+                .disabled(self.tree.is_none())
+                .row(),
+        )
+        rows.push(Entry.Rule)
+        let packed = self.selection_in_basket()
+        rows.push(
+            item(
+                self.tr(if packed { "menu.basket_remove" } else { "menu.basket_add" }),
+                act(|app: &mut FastDir| app.toggle_basket()),
+            )
+                .icon(if packed { Icon.Minus } else { Icon.Plus })
+                .keys("Ctrl+B")
+                .disabled(no_ops || !self.is_ready())
+                .row(),
+        )
+        rows.push(
+            item(self.tr_fmt("menu.recycle", [("trash", self.trash_name())]), act(|app: &mut FastDir| app.trash_item()))
+                .icon(Icon.Recycle)
+                .keys("Delete")
+                .disabled(no_ops || offline)
+                .row(),
+        )
+        rows.push(
+            item(self.tr("menu.delete_perm"), act(|app: &mut FastDir| app.delete_item()))
+                .icon(Icon.Trash)
+                .keys("Shift+Delete")
+                .disabled(no_ops || offline)
+                .row(),
+        )
+        rows
+    }
+}

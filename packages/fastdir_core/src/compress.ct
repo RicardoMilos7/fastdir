@@ -1,0 +1,693 @@
+/// NTFS compression and CompactOS / WOF actions.
+///
+/// NTFS compression (`LZNT1`) is applied with `FSCTL_SET_COMPRESSION`. The
+/// CompactOS algorithms (`XPRESS4K`, `XPRESS8K`, `XPRESS16K`, `LZX`) go through
+/// WOF (`FSCTL_SET_EXTERNAL_BACKING`), which is what `compact.exe /EXE:` uses.
+///
+/// Both are Windows + NTFS only: `compression_supported` is the single place
+/// the UI asks, and every entry point here refuses unsupported volumes instead
+/// of failing per file.
+
+use std.encoding
+
+use fastdir_locale.{io_text, os_text}
+use fastdir_locale.wide.{encode_utf16_z}
+
+use fsops.OpProgress
+
+/// How a file is compressed on disk.
+enum Algorithm : Copy, Clone, Eq, Debug {
+    /// Classic NTFS compression, also used for the folder "inherit to new
+    /// files" flag.
+    Lznt1,
+    Xpress4K,
+    Xpress8K,
+    Xpress16K,
+    Lzx,
+}
+
+/// The algorithms offered by the UI, in display order.
+const ALGORITHMS: [Algorithm; 5] = [
+    Algorithm.Lznt1,
+    Algorithm.Xpress4K,
+    Algorithm.Xpress8K,
+    Algorithm.Xpress16K,
+    Algorithm.Lzx,
+]
+
+Algorithm {
+    /// The default for files: fast decompression and a good size ratio.
+    fn default_algorithm(): Algorithm {
+        Algorithm.Xpress8K
+    }
+
+    /// Stable id for localization and persisted choices.
+    fn id(self): str {
+        match self {
+            Algorithm.Lznt1 => "lznt1",
+            Algorithm.Xpress4K => "xpress4k",
+            Algorithm.Xpress8K => "xpress8k",
+            Algorithm.Xpress16K => "xpress16k",
+            Algorithm.Lzx => "lzx",
+        }
+    }
+
+    fn from_id(id: str): Option<Algorithm> {
+        match id {
+            "lznt1" => Option.Some(Algorithm.Lznt1),
+            "xpress4k" => Option.Some(Algorithm.Xpress4K),
+            "xpress8k" => Option.Some(Algorithm.Xpress8K),
+            "xpress16k" => Option.Some(Algorithm.Xpress16K),
+            "lzx" => Option.Some(Algorithm.Lzx),
+            _ => Option.None,
+        }
+    }
+
+    /// The `FILE_PROVIDER_COMPRESSION_*` value WOF expects, `Option.None` for
+    /// NTFS compression.
+    fn wof_id(self): Option<u32> {
+        match self {
+            Algorithm.Lznt1 => Option.None,
+            Algorithm.Xpress4K => Option.Some(0),
+            Algorithm.Xpress8K => Option.Some(2),
+            Algorithm.Xpress16K => Option.Some(3),
+            Algorithm.Lzx => Option.Some(1),
+        }
+    }
+
+    /// A deliberately conservative guess for the dialog's estimate. Real
+    /// ratios depend on the data; this is only shown as "about".
+    fn estimated_ratio(self): f64 {
+        match self {
+            Algorithm.Lznt1 => 0.30,
+            Algorithm.Xpress4K => 0.25,
+            Algorithm.Xpress8K => 0.35,
+            Algorithm.Xpress16K => 0.40,
+            Algorithm.Lzx => 0.50,
+        }
+    }
+}
+
+/// What to compress.
+struct CompressOptions : Copy, Clone, Eq, Debug {
+    algorithm: Algorithm,
+    /// Set the NTFS compression flag on folders too, so files created there
+    /// later are compressed with LZNT1.
+    folders_too: bool,
+    /// Leave archives, media and other already-compressed formats alone.
+    skip_poorly_compressed: bool,
+}
+
+CompressOptions : Default {
+    fn default(): CompressOptions {
+        CompressOptions {
+            algorithm: Algorithm.Xpress8K,
+            folders_too: true,
+            skip_poorly_compressed: true,
+        }
+    }
+}
+
+/// Extensions that are already compressed and would hardly shrink again.
+const POORLY_COMPRESSED_EXTS: [str; 35] = [
+    "7z",
+    "aac",
+    "apk",
+    "avi",
+    "avif",
+    "bz2",
+    "cab",
+    "docx",
+    "flac",
+    "gif",
+    "gz",
+    "heic",
+    "jpeg",
+    "jpg",
+    "jxl",
+    "m4a",
+    "m4v",
+    "mkv",
+    "mov",
+    "mp3",
+    "mp4",
+    "mpeg",
+    "mpg",
+    "msi",
+    "ogg",
+    "opus",
+    "png",
+    "pptx",
+    "rar",
+    "webm",
+    "webp",
+    "xlsx",
+    "xz",
+    "zip",
+    "zst",
+]
+
+/// Whether `p` looks like a format that compression cannot shrink much.
+fn poorly_compressed(p: str): bool {
+    let ext = match path.Path.new(p).extension() {
+        Option.Some(e) => e,
+        Option.None => return false,
+    }
+    for known in POORLY_COMPRESSED_EXTS.iter() {
+        if slice.bytes_eq_ignore_ascii_case(known.as_bytes(), ext.as_bytes()) {
+            return true
+        }
+    }
+    false
+}
+
+/// What a compression / decompression pass did to one selection.
+struct CompressReport : Debug {
+    /// Paths that failed, with the reason.
+    failed: List<(String, String)>,
+    /// Files skipped because they are already compressed.
+    skipped: u64,
+    /// Files whose compression state was changed.
+    files: u64,
+    /// The operation was cancelled before the next item.
+    cancelled: bool,
+}
+
+CompressReport {
+    fn new(): CompressReport {
+        CompressReport {
+            failed: .new(),
+            skipped: 0,
+            files: 0,
+            cancelled: false,
+        }
+    }
+
+    fn default(): CompressReport {
+        CompressReport.new()
+    }
+
+    fn complete(&self): bool {
+        self.failed.is_empty() && !self.cancelled
+    }
+}
+
+/// Input for `FSCTL_SET_EXTERNAL_BACKING` with the WOF file provider:
+/// `WOF_EXTERNAL_INFO` followed by `FILE_PROVIDER_EXTERNAL_INFO_V1`.
+priv struct WofSetCompression : C, Copy, Clone {
+    /// `WOF_EXTERNAL_INFO::Version`
+    wof_version: u32,
+    /// `WOF_EXTERNAL_INFO::Provider`
+    provider: u32,
+    /// `FILE_PROVIDER_EXTERNAL_INFO_V1::Version`
+    file_version: u32,
+    algorithm: u32,
+    flags: u32,
+}
+
+c {
+    fn GetVolumePathNameW(
+        file_name: CPtr<u16>,
+        volume_path_name: CPtr<u16>,
+        buffer_length: u32,
+    ): i32
+    fn GetVolumeInformationW(
+        root_path_name: CPtr<u16>,
+        volume_name_buffer: CPtr<u16>,
+        volume_name_size: u32,
+        volume_serial_number: CPtr<u32>,
+        maximum_component_length: CPtr<u32>,
+        file_system_flags: CPtr<u32>,
+        file_system_name_buffer: CPtr<u16>,
+        file_system_name_size: u32,
+    ): i32
+    fn CreateFileW(
+        file_name: CPtr<u16>,
+        desired_access: u32,
+        share_mode: u32,
+        security_attributes: CPtr<CVoid>,
+        creation_disposition: u32,
+        flags_and_attributes: u32,
+        template_file: CPtr<CVoid>,
+    ): CPtr<CVoid>
+    fn CloseHandle(object: CPtr<CVoid>): i32
+    fn DeviceIoControl(
+        device: CPtr<CVoid>,
+        io_control_code: u32,
+        in_buffer: CPtr<CVoid>,
+        in_buffer_size: u32,
+        out_buffer: CPtr<CVoid>,
+        out_buffer_size: u32,
+        bytes_returned: CPtr<u32>,
+        overlapped: CPtr<CVoid>,
+    ): i32
+    fn GetLastError(): u32
+    fn GetCompressedFileSizeW(lp_file_name: CPtr<u16>, lp_file_size_high: CPtr<u32>): u32
+    fn GetCurrentProcessId(): u32
+}
+
+/// `\\?\`-prefixed UTF-16 path, so paths beyond `MAX_PATH` work.
+priv fn wide_z(p: str): List<u16> {
+    if p.starts_with(r#"\\"#) {
+        encode_utf16_z(p)
+    } else {
+        encode_utf16_z("\\\\?\\{p}")
+    }
+}
+
+priv fn volume_file_system(p: str): Option<String> {
+    if target.os != target.Os.Windows {
+        return Option.None
+    }
+    let wide = encode_utf16_z(p)
+    let mut root: [u16; 261] = [0 as u16; 261]
+    let ok1 = unsafe { GetVolumePathNameW(&wide[0] as CPtr<u16>, &mut root[0] as CPtr<u16>, 261) }
+    if ok1 == 0 {
+        return Option.None
+    }
+    let mut fs_buf: [u16; 261] = [0 as u16; 261]
+    let null_u16 = unsafe { 0 as CPtr<u16> }
+    let null_u32 = unsafe { 0 as CPtr<u32> }
+    let ok2 = unsafe {
+        GetVolumeInformationW(
+            &root[0] as CPtr<u16>,
+            null_u16,
+            0,
+            null_u32,
+            null_u32,
+            null_u32,
+            &mut fs_buf[0] as CPtr<u16>,
+            261,
+        )
+    }
+    if ok2 == 0 {
+        return Option.None
+    }
+    let mut len: usize = 261
+    for i in 0..261 {
+        let idx = i as usize
+        if fs_buf[idx] == 0 {
+            len = idx
+            break
+        }
+    }
+    Option.Some(encoding.from_utf16_lossy(fs_buf[0..len]))
+}
+
+/// Whether this volume supports the compression actions. False off Windows
+/// and on FAT / exFAT / ReFS / network share volumes.
+fn compression_supported(p: str): bool {
+    if target.os == target.Os.Windows {
+        match volume_file_system(p) {
+            Option.Some(fs_name) => slice.bytes_eq_ignore_ascii_case(fs_name.as_bytes(), "NTFS".as_bytes()),
+            Option.None => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// Compress `paths` (files or folders) recursively, reporting progress and
+/// honouring cancellation between items. Failures are collected and the pass
+/// keeps going.
+fn compress_tracked(paths: [String], options: CompressOptions, progress: &OpProgress): CompressReport {
+    let mut report = CompressReport.new()
+    for p in paths {
+        if progress.is_cancelled() {
+            report.cancelled = true
+            break
+        }
+        walk(p, options, progress, &mut report, true)
+        if report.cancelled {
+            break
+        }
+    }
+    report
+}
+
+/// Remove compression and WOF backing below `paths`.
+fn uncompress_tracked(paths: [String], progress: &OpProgress): CompressReport {
+    let mut report = CompressReport.new()
+    let opts = CompressOptions.default()
+    for p in paths {
+        if progress.is_cancelled() {
+            report.cancelled = true
+            break
+        }
+        walk(p, opts, progress, &mut report, false)
+        if report.cancelled {
+            break
+        }
+    }
+    report
+}
+
+/// Depth-first walk. Symlinks and junctions are not followed, like the scanner.
+priv fn walk(
+    p: str,
+    options: CompressOptions,
+    progress: &OpProgress,
+    report: &mut CompressReport,
+    compress: bool,
+) {
+    if progress.is_cancelled() {
+        report.cancelled = true
+        return
+    }
+    let meta = match fs.metadata(p) {
+        Result.Ok(m) => m,
+        Result.Err(e) => {
+            if e.kind() == io.IoErrorKind.NotFound {
+                return
+            }
+            report.failed.push((p.to_string(), "{io_text(&e)}"))
+            return
+        }
+    }
+    if meta.is_symlink() {
+        return
+    }
+    if meta.is_dir() {
+        if compress && options.folders_too {
+            if let Result.Err(e) = set_folder_compression(p, true) {
+                report.failed.push((p.to_string(), e))
+            }
+        } else if !compress {
+            // A folder that cannot be opened is reported with its files below.
+            let _ = set_folder_compression(p, false)
+        }
+        match fs.read_dir(p) {
+            Result.Ok(names) => {
+                let base = path.Path.new(p)
+                for name in names.iter() {
+                    let child = base.join(name)
+                    walk(child.as_str(), options, progress, report, compress)
+                    if report.cancelled {
+                        return
+                    }
+                }
+            }
+            Result.Err(e) => report.failed.push((p.to_string(), "{io_text(&e)}")),
+        }
+        progress.add(1, 0)
+        return
+    }
+    if !meta.is_file() {
+        return
+    }
+    // Counted before the work so a skip still moves the progress bar.
+    let bytes = meta.size
+    if compress && options.skip_poorly_compressed && poorly_compressed(p) {
+        report.skipped = report.skipped + 1
+        progress.add(1, bytes)
+        return
+    }
+    let res = if compress { set_file_compression(p, options.algorithm) } else { uncompress_file(p) }
+    match res {
+        Result.Ok(()) => report.files = report.files + 1,
+        Result.Err(e) => report.failed.push((p.to_string(), e)),
+    }
+    progress.add(1, bytes)
+}
+
+priv fn open_handle(p: str): Result<usize, String> {
+    let generic_read: u32 = 2147483648
+    let generic_write: u32 = 1073741824
+    let file_share_read: u32 = 1
+    let file_share_write: u32 = 2
+    let file_share_delete: u32 = 4
+    let open_existing: u32 = 3
+    let file_flag_backup_semantics: u32 = 33554432
+    let invalid_raw: usize = (-1 as i64) as usize
+    let wide = wide_z(p)
+    let raw = unsafe {
+        let null_void = 0 as CPtr<CVoid>
+        let h = CreateFileW(
+            &wide[0] as CPtr<u16>,
+            generic_read | generic_write,
+            file_share_read | file_share_write | file_share_delete,
+            null_void,
+            open_existing,
+            file_flag_backup_semantics,
+            null_void,
+        )
+        h as usize
+    }
+    if raw == invalid_raw {
+        let code = unsafe { GetLastError() }
+        return Result.Err(os_text(code as i32))
+    }
+    Result.Ok(raw)
+}
+
+priv fn ioctl(handle: usize, code: u32, input: [u8]): Result<(), String> {
+    let mut returned: u32 = 0
+    let ok = unsafe {
+        let null_void = 0 as CPtr<CVoid>
+        let in_ptr = if input.is_empty() { null_void } else { &input[0] as CPtr<u8> as CPtr<CVoid> }
+        DeviceIoControl(
+            handle as CPtr<CVoid>,
+            code,
+            in_ptr,
+            input.len() as u32,
+            null_void,
+            0,
+            &mut returned as CPtr<u32>,
+            null_void,
+        )
+    }
+    if ok == 0 {
+        let err = unsafe { GetLastError() }
+        return Result.Err(os_text(err as i32))
+    }
+    Result.Ok(())
+}
+
+priv fn set_lznt1(handle: usize, compressed: bool): Result<(), String> {
+    let fsctl_set_compression: u32 = 639040
+    let format: u16 = if compressed { 2 } else { 0 }
+    let buf: [u8; 2] = [(format & 0xFF) as u8, ((format >> 8) & 0xFF) as u8]
+    ioctl(handle, fsctl_set_compression, buf[0..2])
+}
+
+priv fn set_wof(handle: usize, algorithm: u32): Result<(), String> {
+    let wof_provider_file: u32 = 2
+    let fsctl_set_external_backing: u32 = 590604
+    let info = WofSetCompression {
+        wof_version: 1,
+        provider: wof_provider_file,
+        file_version: 1,
+        algorithm,
+        flags: 0,
+    }
+    let mut returned: u32 = 0
+    let ok = unsafe {
+        let null_void = 0 as CPtr<CVoid>
+        DeviceIoControl(
+            handle as CPtr<CVoid>,
+            fsctl_set_external_backing,
+            &info as CPtr<WofSetCompression> as CPtr<CVoid>,
+            20,
+            null_void,
+            0,
+            &mut returned as CPtr<u32>,
+            null_void,
+        )
+    }
+    if ok == 0 {
+        let err = unsafe { GetLastError() }
+        return Result.Err(os_text(err as i32))
+    }
+    Result.Ok(())
+}
+
+priv fn delete_wof(handle: usize): Result<(), String> {
+    let fsctl_delete_external_backing: u32 = 590612
+    let error_object_not_externally_backed: u32 = 0x8906
+    let mut returned: u32 = 0
+    let ok = unsafe {
+        let null_void = 0 as CPtr<CVoid>
+        DeviceIoControl(
+            handle as CPtr<CVoid>,
+            fsctl_delete_external_backing,
+            null_void,
+            0,
+            null_void,
+            0,
+            &mut returned as CPtr<u32>,
+            null_void,
+        )
+    }
+    if ok != 0 {
+        return Result.Ok(())
+    }
+    let code = unsafe { GetLastError() }
+    if code == error_object_not_externally_backed {
+        return Result.Ok(())
+    }
+    Result.Err(os_text(code as i32))
+}
+
+priv fn set_file_compression(p: str, algorithm: Algorithm): Result<(), String> {
+    if target.os == target.Os.Windows {
+        let handle = open_handle(p)?
+        let res = match algorithm.wof_id() {
+            Option.Some(alg) => set_wof(handle, alg),
+            Option.None => set_lznt1(handle, true),
+        }
+        unsafe { CloseHandle(handle as CPtr<CVoid>) }
+        res
+    } else {
+        Result.Err(String.from("Compression is only available on Windows / NTFS"))
+    }
+}
+
+priv fn set_folder_compression(p: str, compressed: bool): Result<(), String> {
+    if target.os == target.Os.Windows {
+        let handle = open_handle(p)?
+        let res = set_lznt1(handle, compressed)
+        unsafe { CloseHandle(handle as CPtr<CVoid>) }
+        res
+    } else {
+        Result.Err(String.from("Compression is only available on Windows / NTFS"))
+    }
+}
+
+priv fn uncompress_file(p: str): Result<(), String> {
+    if target.os == target.Os.Windows {
+        let handle = open_handle(p)?
+        // WOF files have no NTFS compression flag; NTFS-compressed files have
+        // no external backing. Try both and ignore "not in that state" errors.
+        let wof = delete_wof(handle)
+        let lznt1 = set_lznt1(handle, false)
+        unsafe { CloseHandle(handle as CPtr<CVoid>) }
+        if wof.is_ok() || lznt1.is_ok() {
+            Result.Ok(())
+        } else {
+            let e_wof = wof.err().unwrap()
+            let e_lz = lznt1.err().unwrap()
+            Result.Err("{e_lz} (WOF: {e_wof})")
+        }
+    } else {
+        Result.Err(String.from("Compression is only available on Windows / NTFS"))
+    }
+}
+
+priv fn allocated_size_win(p: str): u64 {
+    let invalid_file_size: u32 = 0xFFFFFFFF
+    let wide = encode_utf16_z(p)
+    let mut high: u32 = 0
+    let low = unsafe { GetCompressedFileSizeW(&wide[0] as CPtr<u16>, &mut high as CPtr<u32>) }
+    if low != invalid_file_size || high != 0 {
+        ((high as u64) << 32) | (low as u64)
+    } else {
+        match fs.metadata(p) {
+            Result.Ok(m) => m.size,
+            Result.Err(_) => 0,
+        }
+    }
+}
+
+priv fn temp_dir_test(tag: str): String {
+    let base = env.get("TEMP") orelse String.from(".")
+    let pid = unsafe { GetCurrentProcessId() }
+    let dir = path.Path.new(base).join("fastdir-compress-test-{pid}-{tag}").as_str().to_string()
+    let _ = fs.remove_dir_all(dir)
+    fs.create_dir_all(dir).unwrap()
+    dir
+}
+
+test "algorithm_ids_round_trip" {
+    for alg in ALGORITHMS.iter() {
+        assert_eq(Algorithm.from_id(alg.id()), Option.Some(alg))?
+        let ratio = alg.estimated_ratio()
+        assert(ratio > 0.0 && ratio < 1.0)?
+    }
+    assert_eq(Algorithm.from_id("deflate"), Option.None)?
+    assert_eq(Algorithm.default_algorithm(), Algorithm.Xpress8K)?
+}
+
+test "already_compressed_extensions_are_recognised" {
+    assert(poorly_compressed("holiday.JPG"))?
+    assert(poorly_compressed("setup.zip"))?
+    assert(poorly_compressed("clip.mp4"))?
+    assert(!poorly_compressed("notes.txt"))?
+    assert(!poorly_compressed("Cargo.toml"))?
+    assert(!poorly_compressed("no-extension"))?
+}
+
+test "compression_is_hidden_off_windows" {
+    if target.os != target.Os.Windows {
+        assert(!compression_supported("/tmp"))?
+    }
+}
+
+test "compress_and_uncompress_a_file_in_place" {
+    if target.os == target.Os.Windows {
+        let dir = temp_dir_test("in-place")
+        if !compression_supported(dir) {
+            let _ = fs.remove_dir_all(dir)
+            return Result.Ok(())
+        }
+        let file = path.Path.new(dir).join("report.txt").as_str().to_string()
+        let line = "FastDir compression test line.\n"
+        let mut data = String.with_capacity(line.len() * 40000)
+        for _ in 0..40000 {
+            data.push_str(line)
+        }
+        io.write_file(file, data).unwrap()
+        let before = allocated_size_win(file)
+        let logical = fs.metadata(file).unwrap().size
+
+        let progress = OpProgress.new()
+        let mut targets: List<String> = .new()
+        targets.push(file.clone())
+        let opts = CompressOptions {
+            algorithm: Algorithm.Xpress8K,
+            folders_too: false,
+            skip_poorly_compressed: true,
+        }
+        let report = compress_tracked(targets.as_slice(), opts, &progress)
+        assert(report.complete())?
+        assert_eq(report.files, 1)?
+        let compressed = allocated_size_win(file)
+        assert(compressed < before)?
+
+        let p2 = OpProgress.new()
+        let report2 = uncompress_tracked(targets.as_slice(), &p2)
+        assert(report2.complete())?
+        let restored = allocated_size_win(file)
+        assert(restored >= logical)?
+        let _ = fs.remove_dir_all(dir)
+    }
+}
+
+test "poor_files_are_skipped_and_cancelling_stops" {
+    if target.os == target.Os.Windows {
+        let dir = temp_dir_test("skip-cancel")
+        if !compression_supported(dir) {
+            let _ = fs.remove_dir_all(dir)
+            return Result.Ok(())
+        }
+        let mut payload: List<u8> = .with_capacity(64 * 1024)
+        for _ in 0..(64 * 1024) {
+            payload.push(7 as u8)
+        }
+        fs.write(path.Path.new(dir).join("photo.jpg").as_str(), payload.as_slice()).unwrap()
+        fs.write(path.Path.new(dir).join("notes.txt").as_str(), payload.as_slice()).unwrap()
+
+        let progress = OpProgress.new()
+        let mut targets: List<String> = .new()
+        targets.push(dir.clone())
+        let report = compress_tracked(targets.as_slice(), CompressOptions.default(), &progress)
+        assert(report.complete())?
+        assert_eq(report.skipped, 1)?
+        assert_eq(report.files, 1)?
+
+        let p2 = OpProgress.new()
+        p2.cancel()
+        let report2 = uncompress_tracked(targets.as_slice(), &p2)
+        assert(report2.cancelled)?
+        let _ = fs.remove_dir_all(dir)
+    }
+}

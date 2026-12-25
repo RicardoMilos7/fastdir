@@ -1,0 +1,287 @@
+/// `fastdir snapshot` (scan and save a timestamped snapshot, then apply
+/// retention) and `fastdir history` (a folder's size across snapshots).
+///
+/// The snapshot files themselves are written by `fastdir_core.history`, so
+/// the GUI and the command line share one layout.
+
+use std.path.Path
+
+use fastdir_core
+use fastdir_core.export.ExportOptions
+use fastdir_core.history
+use fastdir_core.history.{GrowthPoint, Retention}
+use fastdir_locale.{io_text}
+use fastdir_settings
+use fastdir_settings.SnapshotSettings
+
+use args.{ConfigSource, Format, HistoryCommand, OutputArgs, SnapshotCommand}
+use cli
+use jval.JsonVal
+use schema.{SCHEMA_VERSION, csv_field, iso_time}
+
+const SNAPSHOT_SCHEMA: str = "fastdir.snapshot"
+const HISTORY_SCHEMA: str = "fastdir.history"
+
+/// The `[snapshots]` section named by `--config`, or `None` without it.
+priv fn snapshot_settings(config: &Option<ConfigSource>): Result<Option<SnapshotSettings>, cli.CliError> {
+    let source = match *config {
+        Option.Some(s) => s.clone(),
+        Option.None => return Result.Ok(Option.None),
+    }
+    let p_owned: Option<String> = match source {
+        ConfigSource.Default => Option.None,
+        ConfigSource.File(p) => Option.Some(p.as_str().to_string()),
+    }
+    let res = match p_owned {
+        Option.Some(p) => fastdir_settings.load_snapshot_settings(Option.Some(p.as_str())),
+        Option.None => fastdir_settings.load_snapshot_settings(Option.None),
+    }
+    match res {
+        Result.Ok(s) => Result.Ok(Option.Some(s)),
+        Result.Err(e) => Result.Err(cli.CliError.new(cli.EXIT_USAGE, e)),
+    }
+}
+
+/// `--dir`, else the configured folder, else the default one.
+priv fn snapshot_dir(
+    flag: &Option<Path>,
+    settings: &Option<SnapshotSettings>,
+): Result<Path, cli.CliError> {
+    if let Option.Some(d) = *flag {
+        return Result.Ok(d.clone())
+    }
+    if let Option.Some(s) = *settings {
+        if let Option.Some(d) = s.effective_dir() {
+            return Result.Ok(Path.new(d))
+        }
+    }
+    if let Option.Some(d) = fastdir_settings.default_snapshot_dir() {
+        return Result.Ok(Path.new(d))
+    }
+    Result.Err(
+        cli.CliError.new(
+            cli.EXIT_USAGE,
+            "cannot locate the default snapshot folder; pass --dir",
+        ),
+    )
+}
+
+fn run_snapshot_command(c: &SnapshotCommand): Result<(), cli.CliError> {
+    let settings = snapshot_settings(&c.scan.config)?
+    let dir = snapshot_dir(&c.dir, &settings)?
+    // Flags win over the config; without either nothing is pruned.
+    let zero: u32 = 0
+    let (cfg_keep, cfg_max_age): (u32, u32) = match settings {
+        Option.Some(s) => (s.keep_count, s.max_age_days),
+        Option.None => (zero, zero),
+    }
+    let keep: u32 = match c.keep {
+        Option.Some(k) => k,
+        Option.None => cfg_keep,
+    }
+    let max_age: u32 = match c.max_age_days {
+        Option.Some(a) => a,
+        Option.None => cfg_max_age,
+    }
+    let retention = Retention.from_limits(keep, max_age)
+
+    let scanned_at = history.now_unix()
+    let scanned = cli.scan_with_progress(&c.scan)?
+    let options = ExportOptions {
+        max_depth: c.max_depth,
+        include_files: c.include_files,
+    }
+    let file = match history.save(&scanned.tree, scanned_at, &dir, &options) {
+        Result.Ok(f) => f,
+        Result.Err(e) => {
+            return Result.Err(
+                cli.CliError.new(
+                    cli.EXIT_ERROR,
+                    "cannot save the snapshot in {dir.as_str()}: {e}",
+                ),
+            )
+        }
+    }
+    let pruned = match history.prune(&dir, &scanned.meta.root, &retention, history.now_unix()) {
+        Result.Ok(p) => p,
+        Result.Err(e) => {
+            return Result.Err(
+                cli.CliError.new(
+                    cli.EXIT_ERROR,
+                    "cannot apply retention: {e}",
+                ),
+            )
+        }
+    }
+    let count: usize = match history.list(&dir, &scanned.meta.root) {
+        Result.Ok(l) => l.len(),
+        Result.Err(_) => 0,
+    }
+    if !c.scan.quiet {
+        let mut line = "Saved snapshot {file.as_str()}"
+        if !pruned.is_empty() {
+            line.push_str("; removed {pruned.len()} old snapshot(s)")
+        }
+        eprintln(line)
+    }
+    let root = scanned.tree.root()
+    let mut pruned_arr = JsonVal.arr()
+    for p in pruned.iter() {
+        pruned_arr.push(JsonVal.str_val(p.as_str()))
+    }
+    let mut doc = JsonVal.obj()
+    doc.set("schema", JsonVal.str_val(SNAPSHOT_SCHEMA))
+    doc.set("version", JsonVal.uint(SCHEMA_VERSION as u64))
+    doc.set("fastdir_version", JsonVal.str_val(fastdir_core.version()))
+    doc.set("root", JsonVal.str_val(scanned.meta.root.as_str()))
+    doc.set("scanned_at", JsonVal.opt_str(iso_time(scanned_at)))
+    doc.set("elapsed_ms", JsonVal.uint(scanned.meta.elapsed_ms))
+    doc.set("errors", JsonVal.uint(scanned.meta.errors))
+    doc.set("file", JsonVal.str_val(file.as_str()))
+    doc.set("snapshots_dir", JsonVal.str_val(dir.as_str()))
+    doc.set("size", JsonVal.uint(root.size))
+    doc.set("disk_size", JsonVal.uint(root.disk_size))
+    doc.set("files", JsonVal.uint(root.files as u64))
+    doc.set("folders", JsonVal.uint(root.dirs as u64))
+    doc.set("snapshots", JsonVal.uint(count as u64))
+    doc.set("pruned", pruned_arr)
+
+    let out = OutputArgs {
+        format: Format.Json,
+        output: Option.None,
+        pretty: c.pretty,
+    }
+    cli.write_json_val(&out, &doc)
+}
+
+/// The change since the previous point that has a size.
+priv fn deltas(points: [GrowthPoint]): List<Option<i64>> {
+    let mut out = List<Option<i64>>.with_capacity(points.len())
+    let mut last: Option<u64> = Option.None
+    for p in points {
+        match p.size {
+            Option.Some(s) => {
+                let d: Option<i64> = match last {
+                    Option.Some(prev) => Option.Some((s.size as i64) - (prev as i64)),
+                    Option.None => Option.None,
+                }
+                last = Option.Some(s.size)
+                out.push(d)
+            }
+            Option.None => out.push(Option.None),
+        }
+    }
+    out
+}
+
+/// The `fastdir.history` document.
+fn history_doc(p: &Path, dir: &Path, points: [GrowthPoint]): JsonVal {
+    let ds = deltas(points)
+    let mut entries = JsonVal.arr()
+    let mut first_sized: Option<u64> = Option.None
+    let mut last_sized: Option<u64> = Option.None
+    let mut sized_count: usize = 0
+
+    for i in 0..points.len() {
+        let pt = &points[i]
+        let mut entry = JsonVal.obj()
+        entry.set("scanned_at", JsonVal.opt_str(iso_time(pt.snapshot.scanned_at)))
+        entry.set("file", JsonVal.str_val(pt.snapshot.path.as_str()))
+        entry.set("root", JsonVal.str_val(pt.snapshot.root.as_str()))
+        match pt.size {
+            Option.Some(s) => {
+                entry.set("found", JsonVal.bool_val(true))
+                entry.set("size", JsonVal.uint(s.size))
+                entry.set("disk_size", JsonVal.uint(s.disk_size))
+                entry.set("files", JsonVal.uint(s.files))
+                entry.set("folders", JsonVal.uint(s.dirs))
+                if first_sized.is_none() {
+                    first_sized = Option.Some(s.size)
+                }
+                last_sized = Option.Some(s.size)
+                sized_count += 1
+            }
+            Option.None => {
+                entry.set("found", JsonVal.bool_val(false))
+                entry.set("size", JsonVal.null())
+                entry.set("disk_size", JsonVal.null())
+                entry.set("files", JsonVal.null())
+                entry.set("folders", JsonVal.null())
+            }
+        }
+        entry.set("delta", JsonVal.opt_i64(ds[i]))
+        entries.push(entry)
+    }
+
+    let change: Option<i64> = if sized_count > 1 {
+        match (first_sized, last_sized) {
+            (Option.Some(f), Option.Some(l)) => Option.Some((l as i64) - (f as i64)),
+            _ => Option.None,
+        }
+    } else {
+        Option.None
+    }
+
+    let mut doc = JsonVal.obj()
+    doc.set("schema", JsonVal.str_val(HISTORY_SCHEMA))
+    doc.set("version", JsonVal.uint(SCHEMA_VERSION as u64))
+    doc.set("fastdir_version", JsonVal.str_val(fastdir_core.version()))
+    doc.set("path", JsonVal.str_val(p.as_str()))
+    doc.set("snapshots_dir", JsonVal.str_val(dir.as_str()))
+    doc.set("change", JsonVal.opt_i64(change))
+    doc.set("points", entries)
+    doc
+}
+
+priv fn history_csv(points: [GrowthPoint]): String {
+    let ds = deltas(points)
+    let mut out = String.from("scanned_at,size,disk_size,files,folders,delta,root,file\n")
+    for i in 0..points.len() {
+        let pt = &points[i]
+        let ts = iso_time(pt.snapshot.scanned_at) orelse String.new()
+        let (sz, dsz, fl, dr) = match pt.size {
+            Option.Some(s) => ("{s.size}", "{s.disk_size}", "{s.files}", "{s.dirs}"),
+            Option.None => (String.new(), String.new(), String.new(), String.new()),
+        }
+        let dstr = match ds[i] {
+            Option.Some(d) => "{d}",
+            Option.None => String.new(),
+        }
+        out.push_str("{ts},{sz},{dsz},{fl},{dr},{dstr},")
+        out.push_str(csv_field(pt.snapshot.root.as_str()))
+        out.push(',')
+        out.push_str(csv_field(pt.snapshot.path.as_str()))
+        out.push('\n')
+    }
+    out
+}
+
+fn run_history_command(c: &HistoryCommand): Result<(), cli.CliError> {
+    let settings = snapshot_settings(&c.config)?
+    let dir = snapshot_dir(&c.dir, &settings)?
+    // The folder may no longer exist; only make the path absolute.
+    let abs_path = cli.make_absolute(&c.path)?
+    let points = match history.growth(&dir, &abs_path) {
+        Result.Ok(pts) => pts,
+        Result.Err(e) => {
+            return Result.Err(
+                cli.CliError.new(
+                    cli.EXIT_ERROR,
+                    "cannot read snapshots in {dir.as_str()}: {e}",
+                ),
+            )
+        }
+    }
+    match c.out.format {
+        Format.Json => {
+            let doc = history_doc(&abs_path, &dir, points.as_slice())
+            cli.write_json_val(&c.out, &doc)
+        }
+        Format.Csv => {
+            let csv_text = history_csv(points.as_slice())
+            cli.write_text_output(&c.out, csv_text.as_str())
+        }
+        Format.Html => Result.Err(cli.html_not_supported()),
+        Format.Binary | Format.Ndjson => Result.Err(cli.format_unsupported(c.out.format)),
+    }
+}

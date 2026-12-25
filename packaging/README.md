@@ -9,7 +9,7 @@ artifacts without publishing anything).
 | `windows` | `FastDir-<v>-setup-x64.exe` (Inno Setup, [`installer/`](../installer)) and `FastDir-<v>-portable-x64.zip` |
 | `macos` | `FastDir-<v>-macos-arm64.dmg` and `.tar.gz` |
 | `linux` | `FastDir-<v>-linux-x64.tar.gz`, `FastDir-<v>-amd64.deb`, `FastDir-<v>-x86_64.rpm`, `FastDir-<v>-x86_64.AppImage` |
-| `linux-test` | installs the `.deb` on Debian 12 and Ubuntu 24.04, the `.rpm` on Fedora and the AppImage on Debian 12, then runs both binaries and scans `/` |
+| `linux-test` | installs the `.deb` on Debian 13 and Ubuntu 24.04, the `.rpm` on Fedora and the AppImage on Debian 13, then runs both binaries and scans `/` |
 | `nix` | builds the flake (`nix build .#fastdir`) |
 | `publish` | (tags only) one GitHub release with all files and a single `SHA256SUMS.txt` |
 | `aur` | (stable tags only) pushes [`aur/fastdir-bin/PKGBUILD`](aur/fastdir-bin/PKGBUILD) to the AUR |
@@ -17,6 +17,12 @@ artifacts without publishing anything).
 The in-app updater downloads `-setup-x64.exe`, `-portable-x64.zip` or
 `-x86_64.AppImage` and checks it against `SHA256SUMS.txt`, so keep those names
 and keep every file in the checksum list.
+
+Screen reader support comes from [AccessKit](https://github.com/AccessKit/accesskit-c),
+a library Radish loads at run time. [`accesskit.sh`](accesskit.sh) downloads the
+version Radish is written for and checks its SHA-256; every package puts it
+beside the program (Linux packages in `/usr/lib/fastdir`). Without the file
+FastDir runs, but screen readers see an empty window.
 
 ## Linux
 
@@ -33,6 +39,7 @@ Every package installs:
 ```text
 /usr/bin/fastdir                      GUI (also runs the CLI subcommands)
 /usr/bin/fastdir-cli                  headless CLI and MCP server
+/usr/lib/fastdir/libaccesskit-0.24.0.so
 /usr/share/applications/io.github.enekocm7.FastDir.desktop
 /usr/share/metainfo/io.github.enekocm7.FastDir.metainfo.xml
 /usr/share/icons/hicolor/{16..512}/apps/io.github.enekocm7.FastDir.png, scalable/…svg
@@ -44,8 +51,9 @@ To build the packages locally (Debian/Ubuntu host with `dpkg-dev`,
 [linuxdeploy](https://github.com/linuxdeploy/linuxdeploy) installed):
 
 ```sh
-cargo build --release --locked
-packaging/linux/package.sh 0.3.2 target/release dist   # SKIP_APPIMAGE=1 to skip the AppImage
+carrot build --release --locked
+packaging/accesskit.sh linux
+packaging/linux/package.sh 0.4.1 target/carrot/release/bin dist   # SKIP_APPIMAGE=1 to skip the AppImage
 ```
 
 ### Decisions
@@ -56,13 +64,15 @@ packaging/linux/package.sh 0.3.2 target/release dist   # SKIP_APPIMAGE=1 to skip
   `WM_CLASS`, and it is what Flathub will use. Do not change it: software
   centers and desktop shortcuts key off it.
 - **One package for both binaries.** FastDir does not link GTK or WebKit,
-  so the GUI's dependencies (fontconfig, xkbcommon, Wayland, the Vulkan
-  loader) are small enough that a separate `fastdir-cli` package is not worth
+  so the GUI's dependencies (fontconfig, FreeType, HarfBuzz, xkbcommon,
+  Wayland, X11) are small enough that a separate `fastdir-cli` package is not worth
   it yet.
 - **Dependencies** are worked out from the binaries at build time
   (`dpkg-shlibdeps` for the `.deb`, sonames from `objdump` for the `.rpm`),
-  plus the libraries GPUI opens with `dlopen` (Vulkan loader, Wayland,
-  xkbcommon), which those tools cannot see.
+  plus the libraries Radish opens with `dlopen` (Wayland, X11, xkbcommon and
+  the font libraries), which those tools cannot see.
+- **Oldest supported distro:** glibc 2.39 (Ubuntu 24.04, Debian 13). The
+  released Carrot compiler needs it, and so does what it links.
 - **Updates:** a deb/rpm/AUR/Nix/Flatpak/Snap/Homebrew install is owned by
   its package manager. The updater recognises it (`InstallKind::PackageManager`)
   and tells the user to update from there instead of replacing the binary. The

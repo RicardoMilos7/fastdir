@@ -1,0 +1,984 @@
+/// The map panel: a treemap or a sunburst drawn off the UI thread, with its breadcrumb, legends,
+/// hover label and keyboard navigation.
+
+use std.atomic
+use std.path
+use std.time
+
+use fastdir_core.categories.FileCategory
+use fastdir_core.diff.ScanDiff
+use fastdir_core.format
+use fastdir_core.model.{NO_OWNER, Node, NodePath, Tree}
+use fastdir_locale
+use fastdir_settings.{Settings, TreemapColorMode, TreemapLayout, TreemapPalette}
+use fastdir_treemap as treemap
+use fastdir_treemap.{AgeBucket, ColorMode, Direction, Palette, RenderOptions}
+use fastdir_treemap.sunburst
+use graphics
+use images.{ColorType, Image}
+use radish.{CursorIcon, DisplayList, Element, Input, Kind, Rect, Role}
+use radish.events.EventHandler
+
+use app.{FastDir, Msg, act}
+use colors.{fade, over, rgb}
+use icon.Icon
+use kit.{Painter, gap, leaf, peek}
+use lists.ListTab
+use paint.{At, MEDIUM, SEMIBOLD, TextStyle, Ui, line_px, snap}
+use select.{ClickMode, Press}
+use voice.spoken
+
+/// While a scan is running, redraw the preview at most this often.
+priv const PARTIAL_REFRESH_MS: u64 = 1000
+/// Bursts of resizes and setting changes become one render.
+priv const COALESCE_MS: u64 = 40
+
+/// Everything the rendered image depends on.
+struct MapKey : Copy, Clone, Eq, Debug {
+    generation: u64,
+    w: u32,
+    h: u32,
+    dark: bool,
+    highlight: Option<u16>,
+    highlight_category: Option<u8>,
+    highlight_owner: Option<u16>,
+    /// Bumped whenever the zoom root changes.
+    zoom: u64,
+    /// Bumped whenever the comparison changes.
+    change: u64,
+    show_free: bool,
+    show_unknown: bool,
+    use_disk: bool,
+    palette: Palette,
+    color_mode: ColorMode,
+    cushion: bool,
+    strength: u32,
+    borders: bool,
+    min_cell: u32,
+    layout: TreemapLayout,
+}
+
+struct MapPanel {
+    image: Option<Shared<Image>>,
+    key: Option<MapKey>,
+    pending: Option<MapKey>,
+    /// Number of the newest render, so an outdated one can give up.
+    ticket: Shared<atomic.AtomicU64>,
+    /// Bytes per age bucket for the current image.
+    age_totals: Option<[(AgeBucket, u64); 7]>,
+    change_gen: u64,
+    /// Folder the map is rooted at (empty is the scan root).
+    zoom: NodePath,
+    /// Path of `zoom`, used to find it again after the tree changes.
+    zoom_fs: Option<path.Path>,
+    zoom_gen: u64,
+    hover: Option<(NodePath, String)>,
+    /// Arrows move between cells and a focus ring is drawn.
+    focused: bool,
+    /// Size of the canvas as last painted, in logical pixels.
+    size: Shared<Mutex<(f64, f64)>>,
+    /// The tree is still being scanned, so renders are throttled.
+    partial: bool,
+    last_render: Option<time.Instant>,
+}
+
+MapPanel {
+    fn new(): MapPanel {
+        MapPanel {
+            image: Option.None,
+            key: Option.None,
+            pending: Option.None,
+            ticket: Shared.new(atomic.AtomicU64.new(0)),
+            age_totals: Option.None,
+            change_gen: 0,
+            zoom: NodePath.new(),
+            zoom_fs: Option.None,
+            zoom_gen: 0,
+            hover: Option.None,
+            focused: false,
+            size: Shared.new(Mutex<(f64, f64)>.new((0.0, 0.0))),
+            partial: false,
+            last_render: Option.None,
+        }
+    }
+}
+
+fn palette_of(p: TreemapPalette): Palette {
+    match p {
+        TreemapPalette.Default => Palette.Default,
+        TreemapPalette.ColorBlind => Palette.ColorBlind,
+        TreemapPalette.Mono => Palette.Mono,
+    }
+}
+
+priv fn color_mode_of(m: TreemapColorMode): ColorMode {
+    match m {
+        TreemapColorMode.Extension => ColorMode.Extension,
+        TreemapColorMode.Age => ColorMode.Age,
+        TreemapColorMode.Category => ColorMode.Category,
+        TreemapColorMode.Change => ColorMode.Change,
+    }
+}
+
+/// The rest of `at` below the folder `root`, if it is inside it.
+priv fn below(at: [u32], root: [u32]): Option<NodePath> {
+    if at.len() < root.len() {
+        return Option.None
+    }
+    let mut out = NodePath.new()
+    for i in 0..at.len() {
+        if i < root.len() {
+            if at[i] != root[i] {
+                return Option.None
+            }
+        } else {
+            out.push(at[i])
+        }
+    }
+    Option.Some(out)
+}
+
+priv fn age_key(bucket: AgeBucket): str {
+    match bucket {
+        AgeBucket.Week => "age.under_week",
+        AgeBucket.Month => "age.under_month",
+        AgeBucket.SixMonths => "age.under_6_months",
+        AgeBucket.Year => "age.under_year",
+        AgeBucket.ThreeYears => "age.under_3_years",
+        AgeBucket.Older => "age.older",
+        AgeBucket.Unknown => "age.unknown",
+    }
+}
+
+/// An unfilled box whose border lies inside it.
+priv fn stroke_box(f: &mut DisplayList, r: Rect, thick: f64, color: u32) {
+    if r.width <= 0.0 || r.height <= 0.0 {
+        return
+    }
+    let dpi = f.device_scale()
+    let r = snap(r, dpi)
+    let t = line_px(thick, dpi).min(r.width / 2.0).min(r.height / 2.0)
+    f.rect(r.x, r.y, r.width, t, 0.0, color)
+    f.rect(r.x, r.y + r.height - t, r.width, t, 0.0, color)
+    f.rect(r.x, r.y + t, t, r.height - 2.0 * t, 0.0, color)
+    f.rect(r.x + r.width - t, r.y + t, t, r.height - 2.0 * t, 0.0, color)
+}
+
+FastDir {
+    // ------------------------------------------------------------------
+    // State
+    // ------------------------------------------------------------------
+
+    /// The render options the settings and the highlighted rows ask for.
+    fn map_options(&self): RenderOptions {
+        let t = &self.settings.treemap
+        let mut o = RenderOptions.default()
+        o.highlight = self.selected_ext
+        o.highlight_category = self.selected_category.map(|c: FileCategory|: u8 { c.index() as u8 })
+        o.highlight_owner = self.selected_owner
+        o.root_owner = NO_OWNER
+        o.show_free = t.show_free_space
+        o.show_unknown = t.show_unknown
+        o.use_disk = t.disk_size
+        o.palette = palette_of(t.palette)
+        o.color_mode = color_mode_of(t.color_mode)
+        o.cushion = t.cushion
+        o.cushion_strength = t.cushion_strength.clamp(0.0, 2.0)
+        o.borders = t.borders
+        o.min_cell = t.min_cell.clamp(0.5, 16.0)
+        o
+    }
+
+    /// Canvas size in device pixels.
+    priv fn map_pixels(&self): (f64, f64) {
+        let (w, h) = self.map.size.get().lock(|s| *s)
+        ((w * self.ui.dpi).round(), (h * self.ui.dpi).round())
+    }
+
+    /// Show another tree, or none.
+    fn map_set_tree(&mut self) {
+        let m = &mut self.map
+        m.zoom = NodePath.new()
+        m.zoom_fs = Option.None
+        m.zoom_gen += 1
+        m.change_gen += 1
+        m.hover = Option.None
+        m.image = Option.None
+        m.key = Option.None
+        m.pending = Option.None
+        m.age_totals = Option.None
+    }
+
+    /// The comparison was set or cleared.
+    fn map_change_set(&mut self) {
+        self.map.change_gen += 1
+        self.map.age_totals = Option.None
+    }
+
+    /// The scan started to fill the tree in, or finished.
+    fn map_set_partial(&mut self, on: bool) {
+        if self.map.partial != on {
+            self.map.partial = on
+            if !on {
+                self.map.last_render = Option.None
+            }
+        }
+    }
+
+    /// The tree changed: drop the hover label and find the zoom folder again, falling back to its
+    /// closest surviving ancestor.
+    fn map_invalidate(&mut self) {
+        self.map.hover = Option.None
+        let tree = self.tree.clone() orelse return
+        let fs = self.map.zoom_fs.clone() orelse return
+        let (found, at) = tree.get().read(|t: &Tree| {
+                let mut probe = Option.Some(fs.clone())
+                while let Option.Some(p) = probe {
+                    if let Option.Some(ix) = t.find(&p) {
+                        let is_dir = match t.get(ix.as_slice()) {
+                            Option.Some(n) => n.is_dir(),
+                            Option.None => false,
+                        }
+                        if is_dir {
+                            return (ix, p)
+                        }
+                    }
+                    probe = p.parent()
+                }
+                (NodePath.new(), t.root_path.clone())
+            })
+        if found != self.map.zoom {
+            self.map.zoom = found
+            self.map.zoom_gen += 1
+            self.map.age_totals = Option.None
+        }
+        self.map.zoom_fs = Option.Some(at)
+    }
+
+    /// `old` was renamed or moved to `new`: follow the zoom folder, unless it left the scan.
+    fn map_path_moved(&mut self, old: str, new: str) {
+        let tree = self.tree.clone() orelse return
+        let target = path.Path.new(new)
+        let aim = &target
+        if !tree.get().read(|t: &Tree| t.find(aim).is_some()) {
+            return
+        }
+        let zoom = self.map.zoom_fs.clone() orelse return
+        let text = zoom.as_str()
+        if text == old {
+            self.map.zoom_fs = Option.Some(target.clone())
+        } else if text.starts_with(old) {
+            let rest = text[old.len()..text.len()]
+            if rest.starts_with("\\") || rest.starts_with("/") {
+                self.map.zoom_fs = Option.Some(target.join(rest[1..rest.len()]))
+            }
+        }
+    }
+
+    /// Root the map at a folder. Files zoom to their folder.
+    fn set_zoom(&mut self, at: NodePath) {
+        let tree = self.tree.clone() orelse return
+        let start = at
+        let (at, fs) = tree.get().read(|t: &Tree| {
+                let mut at = start
+                while !at.is_empty() {
+                    let is_dir = match t.get(at.as_slice()) {
+                        Option.Some(n) => n.is_dir(),
+                        Option.None => false,
+                    }
+                    if is_dir {
+                        break
+                    }
+                    let _ = at.pop()
+                }
+                let fs = t.fs_path(at.as_slice())
+                (at, fs)
+            })
+        if at == self.map.zoom {
+            return
+        }
+        self.map.zoom = at
+        self.map.zoom_fs = fs
+        self.map.zoom_gen += 1
+        self.map.hover = Option.None
+        self.map.age_totals = Option.None
+    }
+
+    /// Go up one folder.
+    fn map_zoom_out(&mut self) {
+        if !self.map.zoom.is_empty() {
+            let mut at = self.map.zoom.clone()
+            let _ = at.pop()
+            self.set_zoom(at)
+        }
+    }
+
+    /// The cell next to the selection, or the largest one when nothing in view is selected.
+    fn map_neighbor(&self, dir: Direction): Option<NodePath> {
+        let tree = self.tree.clone() orelse return Option.None
+        let (w, h) = self.map_pixels()
+        let opts = self.map_options()
+        let zoom = self.map.zoom.clone()
+        let from = match self.selection().last() {
+            Option.Some(sel) => below(sel.as_slice(), zoom.as_slice()) orelse NodePath.new(),
+            Option.None => NodePath.new(),
+        }
+        let sun = self.settings.treemap.layout == TreemapLayout.Sunburst
+        let rel = tree.get().read(|t: &Tree|: Option<NodePath> {
+                let root = t.get(zoom.as_slice()) orelse return Option.None
+                if sun {
+                    sunburst.neighbor(t, root, w, h, from.as_slice(), dir, &opts)
+                } else {
+                    treemap.neighbor(t, root, w, h, from.as_slice(), dir, &opts)
+                }
+            })
+        joined(&self.map.zoom, rel)
+    }
+
+    /// The cell under a point of the canvas.
+    priv fn map_hit(&self, x: f64, y: f64): Option<NodePath> {
+        let tree = self.tree.clone() orelse return Option.None
+        let (w, h) = self.map_pixels()
+        let (px, py) = (x * self.ui.dpi, y * self.ui.dpi)
+        let opts = self.map_options()
+        let zoom = self.map.zoom.clone()
+        let sun = self.settings.treemap.layout == TreemapLayout.Sunburst
+        let rel = tree.get().read(|t: &Tree|: Option<NodePath> {
+                let root = t.get(zoom.as_slice()) orelse return Option.None
+                if sun {
+                    sunburst.hit_test(t, root, w, h, px, py, &opts)
+                } else {
+                    treemap.hit_test(t, root, w, h, px, py, &opts)
+                }
+            })
+        joined(&self.map.zoom, rel)
+    }
+
+    // ------------------------------------------------------------------
+    // Rendering the image
+    // ------------------------------------------------------------------
+
+    /// Start a render when the image no longer matches the state.
+    fn map_settle(&mut self) {
+        let tree = self.tree.clone() orelse return
+        if !self.map_shown() {
+            return
+        }
+        let (w, h) = self.map_pixels()
+        if w < 4.0 || h < 4.0 {
+            return
+        }
+        let mut opts = self.map_options()
+        let layout = self.settings.treemap.layout
+        let key = MapKey {
+            generation: tree.get().read(|t: &Tree| t.generation),
+            w: w as u32,
+            h: h as u32,
+            dark: self.ui.c.dark,
+            highlight: opts.highlight,
+            highlight_category: opts.highlight_category,
+            highlight_owner: opts.highlight_owner,
+            zoom: self.map.zoom_gen,
+            change: self.map.change_gen,
+            show_free: opts.show_free,
+            show_unknown: opts.show_unknown,
+            use_disk: opts.use_disk,
+            palette: opts.palette,
+            color_mode: opts.color_mode,
+            cushion: opts.cushion,
+            strength: opts.cushion_strength.to_bits(),
+            borders: opts.borders,
+            min_cell: opts.min_cell.to_bits(),
+            layout,
+        }
+        if self.map.key == Option.Some(key) || self.map.pending == Option.Some(key) {
+            return
+        }
+        if let Option.Some(was) = self.map.key {
+            if was.layout != layout {
+                // The cell under the pointer is a different one in the other view.
+                self.map.hover = Option.None
+            }
+            if was.color_mode != opts.color_mode {
+                self.map.age_totals = Option.None
+            }
+        }
+        if self.map.partial {
+            if let Option.Some(at) = self.map.last_render {
+                if at.elapsed().as_millis() < PARTIAL_REFRESH_MS {
+                    return
+                }
+            }
+        }
+        self.map.pending = Option.Some(key)
+        self.map.last_render = Option.Some(time.Instant.now())
+        let first = self.map.image.is_none()
+        let zoom = self.map.zoom.clone()
+        let diff = self.compare_diff()
+        let ticket = self.fresh_id()
+        let newest = self.map.ticket.clone()
+        newest.get().store(ticket)
+        self.spawn(|| {
+            if !first {
+                time.sleep(time.Duration.from_millis(COALESCE_MS))
+                if newest.get().load() != ticket {
+                    return Msg.Noop
+                }
+            }
+            let ground: [u8; 3] = if key.dark { [24, 24, 27] } else { [235, 235, 235] }
+            let (pixels, totals) = tree.get().read(|t: &Tree| {
+                    let root = t.get(zoom.as_slice()) orelse t.root()
+                    opts.root_owner = t.owner_at(zoom.as_slice())
+                    let pixels = match peek(&diff) {
+                        Option.Some(d) => picture(t, root, &key, ground, &opts, Option.Some(d.get())),
+                        Option.None => picture(t, root, &key, ground, &opts, Option.None),
+                    }
+                    let totals: Option<[(AgeBucket, u64); 7]> = if opts.color_mode == ColorMode.Age {
+                        Option.Some(treemap.age_bucket_totals(t, root, opts.now, opts.use_disk))
+                    } else {
+                        Option.None
+                    }
+                    (pixels, totals)
+                })
+            let image = match Image.from_raw(key.w, key.h, ColorType.Rgba8, pixels) {
+                Result.Ok(i) => Shared.new(i),
+                Result.Err(_) => return Msg.Noop,
+            }
+            act(|app: &mut FastDir| {
+                if app.map.pending == Option.Some(key) {
+                    app.map.image = Option.Some(image.clone())
+                    app.map.key = Option.Some(key)
+                    app.map.pending = Option.None
+                    app.map.age_totals = totals
+                }
+            })
+        })
+    }
+
+    /// Whether the panel is on screen at all.
+    priv fn map_shown(&self): bool {
+        if !self.settings.treemap.show || self.is_home() {
+            return false
+        }
+        self.is_ready() || self.settings.scan.show_partial_results
+    }
+
+    // ------------------------------------------------------------------
+    // Pointer
+    // ------------------------------------------------------------------
+
+    /// A press selects the cell under it.
+    priv fn map_press(&mut self, x: f64, y: f64, mode: ClickMode) {
+        self.last_click = mode
+        let at = self.map_hit(x, y) orelse return
+        self.tab = ListTab.Tree
+        self.reveal_in_list(at, mode)
+        self.focus_main()
+        self.map.focused = true
+    }
+
+    priv fn map_open(&mut self, x: f64, y: f64) {
+        if self.last_click == ClickMode.Toggle {
+            return
+        }
+        let at = self.map_hit(x, y) orelse return
+        self.tab = ListTab.Tree
+        self.reveal_in_list(at, ClickMode.Plain)
+        self.open_selected()
+    }
+
+    priv fn map_hover(&mut self, x: f64, y: f64) {
+        let at =
+            self.map_hit(x, y)
+            orelse {
+                self.map.hover = Option.None
+                return
+            }
+        if let Option.Some((old, _)) = self.map.hover {
+            if old == at {
+                return
+            }
+        }
+        let label = self.map_label(at.as_slice())
+        self.map.hover = match label {
+            Option.Some(text) => Option.Some((at, text)),
+            Option.None => Option.None,
+        }
+    }
+
+    priv fn map_label(&self, at: [u32]): Option<String> {
+        let tree = self.tree.clone() orelse return Option.None
+        let (node, full) = tree.get().read(|t: &Tree| match (t.get(at), t.fs_path(at)) {
+                    (Option.Some(n), Option.Some(p)) => Option.Some((*n, p)),
+                    _ => Option.None,
+                }) orelse return Option.None
+        let size = if self.settings.treemap.disk_size { node.disk_size } else { node.size }
+        let link = if node.hard_link() {
+            self.tr("tree.hover_link")
+        } else if node.cloud() {
+            self.tr("tree.hover_cloud")
+        } else {
+            String.new()
+        }
+        let place = self.display_fs_path(full.as_str())
+        let size = self.bytes(size)
+        let mut label = self.tr_fmt("tree.hover", [("path", place), ("size", size), ("link", link)])
+        let age = format.date_with_in(node.modified(), true, self.settings.locale.language)
+        if !age.is_empty() {
+            label.push_str("  ·  ")
+            label.push_str(self.tr_fmt("tree.hover_age", [("age", age)]))
+        }
+        Option.Some(label)
+    }
+
+    // ------------------------------------------------------------------
+    // View
+    // ------------------------------------------------------------------
+
+    /// The whole panel in a box of a given size.
+    fn map_view(&self, width: f64, height: f64): Element<Msg> {
+        let ui = &self.ui
+        let mut parts = List<Element<Msg>>.new()
+        let mut top = 0.0
+        if self.tree.is_some() {
+            top = ui.s(26.0)
+            for el in self.breadcrumb(width, top).into_iter() {
+                parts.push(el)
+            }
+        }
+        let (legend, legend_h) = self.map_legend(width)
+        let room = (height - top - legend_h).max(0.0)
+        let mut body = Element<Msg>.new(Kind.Stack)
+        body.children = self.map_canvas(width, room)
+        parts.push(body.width(width).height(room).at(0.0, top))
+        if let Option.Some(el) = legend {
+            parts.push(el.at(0.0, top + room))
+        }
+        let mut panel = Element<Msg>.new(Kind.Stack)
+        panel.children = parts
+        let handler: Fn(Input, Rect): Option<Msg> = |input: Input, _r: Rect|: Option<Msg> {
+            match input {
+                Input.ContextMenu(x, y) => Option.Some(act(|app: &mut FastDir| app.open_item_menu(x, y))),
+                _ => Option.None,
+            }
+        }
+        panel.event_handler = Option.Some(EventHandler.Bounds(handler))
+        panel.width(width).height(height).key("treemap-panel")
+    }
+
+    /// The canvas and what floats on it.
+    priv fn map_canvas(&self, width: f64, height: f64): List<Element<Msg>> {
+        let ui = &self.ui
+        let c = &ui.c
+        let ground: u32 = if c.dark { 0x18181bff } else { 0xebebebff }
+        let mut parts = List<Element<Msg>>.new()
+        let sun = self.settings.treemap.layout == TreemapLayout.Sunburst
+        let (image, tree, zoom, selection) = (
+            self.map.image.clone(),
+            self.tree.clone(),
+            self.map.zoom.clone(),
+            self.selection(),
+        )
+        let (focused, accent, dark, opts) = (self.map.focused, c.primary, c.dark, self.map_options())
+        let (seen, paint_ui) = (self.map.size.clone(), (*ui).clone())
+        let paint: Painter = |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+            let changed = seen.get().lock(|s| {
+                    let was = *s
+                    *s = (r.width, r.height)
+                    (was.0 - r.width).abs() > 0.01 || (was.1 - r.height).abs() > 0.01
+                })
+            if changed {
+                // The next update asks for an image of this size.
+                paint_ui.animate(1)
+            }
+            f.rect(r.x, r.y, r.width, r.height, 0.0, ground)
+            if let Option.Some(img) = image.clone() {
+                f.image(img, r.x, r.y, r.width, r.height)
+            }
+            let tree = tree.clone() orelse return
+            f.save()
+            f.clip(r.x, r.y, r.width, r.height)
+            let list = &mut *f
+            let (base, picked, how) = (&zoom, &selection, &opts)
+            tree.get().read(|t: &Tree| {
+                    let f = list
+                    let root = t.get(base.as_slice()) orelse return
+                    let scale = f.device_scale()
+                    let (w, h) = ((r.width * scale).round(), (r.height * scale).round())
+                    let ink: u32 = if dark { 0xffffffff } else { 0x000000ff }
+                    for sel in picked.iter() {
+                        // Only things inside the zoomed folder are on screen.
+                        let rel = below(sel.as_slice(), base.as_slice()) orelse continue
+                        if sun {
+                            let seg = sunburst.segment_of(t, root, w, h, rel.as_slice(), how) orelse continue
+                            for ring in seg.outline().iter() {
+                                let mut line = graphics.Path.new()
+                                for i in 0..ring.len() {
+                                    let (x, y) = (r.x + ring[i].0 / scale, r.y + ring[i].1 / scale)
+                                    if i == 0 {
+                                        line.move_to(x, y)
+                                    } else {
+                                        line.line_to(x, y)
+                                    }
+                                }
+                                line.close()
+                                if focused {
+                                    // The keyboard focus ring lies behind.
+                                    f.stroke(&line, &graphics.Paint.solid(paint_of(accent)), 6.0)
+                                }
+                                f.stroke(&line, &graphics.Paint.solid(paint_of(ink)), 2.0)
+                            }
+                            continue
+                        }
+                        let cell = treemap.rect_of(t, root, w, h, rel.as_slice(), how) orelse continue
+                        let box = Rect.new(
+                            r.x + cell.x0 / scale,
+                            r.y + cell.y0 / scale,
+                            (cell.w() / scale).max(2.0),
+                            (cell.h() / scale).max(2.0),
+                        )
+                        if focused {
+                            stroke_box(
+                                f,
+                                Rect.new(box.x - 2.0, box.y - 2.0, box.width + 4.0, box.height + 4.0),
+                                3.0,
+                                accent,
+                            )
+                        }
+                        stroke_box(f, box, 2.0, ink)
+                        if box.width > 6.0 && box.height > 6.0 {
+                            let inner: u32 = if dark { 0x00000099 } else { 0xffffffcc }
+                            stroke_box(
+                                f,
+                                Rect.new(box.x + 2.0, box.y + 2.0, box.width - 4.0, box.height - 4.0),
+                                1.0,
+                                inner,
+                            )
+                        }
+                    }
+                })
+            f.restore()
+            if focused {
+                stroke_box(f, r, 2.0, accent)
+            }
+        }
+        let name = self.tr(if sun { "a11y.sunburst" } else { "a11y.treemap" })
+        let mut canvas = leaf(width, height, paint).at(0.0, 0.0).key("treemap").named(name)
+        let handler: Fn(Input, Rect): Option<Msg> = |input: Input, r: Rect|: Option<Msg> {
+            let (ox, oy) = (r.x, r.y)
+            if let Option.Some(press) = Press.from(&input) {
+                let mode = if press.toggle { ClickMode.Toggle } else { ClickMode.Plain }
+                return Option.Some(act(|app: &mut FastDir| app.map_press(press.x - ox, press.y - oy, mode)))
+            }
+            match input {
+                Input.DoubleClick(x, y) => Option.Some(act(|app: &mut FastDir| app.map_open(x - ox, y - oy))),
+                Input.ContextMenu(x, y) => Option.Some(act(|app: &mut FastDir| {
+                        app.map_press(x - ox, y - oy, ClickMode.Context)
+                        app.open_item_menu(x, y)
+                    })),
+                Input.Move(x, y) | Input.Drag(x, y) => {
+                    Option.Some(act(|app: &mut FastDir| app.map_hover(x - ox, y - oy)))
+                }
+                Input.Leave => Option.Some(act(|app: &mut FastDir| { app.map.hover = Option.None })),
+                _ => Option.None,
+            }
+        }
+        canvas.event_handler = Option.Some(EventHandler.Bounds(handler))
+        parts.push(canvas)
+
+        let note = if self.tree.is_none() {
+            "tree.empty"
+        } else if self.map.pending.is_some() && self.map.image.is_none() {
+            "tree.rendering"
+        } else {
+            ""
+        }
+        if !note.is_empty() {
+            let mut el = ui.centered(self.tr(note), ui.style(14.0, c.muted_fg, ground), width, height).at(0.0, 0.0)
+            el.skip_self_hit = true
+            parts.push(el)
+        }
+        if let Option.Some(el) = self.sunburst_centre(width, height, ground) {
+            parts.push(el)
+        }
+        if let Option.Some((_, label)) = self.map.hover {
+            parts.push(self.map_tag(label, width, height))
+        }
+        parts
+    }
+
+    /// Name and size of the zoomed folder inside the sunburst's middle disc.
+    priv fn sunburst_centre(&self, width: f64, height: f64, ground: u32): Option<Element<Msg>> {
+        if self.settings.treemap.layout != TreemapLayout.Sunburst {
+            return Option.None
+        }
+        let tree = self.tree.clone() orelse return Option.None
+        let ui = &self.ui
+        let dpi = ui.dpi
+        let zoom = self.map.zoom.clone()
+        let opts = self.map_options()
+        let (raw, top, size, hole) = tree.get().read(|t: &Tree|: Option<(String, bool, u64, f64)> {
+                    let root = t.get(zoom.as_slice()) orelse return Option.None
+                    let g =
+                        sunburst.geometry(t, root, (width * dpi).round(), (height * dpi).round(), &opts)
+                        orelse return Option.None
+                    let name = if zoom.is_empty() {
+                        t.root_path.file_name() orelse t.root_path.as_str().to_string()
+                    } else {
+                        t.name(root).to_string()
+                    }
+                    Option.Some(
+                        (name, zoom.is_empty(), if opts.use_disk { root.disk_size } else { root.size }, g.hole / dpi),
+                    )
+                }) orelse return Option.None
+        if hole < 26.0 {
+            return Option.None
+        }
+        let name = if top { raw } else { self.display_name(raw) }
+        let bold = ui.style(12.0, ui.c.foreground, ground, SEMIBOLD)
+        let small = ui.style(12.0, ui.c.muted_fg, ground)
+        let line = ui.line_height(bold.size)
+        let room = hole * 1.7
+        let size = self.bytes(size)
+        let paint_ui = (*ui).clone()
+        let mut el = leaf(room, 2.0 * line, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+            let _ = paint_ui.text(f, Rect.new(r.x, r.y, r.width, line), name, &bold, At.Center)
+            let _ = paint_ui.text(f, Rect.new(r.x, r.y + line, r.width, line), size, &small, At.Center)
+        }).at(ui.px((width - room) / 2.0), ui.px((height - 2.0 * line) / 2.0))
+        el.skip_self_hit = true
+        Option.Some(el)
+    }
+
+    /// The label at the bottom left that describes the cell under the pointer.
+    priv fn map_tag(&self, label: str, width: f64, height: f64): Element<Msg> {
+        let ui = self.ui.clone()
+        let c = ui.c
+        let (hair, pad, tight) = (ui.hair(), ui.s(8.0), ui.s(4.0))
+        let style = ui.style(12.0, c.popover_fg, c.popover)
+        let line = ui.line_height(style.size)
+        let most = width * 0.9
+        let lines = ui.wrap_lines(label, &style, most - 2.0 * (pad + hair))
+        let mut wide = 0.0
+        for l in lines.iter() {
+            wide = wide.max(ui.text_w(l, &style))
+        }
+        let (w, h) = (wide + 2.0 * (pad + hair), line * (lines.len() as f64) + 2.0 * (tight + hair))
+        let room = 8.0
+        let mut el = leaf(w + 2.0 * room, h + 2.0 * room, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+            let box = Rect.new(r.x + room, r.y + room, w, h)
+            let round = ui.s(6.0)
+            ui.shadow(f, box, round, 4.0, 3.0, -1.0, 0x0000001a)
+            ui.shadow(f, box, round, 2.0, 2.0, -2.0, 0x0000001a)
+            ui.fill(f, box, round, c.border)
+            ui.fill(
+                f,
+                Rect.new(box.x + hair, box.y + hair, box.width - 2.0 * hair, box.height - 2.0 * hair),
+                round - hair,
+                c.popover,
+            )
+            let mut y = box.y + hair + tight
+            for l in lines.iter() {
+                let _ = ui.text(f, Rect.new(box.x + hair + pad, y, wide + 1.0, line), l, &style)
+                y += line
+            }
+        }).at(self.ui.s(8.0) - room, height - self.ui.s(8.0) - h - room)
+        el.skip_self_hit = true
+        el
+    }
+
+    // ------------------------------------------------------------------
+    // Breadcrumb and legends
+    // ------------------------------------------------------------------
+
+    /// `C:\ > Users > me > AppData`, one clickable part per folder.
+    priv fn breadcrumb(&self, width: f64, height: f64): List<Element<Msg>> {
+        let ui = &self.ui
+        let c = ui.c
+        let mut parts = List<Element<Msg>>.new()
+        let back = (*ui).clone()
+        parts.push(
+            leaf(width, height, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                back.rule_below(f, r, back.c.border)
+            }).at(0.0, 0.0),
+        )
+        let mut names = List<(String, NodePath)>.new()
+        if let Option.Some(tree) = self.tree.clone() {
+            let zoom = self.map.zoom.clone()
+            names = tree.get().read(|t: &Tree| {
+                    let mut out = List<(String, NodePath)>.new()
+                    out.push((t.root_path.as_str().to_string(), NodePath.new()))
+                    let mut at = NodePath.new()
+                    for i in zoom.iter() {
+                        at.push(i)
+                        match t.get(at.as_slice()) {
+                            Option.Some(n) => out.push((t.name(n).to_string(), at.clone())),
+                            Option.None => break,
+                        }
+                    }
+                    out
+                })
+        }
+        let hint = self.tr(if self.map.zoom.is_empty() { "tree.zoom_tip" } else { "tree.zoom_hint" })
+        let quiet = ui.style(12.0, c.muted_fg, c.background)
+        let hint_w = ui.text_w(hint, &quiet)
+        let pad = ui.s(8.0)
+        let inner_h = height - ui.hair()
+        let right = width - pad - hint_w
+        let limit = right - pad
+        let line = ui.line_height(quiet.size)
+        let mut crumbs = List<Element<Msg>>.new()
+        let mut x = 0.0
+        let last = names.len().saturating_sub(1)
+        let mut ix: usize = 0
+        for (raw, at) in names.into_iter() {
+            let name = if ix == 0 { raw } else { self.display_name(raw) }
+            if ix > 0 {
+                crumbs.push(ui.glyph(Icon.ChevronRight, 12.0, c.muted_fg).at(x, ui.px((inner_h - ui.s(12.0)) / 2.0)))
+                x += ui.s(12.0) + ui.s(2.0)
+            }
+            let current = ix == last
+            let style = if current { ui.style(12.0, c.foreground, c.background, SEMIBOLD) } else { quiet }
+            let w = ui.text_w(name, &style) + 2.0 * ui.s(4.0)
+            let paint_ui = (*ui).clone()
+            let text = name.clone()
+            let mut el = leaf(w, line, |f: &mut DisplayList, r: Rect, hovered: bool, _p: bool, _o: bool| {
+                let mut ink = style
+                if hovered && !current {
+                    ink.bg = over(paint_ui.c.secondary_hover, paint_ui.c.background)
+                    ink.color = paint_ui.c.foreground
+                    paint_ui.fill(f, r, paint_ui.s(4.0), ink.bg)
+                }
+                let _ = paint_ui.text(f, Rect.new(r.x + paint_ui.s(4.0), r.y, r.width, r.height), text, &ink)
+            }).at(x, ui.px((inner_h - line) / 2.0)).key("crumb-{ix}").named(name)
+            el = spoken(el, if current { Role.Label } else { Role.Button }, acts: !current)
+            if !current {
+                el = el.cursor(CursorIcon.Pointer)
+                let handler: Fn(Input, Rect): Option<Msg> = |input: Input, _r: Rect|: Option<Msg> {
+                    if let Input.Activate = input {
+                        let to = at.clone()
+                        return Option.Some(act(|app: &mut FastDir| app.set_zoom(to.clone())))
+                    }
+                    Option.None
+                }
+                el.event_handler = Option.Some(EventHandler.Bounds(handler))
+            }
+            crumbs.push(el)
+            x += w + ui.s(2.0)
+            ix += 1
+        }
+        let mut strip = Element<Msg>.new(Kind.Stack)
+        strip.children = crumbs
+        strip.skip_self_hit = true
+        parts.push(strip.width((limit - pad).max(0.0)).height(inner_h).at(pad, 0.0))
+        parts.push(ui.line_box(hint, quiet, inner_h).at(right, 0.0))
+        parts
+    }
+
+    /// What the colours mean, when they mean something.
+    priv fn map_legend(&self, width: f64): (Option<Element<Msg>>, f64) {
+        let ui = &self.ui
+        let c = &ui.c
+        let mut items = List<(Option<u32>, String, i32)>.new()
+        let plain = paint.REGULAR
+        let mode = self.settings.treemap.color_mode
+        let mut wraps = true
+        if mode == TreemapColorMode.Age && self.map.age_totals.is_some() {
+            let palette = palette_of(self.settings.treemap.palette)
+            let totals = self.map.age_totals orelse return (Option.None, 0.0)
+            for (bucket, bytes) in totals.iter() {
+                if bucket == AgeBucket.Unknown && bytes == 0 {
+                    continue
+                }
+                let text = "{self.tr(age_key(bucket))}  {self.bytes(bytes)}"
+                items.push((Option.Some(rgb(treemap.age_bucket_color(bucket, palette))), text, plain))
+            }
+        } else if mode == TreemapColorMode.Change && self.compare.is_some() {
+            let diff = self.compare_diff() orelse return (Option.None, 0.0)
+            let net = diff.get().totals().net()
+            items.push((Option.Some(rgb(treemap.CHANGE_SHRANK_COLOR)), self.tr("change.legend_shrank"), plain))
+            items.push((Option.Some(rgb(treemap.CHANGE_NEUTRAL_COLOR)), self.tr("change.legend_same"), plain))
+            items.push((Option.Some(rgb(treemap.CHANGE_GREW_COLOR)), self.tr("change.legend_grew"), plain))
+            let delta = self.signed_bytes(net)
+            items.push((Option.None, self.tr_fmt("change.legend_net", [("delta", delta)]), MEDIUM))
+        } else {
+            let mut name = String.new()
+            if let Option.Some(rank) = self.selected_ext {
+                if let Option.Some(tree) = self.tree.clone() {
+                    name = tree.get().read(|t: &Tree| match t.exts.get(rank as usize) {
+                            Option.Some(e) => e.name.clone(),
+                            Option.None => String.new(),
+                        })
+                }
+            } else if let Option.Some(cat) = self.selected_category {
+                name = fastdir_locale.category_name(cat.id(), self.settings.locale.language).to_string()
+            }
+            if name.is_empty() {
+                return (Option.None, 0.0)
+            }
+            wraps = false
+            items.push((Option.None, self.tr_fmt("tree.highlight", [("name", name)]), plain))
+        }
+        let (pad, space, close, tight) = (ui.s(8.0), ui.s(12.0), ui.s(4.0), ui.s(4.0))
+        let line = ui.line_height(ui.s(12.0))
+        let dot = ui.px(9.0)
+        let top = ui.hair() + tight
+        // Lay the items out in lines.
+        let mut placed = List<(f64, f64, Option<u32>, String, TextStyle)>.new()
+        let (mut x, mut y) = (pad, top)
+        for (color, text, weight) in items.into_iter() {
+            let style = ui.style(12.0, c.muted_fg, c.background, weight)
+            let w = ui.text_w(text, &style) + if color.is_some() { dot + close } else { 0.0 }
+            if wraps && x > pad && x + w > width - pad {
+                x = pad
+                y += line + space
+            }
+            placed.push((x, y, color, text, style))
+            x += w + space
+        }
+        let height = y + line + tight
+        let paint_ui = (*ui).clone()
+        let el = leaf(width, height, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+            paint_ui.rule(f, r.x, r.y, r.width, paint_ui.c.border)
+            for item in placed.iter() {
+                let mut x = r.x + item.0
+                let y = r.y + item.1
+                if let Option.Some(color) = item.2 {
+                    paint_ui.fill(f, Rect.new(x, y + (line - dot) / 2.0, dot, dot), paint_ui.s(4.0), color)
+                    x += dot + close
+                }
+                let _ = paint_ui.text(f, Rect.new(x, y, r.x + r.width - x, line), item.3, &item.4)
+            }
+        })
+        (Option.Some(el), height)
+    }
+}
+
+/// A colour for path drawing.
+priv fn paint_of(color: u32): graphics.Rgba {
+    graphics.Rgba.new((color >> 24) as u8, ((color >> 16) & 255) as u8, ((color >> 8) & 255) as u8, (color & 255) as u8)
+}
+
+/// The pixels of the map in its current layout.
+priv fn picture(
+    t: &Tree,
+    root: &Node,
+    key: &MapKey,
+    ground: [u8; 3],
+    opts: &treemap.RenderOptions,
+    change: Option<&ScanDiff>,
+): List<u8> {
+    if key.layout == TreemapLayout.Sunburst {
+        sunburst.render(t, root, key.w, key.h, ground, opts, change)
+    } else {
+        treemap.render_with_change(t, root, key.w, key.h, ground, opts, change)
+    }
+}
+
+priv fn joined(zoom: &NodePath, rel: Option<NodePath>): Option<NodePath> {
+    let rest = rel orelse return Option.None
+    let mut out = (*zoom).clone()
+    for i in rest.into_iter() {
+        out.push(i)
+    }
+    Option.Some(out)
+}

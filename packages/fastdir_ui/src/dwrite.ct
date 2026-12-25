@@ -1,0 +1,675 @@
+/// Native DirectWrite text shaping and glyph rasterization.
+///
+/// Radish only draws system fonts through HarfBuzz and FreeType, which Windows does not ship,
+/// so its fallback is an embedded face. FastDir uses the Windows UI font (Segoe UI) like the
+/// rest of the desktop. This module lays out one line at a time with `IDWriteTextLayout`
+/// (kerning, bidi and font fallback included) and rasterizes single glyphs to coverage masks.
+/// Every function returns nothing on other platforms.
+
+priv use std.mem
+
+struct GUID : C, Copy {
+    a: u32,
+    b: u16,
+    c: u16,
+    d: [u8; 8],
+}
+
+priv struct GlyphRunC : C, Copy {
+    face: CPtr<CVoid>,
+    em: f32,
+    count: u32,
+    ids: CPtr<u16>,
+    advances: CPtr<f32>,
+    offsets: CPtr<f32>,
+    sideways: i32,
+    bidi: u32,
+}
+
+priv struct MatrixC : C, Copy {
+    m11: f32,
+    m12: f32,
+    m21: f32,
+    m22: f32,
+    dx: f32,
+    dy: f32,
+}
+
+priv struct RectC : C, Copy {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+priv struct LineMetricsC : C, Copy {
+    length: u32,
+    trailing: u32,
+    newline: u32,
+    height: f32,
+    baseline: f32,
+    trimmed: i32,
+}
+
+/// One positioned glyph in logical pixels, relative to the line origin on the baseline.
+struct PlacedGlyph : C, Copy, Clone {
+    face: usize,
+    id: u32,
+    size: f32,
+    x: f32,
+    y: f32,
+    advance: f32,
+}
+
+priv struct SinkC : C, Copy {
+    glyphs: CPtr<PlacedGlyph>,
+    capacity: usize,
+    count: usize,
+    width: f32,
+}
+
+/// A shaped line: glyphs in visual order, the advance width and the line box.
+struct LineShape : Clone {
+    glyphs: List<PlacedGlyph>,
+    width: f64,
+    ascent: f64,
+    descent: f64,
+}
+
+/// An 8-bit coverage mask positioned relative to the glyph origin in device pixels.
+struct GlyphMask {
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    coverage: List<u8>,
+}
+
+c {
+    fn LoadLibraryW(name: CPtr<u16>): CPtr<u8>
+    fn GetProcAddress(module: CPtr<u8>, name: CPtr<CChar>): CPtr<CVoid>
+    fn GetUserDefaultLocaleName(name: CPtr<u16>, count: i32): i32
+    fn SystemParametersInfoW(action: u32, size: u32, data: CPtr<CVoid>, flags: u32): i32
+}
+
+priv const FACTORY_CREATE_PARAMS: usize = 10
+priv const FACTORY_CREATE_FORMAT: usize = 15
+priv const FACTORY_CREATE_LAYOUT: usize = 18
+priv const FACTORY2_CREATE_ANALYSIS: usize = 30
+priv const LAYOUT_DRAW: usize = 58
+priv const LAYOUT_LINE_METRICS: usize = 59
+priv const FACE_RENDERING_MODE: usize = 15
+priv const NATURAL_SYMMETRIC: i32 = 5
+priv const OUTLINE: i32 = 6
+priv const SPI_GETNONCLIENTMETRICS: u32 = 0x29
+
+unsafe fn slot(obj: usize, index: usize): CPtr<CVoid> {
+    let table = *(obj as CPtr<CPtr<CPtr<CVoid>>>)
+    *(table + index)
+}
+
+unsafe fn release(obj: usize) {
+    if obj != 0 {
+        let f = slot(obj, 2) as c fn(CPtr<CVoid>): u32
+        let _ = f(obj as CPtr<CVoid>)
+    }
+}
+
+priv unsafe fn retain(obj: usize) {
+    let f = slot(obj, 1) as c fn(CPtr<CVoid>): u32
+    let _ = f(obj as CPtr<CVoid>)
+}
+
+fn filled<T: Copy>(count: usize, value: T): List<T> {
+    let mut out = List<T>.with_capacity(count)
+    for _ in 0..count {
+        out.push(value)
+    }
+    out
+}
+
+/// UTF-16 text with a trailing zero.
+fn wide(text: str): List<u16> {
+    let mut out = List<u16>.with_capacity(text.len() + 1)
+    for ch in text.chars() {
+        let code = ch as u32
+        if code >= 0x10000 {
+            let rest = code - 0x10000
+            out.push((0xD800 + (rest >> 10)) as u16)
+            out.push((0xDC00 + (rest & 0x3ff)) as u16)
+        } else {
+            out.push(code as u16)
+        }
+    }
+    out.push(0)
+    out
+}
+
+// Newer renderer interfaces have more callbacks than this table, so answer only for the three
+// interfaces it implements: IUnknown, IDWritePixelSnapping and IDWriteTextRenderer.
+priv c fn sink_query(this: CPtr<CVoid>, id: CPtr<GUID>, out: CPtr<CPtr<CVoid>>): i32 {
+    unsafe {
+        let head = (*id).a
+        if head != 0 && head != 0xeaf3a2da && head != 0xef8a8135 {
+            *out = CPtr.null()
+            return -2147467262
+        }
+        *out = this
+        0
+    }
+}
+
+priv c fn sink_ref(_this: CPtr<CVoid>): u32 {
+    1
+}
+
+priv c fn sink_snapping(_this: CPtr<CVoid>, _ctx: CPtr<CVoid>, off: CPtr<i32>): i32 {
+    unsafe {
+        *off = 1
+        0
+    }
+}
+
+priv c fn sink_transform(_this: CPtr<CVoid>, _ctx: CPtr<CVoid>, out: CPtr<MatrixC>): i32 {
+    unsafe {
+        *out = MatrixC { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, dx: 0.0, dy: 0.0 }
+        0
+    }
+}
+
+priv c fn sink_dip(_this: CPtr<CVoid>, _ctx: CPtr<CVoid>, out: CPtr<f32>): i32 {
+    unsafe {
+        *out = 1.0
+        0
+    }
+}
+
+priv c fn sink_run(
+    _this: CPtr<CVoid>,
+    ctx: CPtr<CVoid>,
+    x: f32,
+    y: f32,
+    _mode: i32,
+    run: CPtr<GlyphRunC>,
+    _description: CPtr<CVoid>,
+    _effect: CPtr<CVoid>,
+): i32 {
+    unsafe {
+        let sink = ctx as CPtr<SinkC>
+        let rtl = ((*run).bidi & 1) == 1
+        let mut pen = x
+        let count = (*run).count as usize
+        let mut i: usize = 0
+        while i < count && (*sink).count < (*sink).capacity {
+            let advance = if (*run).advances.is_null() { 0.0 as f32 } else { *((*run).advances + i) }
+            let mut dx: f32 = 0.0
+            let mut dy: f32 = 0.0
+            if !(*run).offsets.is_null() {
+                dx = *((*run).offsets + i * 2)
+                dy = *((*run).offsets + (i * 2 + 1))
+            }
+            if rtl {
+                pen -= advance
+            }
+            let at = if rtl { pen - dx } else { pen + dx }
+            *((*sink).glyphs + (*sink).count) = PlacedGlyph {
+                face: (*run).face as usize,
+                id: *((*run).ids + i) as u32,
+                size: (*run).em,
+                x: at,
+                y: y - dy,
+                advance: advance,
+            }
+            (*sink).count += 1
+            if !rtl {
+                pen += advance
+            }
+            let right = if rtl { x } else { pen }
+            if right > (*sink).width {
+                (*sink).width = right
+            }
+            i += 1
+        }
+        0
+    }
+}
+
+priv c fn sink_line(
+    _this: CPtr<CVoid>,
+    _ctx: CPtr<CVoid>,
+    _x: f32,
+    _y: f32,
+    _line: CPtr<CVoid>,
+    _effect: CPtr<CVoid>,
+): i32 {
+    0
+}
+
+priv c fn sink_object(
+    _this: CPtr<CVoid>,
+    _ctx: CPtr<CVoid>,
+    _x: f32,
+    _y: f32,
+    _object: CPtr<CVoid>,
+    _sideways: i32,
+    _rtl: i32,
+    _effect: CPtr<CVoid>,
+): i32 {
+    0
+}
+
+/// Owns the DirectWrite factory, its text formats and one reference to every used font face.
+// DWRITE_FONT_FEATURE: an OpenType tag (little-endian) and its value.
+priv struct FeatureC : C, Copy {
+    tag: u32,
+    value: u32,
+}
+
+// DWRITE_TEXT_RANGE
+priv struct RangeC : C, Copy {
+    start: u32,
+    length: u32,
+}
+
+priv const FEATURE_LIGA: u32 = 0x6167696c
+priv const FEATURE_CLIG: u32 = 0x67696c63
+priv const FEATURE_CALT: u32 = 0x746c6163
+priv const FACTORY_CREATE_TYPOGRAPHY: usize = 16
+priv const LAYOUT_SET_TYPOGRAPHY: usize = 40
+
+struct DirectWrite {
+    priv factory: usize,
+    priv params: usize,
+    // Turns kerning off, as the original does: its own feature list replaces the defaults.
+    priv features: usize,
+    priv formats: Map<u64, usize>,
+    priv faces: List<usize>,
+    priv family: List<u16>,
+    priv locale: List<u16>,
+    // The renderer object is a pointer to a table of callbacks. Both lists stay unchanged,
+    // so their buffers do not move while DirectWrite calls back.
+    priv table: List<usize>,
+    priv object: List<usize>,
+}
+
+DirectWrite : Drop {
+    fn drop(&mut self) {
+        unsafe {
+            for (_, format) in self.formats.iter() {
+                release(*format)
+            }
+            for face in self.faces.iter() {
+                release(face)
+            }
+            release(self.features)
+            release(self.params)
+            release(self.factory)
+        }
+    }
+}
+
+DirectWrite {
+    /// Open the shared factory with the desktop's message font, or `None` when DirectWrite
+    /// (Windows 8.1 or later) is unavailable.
+    fn open(): Option<DirectWrite> {
+        if target.os != target.Os.Windows {
+            return Option.None
+        }
+        unsafe {
+            let name = wide("dwrite.dll")
+            let module = LoadLibraryW((&name[0]) as CPtr<u16>)
+            if module.is_null() {
+                return Option.None
+            }
+            let symbol = std.cstring.CString.from("DWriteCreateFactory")
+            let entry = GetProcAddress(module, symbol.as_ptr())
+            if entry.is_null() {
+                return Option.None
+            }
+            let create = entry as c fn(i32, CPtr<GUID>, CPtr<usize>): i32
+            // IDWriteFactory2
+            let id = GUID {
+                a: 0x0439fc60,
+                b: 0xca44,
+                c: 0x4994,
+                d: [0x8d, 0xee, 0x3a, 0x9a, 0xf7, 0xb7, 0x32, 0xec],
+            }
+            let mut factory: usize = 0
+            if create(0, (&id) as CPtr<GUID>, (&mut factory) as CPtr<usize>) < 0 || factory == 0 {
+                return Option.None
+            }
+            let make_params = slot(factory, FACTORY_CREATE_PARAMS) as c fn(CPtr<CVoid>, CPtr<usize>): i32
+            let mut params: usize = 0
+            let _ = make_params(factory as CPtr<CVoid>, (&mut params) as CPtr<usize>)
+
+            let make_features = slot(factory, FACTORY_CREATE_TYPOGRAPHY) as c fn(CPtr<CVoid>, CPtr<usize>): i32
+            let mut features: usize = 0
+            let _ = make_features(factory as CPtr<CVoid>, (&mut features) as CPtr<usize>)
+            if features != 0 {
+                let add = slot(features, 3) as c fn(CPtr<CVoid>, FeatureC): i32
+                for tag in [FEATURE_LIGA, FEATURE_CLIG, FEATURE_CALT] {
+                    let _ = add(features as CPtr<CVoid>, FeatureC { tag, value: 1 })
+                }
+            }
+
+            let mut locale = filled<u16>(85, 0)
+            if GetUserDefaultLocaleName((&mut locale[0]) as CPtr<u16>, 85) == 0 {
+                locale = wide("en-us")
+            }
+            let table: List<usize> = List.from([
+                sink_query as CPtr<CVoid> as usize,
+                sink_ref as CPtr<CVoid> as usize,
+                sink_ref as CPtr<CVoid> as usize,
+                sink_snapping as CPtr<CVoid> as usize,
+                sink_transform as CPtr<CVoid> as usize,
+                sink_dip as CPtr<CVoid> as usize,
+                sink_run as CPtr<CVoid> as usize,
+                sink_line as CPtr<CVoid> as usize,
+                sink_line as CPtr<CVoid> as usize,
+                sink_object as CPtr<CVoid> as usize,
+            ])
+            let object: List<usize> = List.from([(&table[0]) as CPtr<usize> as usize])
+            Option.Some(DirectWrite {
+                factory,
+                params,
+                features,
+                formats: Map<u64, usize>.new(),
+                faces: List<usize>.new(),
+                family: message_font(),
+                locale,
+                table,
+                object,
+            })
+        }
+    }
+
+    /// The contrast and gamma that Windows asks text renderers to apply, and the contrast for
+    /// shapes without subpixel colors.
+    fn contrast_and_gamma(&self): (f64, f64, f64) {
+        if self.params == 0 {
+            return (0.5, 1.8, 1.0)
+        }
+        unsafe {
+            let gamma = slot(self.params, 3) as c fn(CPtr<CVoid>): f32
+            let contrast = slot(self.params, 4) as c fn(CPtr<CVoid>): f32
+            let this = self.params as CPtr<CVoid>
+            // Every Windows since 8 hands out at least `IDWriteRenderingParams1`.
+            let gray = slot(self.params, 8) as c fn(CPtr<CVoid>): f32
+            (contrast(this) as f64, gamma(this) as f64, gray(this) as f64)
+        }
+    }
+
+    priv fn format(&mut self, size: f64, weight: i32): usize {
+        let key = ((size * 64.0).round() as u64) << 16 | (weight as u64)
+        if let Option.Some(found) = self.formats.get(&key) {
+            return *found
+        }
+        let mut out: usize = 0
+        unsafe {
+            let make = slot(self.factory, FACTORY_CREATE_FORMAT) as c fn(
+                CPtr<CVoid>,
+                CPtr<u16>,
+                CPtr<CVoid>,
+                i32,
+                i32,
+                i32,
+                f32,
+                CPtr<u16>,
+                CPtr<usize>,
+            ): i32
+            let _ = make(
+                self.factory as CPtr<CVoid>,
+                (&self.family[0]) as CPtr<u16>,
+                CPtr.null(),
+                weight,
+                0,
+                5,
+                size as f32,
+                (&self.locale[0]) as CPtr<u16>,
+                (&mut out) as CPtr<usize>,
+            )
+        }
+        if out != 0 {
+            let _ = self.formats.insert(key, out)
+        }
+        out
+    }
+
+    /// Shape one line at a logical size (pixels at 96 DPI) and CSS weight.
+    fn shape(&mut self, text: str, size: f64, weight: i32): Option<LineShape> {
+        let format = self.format(size, weight)
+        if format == 0 {
+            return Option.None
+        }
+        let chars = wide(text)
+        let length = chars.len() - 1
+        let blank = PlacedGlyph { face: 0, id: 0, size: 0.0, x: 0.0, y: 0.0, advance: 0.0 }
+        let mut glyphs = filled<PlacedGlyph>(length * 3 + 16, blank)
+        let mut sink = SinkC {
+            glyphs: unsafe { (&mut glyphs[0]) as CPtr<PlacedGlyph> },
+            capacity: glyphs.len(),
+            count: 0,
+            width: 0.0,
+        }
+        let mut lines: [LineMetricsC; 4] = [
+            LineMetricsC { length: 0, trailing: 0, newline: 0, height: 0.0, baseline: 0.0, trimmed: 0 };
+            4
+        ]
+        unsafe {
+            let make = slot(self.factory, FACTORY_CREATE_LAYOUT) as c fn(
+                CPtr<CVoid>,
+                CPtr<u16>,
+                u32,
+                CPtr<CVoid>,
+                f32,
+                f32,
+                CPtr<usize>,
+            ): i32
+            let mut layout: usize = 0
+            let made = make(
+                self.factory as CPtr<CVoid>,
+                (&chars[0]) as CPtr<u16>,
+                length as u32,
+                format as CPtr<CVoid>,
+                1.0e7,
+                1.0e7,
+                (&mut layout) as CPtr<usize>,
+            )
+            if made < 0 || layout == 0 {
+                return Option.None
+            }
+            if self.features != 0 {
+                let style = slot(layout, LAYOUT_SET_TYPOGRAPHY) as c fn(CPtr<CVoid>, CPtr<CVoid>, RangeC): i32
+                let range = RangeC { start: 0, length: length as u32 }
+                let _ = style(layout as CPtr<CVoid>, self.features as CPtr<CVoid>, range)
+            }
+            let measure = slot(layout, LAYOUT_LINE_METRICS) as c fn(
+                CPtr<CVoid>,
+                CPtr<LineMetricsC>,
+                u32,
+                CPtr<u32>,
+            ): i32
+            let mut count: u32 = 0
+            let _ = measure(
+                layout as CPtr<CVoid>,
+                (&mut lines[0]) as CPtr<LineMetricsC>,
+                4,
+                (&mut count) as CPtr<u32>,
+            )
+            let draw = slot(layout, LAYOUT_DRAW) as c fn(CPtr<CVoid>, CPtr<CVoid>, CPtr<CVoid>, f32, f32): i32
+            let _ = draw(
+                layout as CPtr<CVoid>,
+                (&mut sink) as CPtr<SinkC> as CPtr<CVoid>,
+                (&self.object[0]) as CPtr<usize> as CPtr<CVoid>,
+                0.0,
+                0.0,
+            )
+            release(layout)
+        }
+        glyphs.truncate(sink.count)
+        // The first line's baseline is relative to the layout top; make glyphs baseline-relative.
+        let baseline = lines[0].baseline
+        let total: usize = glyphs.len()
+        let mut i: usize = 0
+        while i < total {
+            glyphs[i].y -= baseline
+            let face = glyphs[i].face
+            if !self.faces.contains(&face) {
+                unsafe { retain(face) }
+                self.faces.push(face)
+            }
+            i += 1
+        }
+        Option.Some(LineShape {
+            glyphs,
+            width: sink.width as f64,
+            ascent: baseline as f64,
+            descent: (lines[0].height - baseline) as f64,
+        })
+    }
+
+    /// Rasterize one glyph for ClearType at a device scale: three coverage bytes (red, green, blue)
+    /// per pixel. `phase` is the horizontal origin in quarter pixels.
+    fn rasterize(&self, face: usize, id: u32, size: f64, scale: f64, phase: u32): Option<GlyphMask> {
+        unsafe {
+            let ids: [u16; 1] = [id as u16]
+            let advances: [f32; 1] = [0.0]
+            let offsets: [f32; 2] = [0.0, 0.0]
+            let run = GlyphRunC {
+                face: face as CPtr<CVoid>,
+                em: size as f32,
+                count: 1,
+                ids: (&ids[0]) as CPtr<u16>,
+                advances: (&advances[0]) as CPtr<f32>,
+                offsets: (&offsets[0]) as CPtr<f32>,
+                sideways: 0,
+                bidi: 0,
+            }
+            let matrix = MatrixC { m11: scale as f32, m12: 0.0, m21: 0.0, m22: scale as f32, dx: 0.0, dy: 0.0 }
+            let recommend = slot(face, FACE_RENDERING_MODE) as c fn(
+                CPtr<CVoid>,
+                f32,
+                f32,
+                i32,
+                CPtr<CVoid>,
+                CPtr<i32>,
+            ): i32
+            let mut mode = NATURAL_SYMMETRIC
+            let _ = recommend(
+                face as CPtr<CVoid>,
+                size as f32,
+                scale as f32,
+                0,
+                self.params as CPtr<CVoid>,
+                (&mut mode) as CPtr<i32>,
+            )
+            if mode == OUTLINE || mode < 1 {
+                mode = NATURAL_SYMMETRIC
+            }
+            let analyse = slot(self.factory, FACTORY2_CREATE_ANALYSIS) as c fn(
+                CPtr<CVoid>,
+                CPtr<GlyphRunC>,
+                CPtr<MatrixC>,
+                i32,
+                i32,
+                i32,
+                i32,
+                f32,
+                f32,
+                CPtr<usize>,
+            ): i32
+            let mut analysis: usize = 0
+            let made = analyse(
+                self.factory as CPtr<CVoid>,
+                (&run) as CPtr<GlyphRunC>,
+                (&matrix) as CPtr<MatrixC>,
+                mode,
+                0,
+                0,
+                0,
+                (phase as f64 / 4.0 / scale) as f32,
+                0.0,
+                (&mut analysis) as CPtr<usize>,
+            )
+            if made < 0 || analysis == 0 {
+                return Option.None
+            }
+            let mut area = RectC { left: 0, top: 0, right: 0, bottom: 0 }
+            let bounds = slot(analysis, 3) as c fn(CPtr<CVoid>, i32, CPtr<RectC>): i32
+            let _ = bounds(analysis as CPtr<CVoid>, 1, (&mut area) as CPtr<RectC>)
+            let width = area.right - area.left
+            let height = area.bottom - area.top
+            if width <= 0 || height <= 0 || width > 2048 || height > 2048 {
+                release(analysis)
+                return Option.Some(GlyphMask { left: 0, top: 0, width: 0, height: 0, coverage: List<u8>.new() })
+            }
+            let mut coverage = filled<u8>((width * height * 3) as usize, 0)
+            let fill = slot(analysis, 4) as c fn(CPtr<CVoid>, i32, CPtr<RectC>, CPtr<u8>, u32): i32
+            let filled = fill(
+                analysis as CPtr<CVoid>,
+                1,
+                (&area) as CPtr<RectC>,
+                (&mut coverage[0]) as CPtr<u8>,
+                (width * height * 3) as u32,
+            )
+            release(analysis)
+            if filled < 0 {
+                return Option.None
+            }
+            Option.Some(GlyphMask { left: area.left, top: area.top, width, height, coverage })
+        }
+    }
+}
+
+/// The face name of the desktop's message font, as GPUI's `.SystemUIFont` resolves it.
+priv fn message_font(): List<u16> {
+    unsafe {
+        // NONCLIENTMETRICSW: 504 bytes, with lfMessageFont at 408 and its face name 28 bytes in.
+        let mut data = filled<u32>(126, 0)
+        data[0] = 504
+        if SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, 504, (&mut data[0]) as CPtr<u32> as CPtr<CVoid>, 0) == 0 {
+            return wide("Segoe UI")
+        }
+        let base = (&data[0]) as CPtr<u32> as CPtr<u16>
+        let mut name = List<u16>.new()
+        for i in 0..32 {
+            let unit = *(base + (408 + 28) / 2 + i as usize)
+            if unit == 0 {
+                break
+            }
+            name.push(unit)
+        }
+        if name.is_empty() {
+            return wide("Segoe UI")
+        }
+        name.push(0)
+        name
+    }
+}
+
+test "directwrite_shapes_and_rasterizes_the_ui_font" {
+    if target.os != target.Os.Windows {
+        return Result.Ok(())
+    }
+    let mut dw = DirectWrite.open().unwrap()
+    let line = dw.shape("Scan drive", 16.0, 400).unwrap()
+    assert_eq(line.glyphs.len(), 10)?
+    assert(line.width > 60.0 && line.width < 90.0)?
+    assert(line.ascent > 14.0 && line.descent > 3.0)?
+    assert(line.glyphs[1].x > line.glyphs[0].x)?
+    let first = line.glyphs[0]
+    let mask = dw.rasterize(first.face, first.id, 16.0, 1.25, 0).unwrap()
+    assert(mask.width > 5 && mask.height > 10)?
+    let mut ink: u32 = 0
+    for c in mask.coverage.iter() {
+        ink += c as u32
+    }
+    assert(ink > 1000)?
+    let (contrast, gamma, gray) = dw.contrast_and_gamma()
+    assert(contrast >= 0.0 && gamma >= 1.0)?
+    assert(gray >= 0.0 && gray <= 10.0)?
+    // Fallback faces and right-to-left runs are laid out too.
+    assert(dw.shape("日本語", 14.0, 400).unwrap().glyphs.len() == 3)?
+    let arabic = dw.shape("سلام", 14.0, 400).unwrap()
+    assert(arabic.width > 10.0)?
+}

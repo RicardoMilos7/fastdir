@@ -1,0 +1,14 @@
+[package]
+name = "fastdir_cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fastdir_core.workspace = true
+fastdir_treemap.workspace = true
+fastdir_settings.workspace = true
+fastdir_locale.workspace = true
+
+[target.windows.link]
+libs = ["kernel32"]

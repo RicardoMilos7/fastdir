@@ -1,0 +1,661 @@
+/// The window's title bar and the toolbar below it.
+
+use fastdir_core.logo
+use fastdir_locale
+use fastdir_settings.{TreemapColorMode, TreemapLayout}
+use fastdir_updater
+use images.{ColorType, Image}
+use radish.{DisplayList, Element, Input, Kind, Rect, Role}
+
+use app.{FastDir, Msg, Phase, TITLE_BAR_H, WindowAsk, act, mod_key}
+use colors.{fade, mix, over}
+use icon.Icon
+use kit.{Btn, Entry, Look, Painter, Size, gap, hflex, item, leaf, press_events, tall, vflex}
+use paint.{At, SEMIBOLD, TextStyle, Ui, snap}
+use scroll.clock
+use voice.spoken
+
+/// Width of a minimize, maximize or close button.
+const CONTROL_W: f64 = 34.0
+
+Ui {
+    /// The FastDir mark: a tiny squarified treemap on a rounded tile.
+    fn logo(&self, f: &mut DisplayList, x: f64, y: f64, side: f64) {
+        let dpi = f.device_scale()
+        let area = snap(Rect.new(x, y, side, side), dpi)
+        let n = (area.width * dpi).round().max(1.0) as u32
+        let image = self.engine.get().lock(|e| e.cached_image(n, logo_picture))
+        f.image(image, area.x, area.y, area.width, area.height)
+    }
+}
+
+FastDir {
+    // ------------------------------------------------------------------
+    // Title bar
+    // ------------------------------------------------------------------
+
+    fn title_bar(&self, width: f64): Element<Msg> {
+        let ui = self.ui.clone()
+        let root = self.scan_root.clone() orelse String.new()
+        let subtitle = match self.phase {
+            Phase.Home => String.new(),
+            Phase.Scanning(s) => self.tr_fmt("tb.title_scanning", [("path", "{s.root}")]),
+            Phase.Ready => if self.saved.is_some() { self.tr_fmt("saved.title", [("path", root)]) } else { root }
+        }
+        let name = self.tr("app.name")
+        let mut bar = Element<Msg>.new(Kind.Stack)
+        let paint: Painter = |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+            let c = &ui.c
+            // GPUI Component shades the bar from the window's colour to its own.
+            let top = mix(c.title_bar, c.background, 0.45)
+            let steps = (r.height * f.device_scale()).round()
+            for i in 0..(steps as i32) {
+                let part = (i as f64 + 0.5) / steps
+                f.rect(
+                    r.x,
+                    r.y + i as f64 * r.height / steps,
+                    r.width,
+                    r.height / steps,
+                    0.0,
+                    mix(top, c.title_bar, part),
+                )
+            }
+            ui.rule_below(f, r, c.border)
+            let high = r.height - ui.hair()
+            let base = mix(c.title_bar, top, 0.5)
+            let side = ui.s(18.0)
+            let mut x = 12.0
+            ui.logo(f, r.x + x, r.y + (high - side) / 2.0, side)
+            x += side + ui.s(8.0)
+            let bold = ui.style(14.0, c.foreground, base, SEMIBOLD)
+            let w = ui.text_w(name, &bold)
+            let _ = ui.text(f, Rect.new(r.x + x, r.y, w + 1.0, high), name, &bold)
+            x += w + ui.s(8.0)
+            if !subtitle.is_empty() {
+                let room = (r.width - 3.0 * CONTROL_W - ui.s(8.0) - x).max(0.0)
+                let _ = ui.text(f, Rect.new(r.x + x, r.y, room, high), subtitle, &ui.style(12.0, c.muted_fg, base))
+            }
+        }
+        bar.children.push(leaf(width, self.ui.px(TITLE_BAR_H), paint).at(0.0, 0.0))
+        let zoom = if self.maximized { Icon.WindowRestore } else { Icon.WindowMaximize }
+        let controls: [(str, Icon, WindowAsk); 3] = [
+            ("minimize", Icon.WindowMinimize, WindowAsk.Minimize),
+            ("maximize", zoom, WindowAsk.ToggleMaximize),
+            ("close", Icon.WindowClose, WindowAsk.Close),
+        ]
+        let mut x = width - 3.0 * CONTROL_W
+        for (id, icon, ask) in controls {
+            bar.children.push(self.window_control(id, icon, ask).at(x, 0.0))
+            x += CONTROL_W
+        }
+        bar.width(width).height(self.ui.px(TITLE_BAR_H)).key("title-bar")
+    }
+
+    priv fn window_control(&self, id: str, icon: Icon, ask: WindowAsk): Element<Msg> {
+        let ui = self.ui.clone()
+        let close = ask == WindowAsk.Close
+        let mut el = leaf(
+            CONTROL_W,
+            self.ui.px(TITLE_BAR_H) - ui.hair(),
+            |f: &mut DisplayList, r: Rect, hovered: bool, pressed: bool, _o: bool| {
+                let c = &ui.c
+                let mut ink = c.foreground
+                if hovered || pressed {
+                    let bg = if close {
+                        if pressed {
+                            mix(c.danger, 0x000000ff, if c.dark { 0.2 } else { 0.1 })
+                        } else {
+                            c.danger
+                        }
+                    } else if pressed {
+                        c.secondary_active
+                    } else {
+                        c.secondary_hover
+                    }
+                    f.rect(r.x, r.y, r.width, r.height, 0.0, bg)
+                    if close {
+                        ink = if c.dark { 0xdc2626ff } else { 0xfafafaff }
+                    }
+                }
+                ui.icon_in(f, icon, r, ui.s(14.0), ink)
+            },
+        )
+            .key("window-{id}")
+            .named(id)
+        el = spoken(el, Role.Button, acts: true)
+        el.event_handler = Option.Some(
+            press_events(
+                &self.ui,
+                id.to_string(),
+                String.new(),
+                Option.Some(
+                    act(|app: &mut FastDir| { app.window_ask = ask }),
+                ),
+            ),
+        )
+        el
+    }
+
+    // ------------------------------------------------------------------
+    // Toolbar
+    // ------------------------------------------------------------------
+
+    fn toolbar(&self, width: f64): Element<Msg> {
+        let half = (self.ui.s(42.0) - self.ui.hair() - self.ui.s(24.0)) / 2.0
+        let carried = self.ui.carrying(0.0, half - self.ui.px(half))
+        let ui = &carried
+        let ready = self.is_ready()
+        let scanning = self.is_scanning()
+        let has_sel = ready && !self.selection().is_empty()
+        // Pseudo-items can be selected but have no file operations.
+        let special = self.selected_is_special()
+        let multi = self.is_multi()
+        let root = self.only_root()
+        let busy = self.is_busy()
+        let refreshing = self.is_refreshing()
+        let away = !self.can_touch_selected()
+        let one = !has_sel || multi || special || away
+        let many = !has_sel || root || refreshing || special || away
+
+        let mut left = List<Element<Msg>>.new()
+        left.push(
+            ui
+                .button("drives")
+                .size(Size.Small)
+                .look(Look.Primary)
+                .icon(Icon.HardDrive)
+                .label(self.tr("tb.scan_drive"))
+                .dropdown()
+                .menu(self, |app: &FastDir| app.drive_rows())
+                .build(),
+        )
+        left.push(
+            ui
+                .tool("open", Icon.FolderSearch, self.mod_tip("tb.tip_open"))
+                .on(act(|app: &mut FastDir| app.open_folder()))
+                .build(),
+        )
+        left.push(ui.divider())
+        left.push(
+            ui
+                .tool("rescan", Icon.RefreshCw, self.mod_tip("tb.tip_rescan"))
+                .disabled(self.scan_root.is_none() || scanning)
+                .on(act(|app: &mut FastDir| app.rescan()))
+                .build(),
+        )
+        left.push(
+            ui
+                .tool("stop", Icon.CircleStop, self.tr("tb.tip_stop"))
+                .disabled(!scanning)
+                .on(act(|app: &mut FastDir| app.stop_scan()))
+                .build(),
+        )
+        left.push(ui.divider())
+        left.push(
+            ui
+                .tool("up", Icon.ArrowUp, self.tr("tb.tip_parent"))
+                .disabled(!has_sel || root || multi)
+                .on(act(|app: &mut FastDir| app.go_parent()))
+                .build(),
+        )
+        let show = self.tr_fmt("tb.tip_reveal", [("show", self.reveal_label()), ("mod", "{mod_key()}")])
+        left.push(
+            ui
+                .tool("reveal", Icon.FolderOpen, show)
+                .disabled(one)
+                .on(act(|app: &mut FastDir| app.reveal_selected()))
+                .build(),
+        )
+        left.push(
+            ui
+                .tool("refresh", Icon.RotateCw, self.tr("tb.tip_refresh"))
+                .disabled(one || busy)
+                .on(act(|app: &mut FastDir| app.refresh_item()))
+                .build(),
+        )
+        left.push(
+            ui
+                .tool("export", Icon.Download, self.mod_tip("tb.tip_export"))
+                .disabled(!ready || busy || self.tree.is_none())
+                .on(act(|app: &mut FastDir| app.open_export()))
+                .build(),
+        )
+        left.push(ui.divider())
+        left.push(
+            ui
+                .tool("rename", Icon.Pencil, self.tr("tb.tip_rename"))
+                .disabled(one || root || busy)
+                .on(act(|app: &mut FastDir| app.rename_item()))
+                .build(),
+        )
+        left.push(
+            ui
+                .tool("move", Icon.FolderInput, self.mod_tip("tb.tip_move"))
+                .disabled(many)
+                .on(act(|app: &mut FastDir| app.move_item()))
+                .build(),
+        )
+        left.push(
+            ui
+                .tool("trash", Icon.Recycle, self.tr_fmt("tb.tip_recycle", [("trash", self.trash_name())]))
+                .disabled(many)
+                .on(act(|app: &mut FastDir| app.trash_item()))
+                .build(),
+        )
+        left.push(
+            ui
+                .tool("delete", Icon.Trash, self.tr("tb.tip_delete"))
+                .icon_color(ui.c.danger)
+                .disabled(many)
+                .on(act(|app: &mut FastDir| app.delete_item()))
+                .build(),
+        )
+        left.push(self.basket_button(ui).build())
+        left.push(ui.divider())
+        left.push(self.search_field(ui))
+        left.push(self.filter_button(ui).build())
+        left.push(
+            ui
+                .tool("hide-empty", Icon.Folder, self.tr("tb.tip_hide_empty"))
+                .selected(self.settings.list.hide_empty_folders)
+                .disabled(self.tree.is_none())
+                .on(act(|app: &mut FastDir| app.toggle_hide_empty()))
+                .build(),
+        )
+
+        let mut right = List<Element<Msg>>.new()
+        if self.op.is_some() {
+            right.push(self.op_view())
+        }
+        if let Option.Some(el) = self.scan_view() {
+            right.push(el)
+        }
+        if let Option.Some(label) = self.busy {
+            ui.animate(16)
+            let muted = ui.style(12.0, ui.c.muted_fg, ui.c.background)
+            let gap8 = ui.s(8.0)
+            let words = (ui.text_w(label, &muted)).min(ui.s(420.0) - ui.s(14.0) - gap8)
+            right.push(hflex(List.from([
+                        ui.spinner(14.0, ui.c.muted_fg, clock()),
+                        ui.boxed_text(label, muted, words, ui.line_height(muted.size), At.Left),
+                    ]), gap8).width(words + gap8 + ui.s(14.0)))
+        }
+        if !self.is_home() {
+            right.push(
+                ui.tool("home", Icon.House, self.tr("tb.home_tip")).on(act(|app: &mut FastDir| app.go_home())).build(),
+            )
+        }
+        if let Option.Some(rel) = self.available {
+            let label = self.tr_fmt("tb.update_to", [("version", "{rel.get().version}")])
+            right.push(
+                ui
+                    .button("update")
+                    .size(Size.Small)
+                    .look(Look.Primary)
+                    .icon(Icon.ArrowDown)
+                    .label(label)
+                    .dropdown()
+                    .menu(self, |app: &FastDir| app.update_rows())
+                    .build(),
+            )
+        }
+        right.push(
+            ui
+                .tool("settings", Icon.Settings, self.mod_tip("tb.settings_tip"))
+                .on(act(|app: &mut FastDir| app.open_settings()))
+                .build(),
+        )
+        right.push(
+            ui.tool("more", Icon.Ellipsis, self.tr("tb.more")).menu(self, |app: &FastDir| app.more_rows()).build(),
+        )
+        right.push(
+            ui
+                .tool("theme", if ui.c.dark { Icon.Sun } else { Icon.Moon }, self.mod_tip("tb.theme_tip"))
+                .on(act(|app: &mut FastDir| app.toggle_theme()))
+                .build(),
+        )
+
+        let height = ui.s(42.0)
+        let inner = height - ui.hair()
+        let paint_ui = self.ui.clone()
+        let mut bar = Element<Msg>.new(Kind.Stack)
+        bar.children.push(
+            leaf(width, height, |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+                paint_ui.rule_below(f, r, paint_ui.c.border)
+            }).at(0.0, 0.0),
+        )
+        let space = ui.s(4.0)
+        let mut x = ui.s(8.0)
+        for el in left.into_iter() {
+            let (w, h) = (el.preferred_width, tall(&el))
+            bar.children.push(el.at(x, ui.px((inner - h) / 2.0)))
+            x += w + space
+        }
+        let mut total = 0.0
+        for el in right.iter() {
+            total += el.preferred_width + space
+        }
+        // The spacer in the middle may shrink to nothing, but it keeps both of its gaps.
+        x = (width - ui.s(8.0) - total + space).max(x + space)
+        for el in right.into_iter() {
+            let (w, h) = (el.preferred_width, tall(&el))
+            bar.children.push(el.at(x, ui.px((inner - h) / 2.0)))
+            x += w + space
+        }
+        bar.width(width).height(height).key("toolbar")
+    }
+
+    priv fn drive_rows(&self): List<Entry> {
+        let mut rows = List<Entry>.new()
+        for d in self.drives.iter() {
+            let free = self.tr_fmt("tb.drive_free", [("free", self.bytes(d.free)), ("total", self.bytes(d.total))])
+            let folder = d.path.clone()
+            let label = "{d.title_in(self.drive_kind_name(d.kind))}   {free}"
+            rows.push(item(label, act(|app: &mut FastDir| app.start_scan(folder))).icon(Icon.HardDrive).row())
+        }
+        rows.push(Entry.Rule)
+        rows.push(
+            item(self.tr("tb.scan_folder"), act(|app: &mut FastDir| app.open_folder())).icon(Icon.FolderSearch).row(),
+        )
+        rows
+    }
+
+    priv fn update_rows(&self): List<Entry> {
+        List.from([
+            item(self.tr("tb.update_now"), act(|app: &mut FastDir| app.start_update())).icon(Icon.ArrowDown).row(),
+            item(self.tr("tb.release_notes"), act(|app: &mut FastDir| app.show_release_notes()))
+                .icon(Icon.FileText)
+                .row(),
+            item(self.tr("tb.skip_version"), act(|app: &mut FastDir| app.skip_update())).icon(Icon.Ban).row(),
+        ])
+    }
+
+    priv fn more_rows(&self): List<Entry> {
+        let map = &self.settings.treemap
+        let comparing = self.compare.is_some()
+        let can_compare = self.is_ready() && self.tree.is_some()
+        let mut rows = List<Entry>.new()
+        rows.push(item(self.tr("menu.open_scan"), act(|app: &mut FastDir| app.open_scan())).icon(Icon.FileText).row())
+        rows.push(
+            item(self.tr("menu.compare"), act(|app: &mut FastDir| app.compare_with()))
+                .icon(Icon.ChartPie)
+                .disabled(!can_compare)
+                .row(),
+        )
+        rows.push(
+            item(self.tr("menu.growth"), act(|app: &mut FastDir| app.show_growth()))
+                .icon(Icon.ChartColumnIncreasing)
+                .disabled(!can_compare)
+                .row(),
+        )
+        rows.push(
+            item(self.tr("menu.save_snapshot"), act(|app: &mut FastDir| app.save_snapshot()))
+                .icon(Icon.Camera)
+                .disabled(!self.can_snapshot())
+                .row(),
+        )
+        if comparing {
+            rows.push(
+                item(self.tr("menu.compare_clear"), act(|app: &mut FastDir| app.clear_comparison()))
+                    .icon(Icon.Close)
+                    .row(),
+            )
+        }
+        rows.push(Entry.Rule)
+        rows.push(
+            item(self.tr("tb.menu_settings"), act(|app: &mut FastDir| app.open_settings())).icon(Icon.Settings).row(),
+        )
+        rows.push(Entry.Rule)
+        rows.push(
+            item(self.tr("tb.menu_check"), act(|app: &mut FastDir| app.check_for_updates(true)))
+                .icon(Icon.RefreshCw)
+                .row(),
+        )
+        rows.push(
+            item(self.tr("tb.menu_auto"), act(|app: &mut FastDir| app.toggle_auto_update_check()))
+                .checked(self.settings.updates.auto_check)
+                .row(),
+        )
+        rows.push(Entry.Rule)
+        rows.push(
+            item(self.tr("tb.menu_free"), act(|app: &mut FastDir| app.toggle_free_space()))
+                .checked(map.show_free_space)
+                .row(),
+        )
+        rows.push(
+            item(self.tr("tb.menu_unknown"), act(|app: &mut FastDir| app.toggle_unknown()))
+                .checked(map.show_unknown)
+                .row(),
+        )
+        rows.push(
+            item(self.tr("tb.menu_disk"), act(|app: &mut FastDir| app.toggle_treemap_disk_size()))
+                .checked(map.disk_size)
+                .row(),
+        )
+        rows.push(
+            item(self.tr("tb.menu_age"), act(|app: &mut FastDir| app.toggle_treemap_age_colors()))
+                .checked(map.color_mode == TreemapColorMode.Age)
+                .row(),
+        )
+        rows.push(
+            item(self.tr("tb.menu_change"), act(|app: &mut FastDir| app.toggle_treemap_change_colors()))
+                .checked(map.color_mode == TreemapColorMode.Change)
+                .disabled(!comparing)
+                .row(),
+        )
+        rows.push(
+            item(self.tr("tb.menu_partial"), act(|app: &mut FastDir| app.toggle_partial_results()))
+                .checked(self.settings.scan.show_partial_results)
+                .row(),
+        )
+        rows.push(
+            item(self.tr("tb.menu_treemap"), act(|app: &mut FastDir| app.toggle_treemap_visible()))
+                .checked(map.show)
+                .row(),
+        )
+        rows.push(
+            item(self.tr("tb.menu_sunburst"), act(|app: &mut FastDir| app.toggle_sunburst()))
+                .checked(map.layout == TreemapLayout.Sunburst)
+                .row(),
+        )
+        rows.push(
+            item(self.tr("tb.menu_hide_empty"), act(|app: &mut FastDir| app.toggle_hide_empty()))
+                .checked(self.settings.list.hide_empty_folders)
+                .row(),
+        )
+        rows.push(Entry.Rule)
+        rows.push(
+            item(self.tr_fmt("tb.version", [("version", fastdir_updater.CURRENT_VERSION)]), Msg.Noop)
+                .disabled(true)
+                .row(),
+        )
+        rows
+    }
+
+    /// Pieces of small muted text and a bar in a row, for progress in the toolbar.
+    priv fn strip(&self, parts: List<Element<Msg>>): Element<Msg> {
+        let space = self.ui.s(8.0)
+        let mut w = -space
+        let mut fixed = List<Element<Msg>>.new()
+        for el in parts.into_iter() {
+            w += el.preferred_width + space
+            let mut el = el
+            // Every piece has its width; one that could grow would be centred by Radish's rounding.
+            el.flex_grow = 0.0
+            el.flex_shrink = 0.0
+            fixed.push(el)
+        }
+        hflex(fixed, space).width(w)
+    }
+
+    /// Compact live-scan progress in the toolbar while the results are shown.
+    priv fn scan_view(&self): Option<Element<Msg>> {
+        let scan = self.scanning() orelse return Option.None
+        let ui = &self.ui
+        let p = scan.pace()
+        let now = clock()
+        ui.animate(16)
+        let muted = ui.style(12.0, ui.c.muted_fg, ui.c.background)
+        Option.Some(self.strip(List.from([
+                    gap(0.0, 1.0),
+                    ui.spinner(14.0, ui.c.muted_fg, now),
+                    ui.label(self.tr(if p.cancelling { "action.stopping" } else { "tb.scanning" }), muted),
+                    ui.progress(p.percent, 8.0, ui.c.primary, ui.c.background, now).width(ui.s(120.0)),
+                    ui.label(
+                        self.tr_fmt("tb.files_rate", [("files", self.count(p.files)), ("rate", self.count(p.rate))]),
+                        muted,
+                    ),
+                    gap(0.0, 1.0),
+                ])))
+    }
+
+    /// Progress of a running operation: label, bar, counts, Cancel and the queue.
+    priv fn op_view(&self): Element<Msg> {
+        let ui = &self.ui
+        let (label, p, total_items, total_bytes, by_bytes) = match self.op {
+            Option.Some(op) => (op.label.clone(), op.progress.clone(), op.total_items, op.total_bytes, op.by_bytes),
+            Option.None => return gap(0.0, 0.0),
+        }
+        let items = p.get().items.load().min(total_items)
+        let bytes = p.get().bytes.load().min(total_bytes)
+        let cancelling = p.get().is_cancelled()
+        let (done, total) = if by_bytes && total_bytes > 0 { (bytes, total_bytes) } else { (items, total_items) }
+        let percent = if total > 0 {
+            Option.Some((done as f64 / total as f64 * 100.0).min(100.0))
+        } else {
+            // Actions have no totals: show a moving bar.
+            ui.animate(16)
+            Option<f64>.None
+        }
+        let muted = ui.style(12.0, ui.c.muted_fg, ui.c.background)
+        let mut rest = List<Element<Msg>>.new()
+        rest.push(ui.progress(percent, 8.0, ui.c.primary, ui.c.background, clock()).width(ui.s(140.0)))
+        if total > 0 {
+            let detail = if by_bytes {
+                self.tr_fmt("tb.op_bytes", [("done", self.bytes(bytes)), ("total", self.bytes(total_bytes))])
+            } else {
+                self.tr_fmt("tb.op_items", [("done", self.count(items)), ("total", self.count(total_items))])
+            }
+            rest.push(ui.label(detail, muted))
+        } else {
+            rest.push(gap(0.0, 1.0))
+        }
+        rest.push(
+            ui
+                .button("op-cancel")
+                .look(Look.Ghost)
+                .size(Size.Small)
+                .icon(Icon.CircleStop)
+                .label(self.tr("action.cancel"))
+                .tooltip(self.tr("action.cancel_esc"))
+                .disabled(cancelling)
+                .on(act(|app: &mut FastDir| app.cancel_op()))
+                .build(),
+        )
+        let queued = self.op_queue.len()
+        if queued > 0 {
+            rest.push(
+                ui
+                    .button("op-queue")
+                    .look(Look.Ghost)
+                    .size(Size.Small)
+                    .label(self.tr_fmt("tb.op_queued", [("n", "{queued}")]))
+                    .dropdown()
+                    .panel(self, 360.0, |app: &FastDir, w: f64| app.queue_panel(w))
+                    .build(),
+            )
+            rest.push(
+                ui
+                    .button("op-cancel-all")
+                    .look(Look.Ghost)
+                    .size(Size.Small)
+                    .icon(Icon.CircleStop)
+                    .tooltip(self.tr("tb.op_cancel_all"))
+                    .on(act(|app: &mut FastDir| app.cancel_all_ops()))
+                    .build(),
+            )
+        }
+        let space = ui.s(8.0)
+        let mut taken = 0.0
+        for el in rest.iter() {
+            taken += el.preferred_width + space
+        }
+        let text = if cancelling { self.tr("tb.op_cancelling") } else { label }
+        let room = ui.text_w(text, &muted).min((ui.s(640.0) - taken).max(0.0))
+        let mut parts = List.from([ui.boxed_text(text, muted, room, ui.line_height(muted.size), At.Left)])
+        for el in rest.into_iter() {
+            parts.push(el)
+        }
+        self.strip(parts)
+    }
+
+    /// The operations waiting behind the running one.
+    priv fn queue_panel(&self, width: f64): Element<Msg> {
+        let ui = &self.ui
+        let height = ui.s(20.0) + 2.0 * ui.s(4.0)
+        let mut rows = List<Element<Msg>>.new()
+        let mut used = 0.0
+        for op in self.op_queue.iter() {
+            if used + height > 280.0 {
+                break
+            }
+            used += height
+            let (id, label, paint_ui) = (op.id, op.label.clone(), self.ui.clone())
+            let mut row = Element<Msg>.new(Kind.Stack)
+            row.children.push(leaf(width, height, |f: &mut DisplayList, r: Rect, hovered: bool, _p: bool, _o: bool| {
+                    let ui = &paint_ui
+                    let bg = if hovered { over(ui.c.list_hover, ui.c.popover) } else { ui.c.popover }
+                    if hovered {
+                        ui.fill(f, r, ui.s(6.0), bg)
+                    }
+                    let room = r.width - 3.0 * ui.s(8.0) - ui.s(20.0)
+                    let _ = ui.text(
+                        f,
+                        Rect.new(r.x + ui.s(8.0), r.y, room, r.height),
+                        label,
+                        &ui.style(12.0, ui.c.foreground, bg),
+                    )
+                }).at(0.0, 0.0))
+            row.children.push(
+                ui
+                    .button("op-queued-cancel-{id}")
+                    .called(self.tr("action.cancel"))
+                    .look(Look.Ghost)
+                    .size(Size.XSmall)
+                    .icon(Icon.Close)
+                    .over(ui.c.popover)
+                    .on(act(|app: &mut FastDir| app.cancel_queued(id)))
+                    .build()
+                    .at(width - ui.s(8.0) - ui.s(20.0), ui.s(4.0)),
+            )
+            rows.push(row.width(width).height(height))
+        }
+        vflex(rows, 0.0)
+    }
+}
+
+/// The mark at a small size, sampled the way GPUI shrinks its picture of it: every pixel takes
+/// one bilinear sample of a 512 pixel image.
+priv fn logo_picture(side: u32): Image {
+    let n = side as usize
+    let mut data = List<u8>.with_capacity(n * n * 4)
+    for y in 0..n {
+        for x in 0..n {
+            let (cx, cy) = ((x as f64 + 0.5) * 256.0 / n as f64, (y as f64 + 0.5) * 256.0 / n as f64)
+            let mut sum = [0.0; 4]
+            for (dx, dy) in [(-0.25, -0.25), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)] {
+                let color = logo.mark_at(cx + dx, cy + dy)
+                let alpha = (color & 255) as f64
+                sum[0] += ((color >> 24) & 255) as f64 * alpha
+                sum[1] += ((color >> 16) & 255) as f64 * alpha
+                sum[2] += ((color >> 8) & 255) as f64 * alpha
+                sum[3] += alpha
+            }
+            for i in 0..3 {
+                data.push(if sum[3] > 0.0 { (sum[i as usize] / sum[3]).round() as u8 } else { 0 })
+            }
+            data.push((sum[3] / 4.0).round() as u8)
+        }
+    }
+    Image { width: side, height: side, color_type: ColorType.Rgba8, data }
+}

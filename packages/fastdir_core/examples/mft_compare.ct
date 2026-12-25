@@ -1,0 +1,37 @@
+//! Scans a folder twice, once by walking directories and once through the
+//! NTFS MFT, and compares the results. Run it elevated on a real volume:
+//!
+//! ```text
+//! carrot build packages/fastdir_core --release --example mft_compare
+//! target/carrot/release/examples/mft_compare C:\
+//! ```
+
+use std.env
+use std.path
+use std.process
+
+use fastdir_core.scanner.{Progress, ScanOptions, ScanResult, scan}
+
+fn show(label: str, result: &ScanResult) {
+    let r = result.tree.root()
+    let secs = result.elapsed.as_secs_f64()
+    println("{label}  {r.files:>12} {r.dirs:>10} {r.size:>14} {r.disk_size:>14} {secs:>7.2}s")
+}
+
+fn main() {
+    let args = env.args()
+    let root = path.Path.new(if args.len() > 1 { args[1].clone() } else { String.from(r#"C:\"#) })
+    let walk = scan(root.clone(), Shared.new(Progress.new()), &ScanOptions.new())
+    let mut options = ScanOptions.new()
+    options.use_mft = true
+    let mft = scan(root, Shared.new(Progress.new()), &options)
+    if !mft.used_mft {
+        eprintln("The MFT could not be read (not elevated, or not NTFS).")
+        process.exit(1)
+    }
+    println("             files       dirs          bytes        on disk     time")
+    show("walk", &walk)
+    show("mft ", &mft)
+    // Folders the walk could not read are the expected difference.
+    println("unreadable folders in the walk: {walk.tree.unreadable_dirs().len()}")
+}

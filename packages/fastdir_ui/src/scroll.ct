@@ -1,0 +1,366 @@
+/// Scrolling areas, virtual lists, overlay scrollbars and split handles, as gpui-component has them.
+///
+/// Offsets live next to the drawing engine rather than in the model: painters report the size of
+/// their viewport and event handlers move the offset, then ask for a new frame with `Msg.Noop`.
+
+use std.time
+
+use radish.{Align, CursorIcon, DisplayList, Element, Input, Kind, Rect, stack_of}
+use radish.events.EventHandler
+
+use app.Msg
+use kit.{Painter, behind, gap, leaf}
+use paint.Ui
+
+priv const IDLE_MS: u64 = 2000
+priv const ENTER_MS: u64 = 300
+priv const EXIT_MS: u64 = 500
+
+/// Thickness of the scrollbar's track.
+const BAR_W: f64 = 16.0
+
+/// How a revealed item is placed in its list.
+enum Place : Copy, Clone, Eq, Debug {
+    /// Move only as far as needed.
+    Nearest,
+    Center,
+    Top,
+}
+
+/// One scrolling area.
+struct Scroller : Copy, Clone, Debug {
+    offset: f64,
+    view: f64,
+    content: f64,
+    /// When the area last moved; zero before the first time.
+    touched: u64,
+    /// When the bar last appeared.
+    shown: u64,
+    over: bool,
+    over_thumb: bool,
+    /// Distance from the thumb's top to the pointer while it is dragged.
+    grab: Option<f64>,
+}
+
+Scroller {
+    fn new(): Scroller {
+        Scroller {
+            offset: 0.0,
+            view: 0.0,
+            content: 0.0,
+            touched: 0,
+            shown: 0,
+            over: false,
+            over_thumb: false,
+            grab: Option.None,
+        }
+    }
+
+    fn limit(&self): f64 {
+        (self.content - self.view).max(0.0)
+    }
+
+    priv fn move_to(&mut self, offset: f64, now: u64) {
+        self.offset = offset.clamp(0.0, self.limit())
+        if self.opacity(now) <= 0.0 {
+            self.shown = now
+        }
+        self.touched = now
+    }
+
+    priv fn held(&self): bool {
+        self.over || self.grab.is_some()
+    }
+
+    /// Opacity of the bar at a moment.
+    fn opacity(&self, now: u64): f64 {
+        if self.touched == 0 || self.content <= self.view {
+            return 0.0
+        }
+        let since = now.saturating_sub(self.touched)
+        if self.held() || since < IDLE_MS {
+            return (now.saturating_sub(self.shown) as f64 / ENTER_MS as f64).min(1.0)
+        }
+        1.0 - ((since - IDLE_MS) as f64 / EXIT_MS as f64).min(1.0)
+    }
+
+    /// Milliseconds until the bar looks different, if it will by itself.
+    fn wake(&self, now: u64): Option<u64> {
+        if self.touched == 0 || self.content <= self.view {
+            return Option.None
+        }
+        if now.saturating_sub(self.shown) < ENTER_MS {
+            return Option.Some(16)
+        }
+        if self.held() {
+            return Option.None
+        }
+        let since = now.saturating_sub(self.touched)
+        if since < IDLE_MS {
+            return Option.Some(IDLE_MS - since)
+        }
+        if since < IDLE_MS + EXIT_MS {
+            Option.Some(16)
+        } else {
+            Option.None
+        }
+    }
+
+    /// Start and length of the thumb on a track as tall as the view.
+    fn thumb(&self): (f64, f64) {
+        let logical = (self.view / self.content.max(1.0) * self.view).max(48.0).min(self.view)
+        let inset = (4.0).min(logical / 2.0)
+        let travel = self.view - logical
+        let at = if self.limit() > 0.0 { (self.offset / self.limit()).clamp(0.0, 1.0) } else { 0.0 }
+        (inset + at * travel, logical - 2.0 * inset)
+    }
+
+    priv fn drag_to(&mut self, y: f64, grab: f64, now: u64) {
+        let (_, length) = self.thumb()
+        let travel = self.view - length - 8.0
+        if travel > 0.0 {
+            let next = self.limit() * ((y - 4.0 - grab) / travel).clamp(0.0, 1.0)
+            self.move_to(next, now)
+        }
+    }
+}
+
+/// Milliseconds on the monotonic clock, never zero.
+fn clock(): u64 {
+    time.Instant.now().since_start().as_millis() + 1
+}
+
+Ui {
+    fn scroller(&self, key: str): Scroller {
+        let name = key.to_string()
+        self.scrolls.get().lock(|all| match all.get(&name) {
+                Option.Some(s) => *s,
+                Option.None => Scroller.new(),
+            })
+    }
+
+    priv fn change_scroller(&self, key: str, change: Fn(&mut Scroller)) {
+        let name = key.to_string()
+        self.scrolls.get().lock(|all| {
+                let mut s = match all.get(&name) {
+                    Option.Some(found) => *found,
+                    Option.None => Scroller.new(),
+                }
+                change(&mut s)
+                all.insert(name.clone(), s)
+            })
+    }
+
+    /// Scroll an area by a distance.
+    fn scroll_by(&self, key: str, delta: f64) {
+        let now = clock()
+        self.change_scroller(key, |s: &mut Scroller| {
+            let next = s.offset + delta
+            s.move_to(next, now)
+        })
+    }
+
+    /// Bring an item of a virtual list into view.
+    fn reveal(&self, key: str, index: usize, row: f64, count: usize, place: Place) {
+        self.change_scroller(key, |s: &mut Scroller| {
+            s.content = count as f64 * row
+            let top = index as f64 * row
+            let view = if s.view > 0.0 { s.view } else { return }
+            let seen = top >= s.offset && top + row <= s.offset + view
+            if seen {
+                return
+            }
+            let next = match place {
+                Place.Center => top - (view - row) / 2.0,
+                Place.Top => top,
+                Place.Nearest => if top < s.offset { top } else { top + row - view }
+            }
+            s.offset = next.clamp(0.0, s.limit())
+        })
+    }
+
+    /// Scroll an area back to its start.
+    fn scroll_home(&self, key: str) {
+        self.change_scroller(key, |s: &mut Scroller| { s.offset = 0.0 })
+    }
+
+    /// When the next scrollbar animation frame is due.
+    fn scroll_wake(&self, now: u64): Option<u64> {
+        self.scrolls.get().lock(|all| {
+                let mut due: Option<u64> = Option.None
+                for (_, s) in all.iter() {
+                    if let Option.Some(ms) = s.wake(now) {
+                        due = Option.Some(
+                            match due {
+                                Option.Some(d) => d.min(ms),
+                                Option.None => ms,
+                            },
+                        )
+                    }
+                }
+                due
+            })
+    }
+
+    /// Distance of one wheel notch's worth of Radish delta: three GPUI text lines.
+    priv fn wheel(&self, delta: f64): f64 {
+        delta / 32.0 * 3.0 * (16.0 * self.scale * 1.618034).round()
+    }
+
+    /// A list of equal rows that only builds the visible ones. `tall` bounds the visible height.
+    fn list<F: Fn(usize): Element<Msg>>(
+        &self,
+        key: str,
+        count: usize,
+        row: f64,
+        width: f64,
+        tall: f64,
+        build: F,
+    ): Element<Msg> {
+        let content = count as f64 * row
+        self.change_scroller(key, |s: &mut Scroller| {
+            s.content = content
+            s.offset = s.offset.min(s.limit())
+        })
+        let s = self.scroller(key)
+        let offset = self.px(s.offset)
+        let first = (offset / row).floor() as usize
+        let mut rows = List<Element<Msg>>.new()
+        let mut i = first
+        while i < count && i as f64 * row - offset < tall {
+            rows.push(build(i).at(0.0, i as f64 * row - offset))
+            i += 1
+        }
+        self.scrolled(key, rows, width)
+    }
+
+    /// Any content taller than its viewport. `height` is the content's height.
+    fn scroll_box(&self, key: str, content: Element<Msg>, width: f64, height: f64): Element<Msg> {
+        self.change_scroller(key, |s: &mut Scroller| {
+            s.content = height
+            s.offset = s.offset.min(s.limit())
+        })
+        let s = self.scroller(key)
+        let mut parts = List<Element<Msg>>.new()
+        parts.push(content.width(width).height(height).at(0.0, -self.px(s.offset)))
+        self.scrolled(key, parts, width)
+    }
+
+    priv fn scrolled(&self, key: str, items: List<Element<Msg>>, width: f64): Element<Msg> {
+        let ui = (*self).clone()
+        let name = key.to_string()
+        let mut parts = items
+        parts.push(self.scrollbar(key).at(width - BAR_W, 0.0))
+        let mut body = Element<Msg>.new(Kind.Stack)
+        body.children = parts
+        // The painter only reports the viewport; the scrollbar needs it before the first wheel turn.
+        let probe: Painter = |_f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+            if (ui.scroller(name).view - r.height).abs() > 0.01 {
+                ui.change_scroller(name, |s: &mut Scroller| {
+                    s.view = r.height
+                    s.offset = s.offset.min(s.limit())
+                })
+            }
+        }
+        let wheel_ui = (*self).clone()
+        let wheel_key = key.to_string()
+        let mut outer = behind(body, probe).key(key)
+        let handler: Fn(Input, Rect): Option<Msg> = |input: Input, _r: Rect|: Option<Msg> {
+            if let Input.Scroll(_, _, _, dy) = input {
+                let s = wheel_ui.scroller(wheel_key)
+                if dy != 0.0 && s.limit() > 0.0 {
+                    wheel_ui.scroll_by(wheel_key, wheel_ui.wheel(dy))
+                    return Option.Some(Msg.Noop)
+                }
+            }
+            Option.None
+        }
+        outer.event_handler = Option.Some(EventHandler.Bounds(handler))
+        outer
+    }
+
+    /// The overlay bar at the right edge. It takes part in hit testing only while it shows.
+    priv fn scrollbar(&self, key: str): Element<Msg> {
+        let s = self.scroller(key)
+        let now = clock()
+        let alpha = s.opacity(now)
+        if alpha <= 0.0 {
+            let mut none = gap(BAR_W, 0.0)
+            none.skip_self_hit = true
+            return none
+        }
+        let ui = (*self).clone()
+        let (start, length) = s.thumb()
+        let hot = s.over_thumb || s.grab.is_some()
+        let wide = if hot { 8.0 } else { 6.0 }
+        let color = if hot { self.c.scroll_thumb_hover } else { self.c.scroll_thumb }
+        let paint: Painter = |f: &mut DisplayList, r: Rect, _h: bool, _p: bool, _o: bool| {
+            let strength = ((color & 255) as f64 * alpha).round() as u32
+            ui.fill(
+                f,
+                Rect.new(r.x + r.width - 4.0 - wide, r.y + start, wide, length),
+                (6.0).min(wide / 2.0),
+                (color & 0xffffff00) | strength,
+            )
+        }
+        let mut el = leaf(BAR_W, s.view, paint).key("{key}-bar")
+        let bar = (*self).clone()
+        let name = key.to_string()
+        let handler: Fn(Input, Rect): Option<Msg> = |input: Input, r: Rect|: Option<Msg> {
+            let now = clock()
+            let held = bar.scroller(name)
+            let (top, length) = held.thumb()
+            match input {
+                Input.Down(_, y) => {
+                    let at = y - r.y
+                    let inside = at >= top && at <= top + length
+                    let grab = if inside { at - top } else { length / 2.0 }
+                    bar.change_scroller(name, |s: &mut Scroller| {
+                        s.grab = Option.Some(grab)
+                        if !inside {
+                            s.drag_to(at, grab, now)
+                        }
+                    })
+                }
+                Input.Move(_, y) | Input.Drag(_, y) => {
+                    let at = y - r.y
+                    bar.change_scroller(name, |s: &mut Scroller| {
+                        if let Option.Some(grab) = s.grab {
+                            s.drag_to(at, grab, now)
+                        }
+                        s.over_thumb = at >= top && at <= top + length
+                    })
+                }
+                Input.Up(_, _) => { bar.change_scroller(name, |s: &mut Scroller| {
+                        s.grab = Option.None
+                        s.touched = now
+                    }) }
+                Input.Enter => bar.change_scroller(name, |s: &mut Scroller| { s.over = true }),
+                Input.Leave => { bar.change_scroller(name, |s: &mut Scroller| {
+                        s.over = false
+                        s.over_thumb = false
+                        s.touched = now
+                    }) }
+                _ => return Option.None,
+            }
+            Option.Some(Msg.Noop)
+        }
+        el.event_handler = Option.Some(EventHandler.Bounds(handler))
+        el
+    }
+}
+
+test "scrollbar fades after two idle seconds and its thumb tracks the offset" {
+    let mut s = Scroller.new()
+    s.view = 200.0
+    s.content = 1000.0
+    s.move_to(400.0, 1000)
+    assert_eq(s.offset, 400.0)?
+    assert_eq(s.opacity(1300), 1.0)?
+    assert_eq(s.wake(1400), Option.Some(1600 as u64))?
+    assert(s.opacity(3250) < 1.0)?
+    assert_eq(s.opacity(3500), 0.0)?
+    let (top, length) = s.thumb()
+    assert_eq(length, 40.0)?
+    assert_eq(top, 80.0)?
+}

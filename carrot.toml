@@ -1,0 +1,39 @@
+[workspace]
+members = ["packages/fastdir_locale", "packages/fastdir_settings", "packages/fastdir_updater", "packages/fastdir_core", "packages/fastdir_treemap", "packages/fastdir_cli", "packages/fastdir_ui"]
+default-members = [".", "packages/fastdir_cli"]
+
+[workspace.package]
+version = "0.4.1"
+edition = "2027"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+fastdir_locale = { path = "packages/fastdir_locale" }
+fastdir_settings = { path = "packages/fastdir_settings" }
+fastdir_updater = { path = "packages/fastdir_updater" }
+fastdir_core = { path = "packages/fastdir_core" }
+fastdir_treemap = { path = "packages/fastdir_treemap" }
+fastdir_cli = { path = "packages/fastdir_cli" }
+fastdir_ui = { path = "packages/fastdir_ui" }
+
+[package]
+name = "fastdir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fastdir_ui.workspace = true
+fastdir_updater.workspace = true
+fastdir_cli.workspace = true
+
+[target.windows.executable]
+subsystem = "windows"
+icon = "assets/fastdir.ico"
+manifest = "assets/fastdir.manifest"
+description = "FastDir - disk usage analyzer"
+company = "FastDir"
+product = "FastDir"
+
+[target.windows.link]
+libs = ["kernel32", "user32", "shell32", "advapi32", "secur32", "crypt32", "ncrypt", "bcrypt"]

@@ -1,0 +1,287 @@
+/// User-defined actions: the context menu's *Run* rows, confirmation, execution and output.
+
+use ops.PendingKind
+use std.path
+
+use fastdir_core.actions as commands
+use fastdir_core.actions.{ActionContext, CommandLine, RunOutput}
+use fastdir_core.model.{Subtree, Tree}
+use fastdir_core.scanner
+use fastdir_settings.{ActionAppliesTo, ActionDef}
+use radish.Element
+
+use app.{FastDir, Msg, act, mod_key}
+use icon.Icon
+use kit.{Entry, Look, fill_space, hflex, item}
+use overlay.{Alert, Dialog}
+
+/// One queued action for one selected item.
+struct ActionRun : Clone {
+    /// The action's configured name, for notifications and the output title.
+    name: String,
+    /// The item's name, shown in the queue.
+    item: String,
+    line: CommandLine,
+    show_output: bool,
+    refresh_after: bool,
+    /// Folder to re-scan when `refresh_after` is set.
+    target: String,
+}
+
+/// Keep long output readable, cutting on a character boundary.
+priv fn truncate_output(text: str, max: usize): String {
+    if text.len() <= max {
+        return text.to_string()
+    }
+    let mut end: usize = 0
+    for (i, _) in text.char_indices() {
+        if i > max {
+            break
+        }
+        end = i
+    }
+    let mut out = text[0..end].to_string()
+    out.push_str("\n…")
+    out
+}
+
+priv fn code_of(output: &RunOutput): String {
+    match output.code {
+        Option.Some(c) => "{c}",
+        Option.None => "?".to_string(),
+    }
+}
+
+FastDir {
+    /// Enabled actions that apply to the selection, in config order.
+    fn selected_actions(&self): List<(usize, ActionDef)> {
+        let mut out = List<(usize, ActionDef)>.new()
+        if self.selected_is_special() || self.settings.actions.is_empty() {
+            return out
+        }
+        let (_, fs, is_dir) = self.selected_fs_path() orelse return out
+        if !self.can_touch_selected() {
+            return out
+        }
+        let at = path.Path.new(fs)
+        let name = ActionContext.new(&at, is_dir).name
+        for i in 0..self.settings.actions.len() {
+            let a = &self.settings.actions[i]
+            let fits = match a.applies_to {
+                ActionAppliesTo.Dir => is_dir,
+                ActionAppliesTo.File => !is_dir,
+                ActionAppliesTo.Both => true,
+            }
+            let matches = match a.match_pattern {
+                Option.Some(p) => commands.matches_pattern(p, &at, is_dir, name),
+                Option.None => true,
+            }
+            if a.is_usable() && fits && matches {
+                out.push((i, (*a).clone()))
+            }
+        }
+        out
+    }
+
+    /// The *Run* submenu, empty when nothing applies.
+    fn run_rows(&self): List<Entry> {
+        let mut rows = List<Entry>.new()
+        for (ix, a) in self.selected_actions().into_iter() {
+            let label = match a.shortcut {
+                Option.Some(n) if n >= 1 && n <= 9 => "{a.name}   {mod_key()}+{n}",
+                _ => a.name.clone(),
+            }
+            rows.push(item(label, act(|app: &mut FastDir| app.run_action_ix(ix))).icon(Icon.Play).row())
+        }
+        rows
+    }
+
+    /// Ctrl+1 to 9: run the first matching action bound to that key.
+    fn run_action_shortcut(&mut self, n: u8) {
+        for (ix, a) in self.selected_actions().into_iter() {
+            if a.shortcut == Option.Some(n) {
+                self.run_action_ix(ix)
+                return
+            }
+        }
+    }
+
+    fn run_action_ix(&mut self, ix: usize) {
+        if ix >= self.settings.actions.len() {
+            return
+        }
+        let a = self.settings.actions[ix].clone()
+        if !a.is_usable() {
+            return
+        }
+        let targets = self.targets()
+        if targets.is_empty() {
+            return
+        }
+        if !self.targets_on_disk(&targets) {
+            self.notify_saved_missing()
+            return
+        }
+        let mut runs = List<ActionRun>.new()
+        for t in targets.into_iter() {
+            let ctx = ActionContext.new(&path.Path.new(t.fs), t.is_dir)
+            let line = CommandLine.expand(a.command, a.args.as_slice(), a.working_dir, a.shell, &ctx)
+            runs.push(ActionRun {
+                name: a.name.clone(),
+                item: ctx.name.clone(),
+                line,
+                show_output: a.show_output,
+                refresh_after: a.refresh_after,
+                target: if t.is_dir { t.fs.clone() } else { ctx.parent.as_str().to_string() },
+            })
+        }
+        if a.confirm {
+            self.confirm_actions(a.name, runs)
+        } else {
+            self.enqueue_actions(&runs)
+        }
+    }
+
+    /// Show every exact command line before anything runs.
+    priv fn confirm_actions(&mut self, name: str, runs: List<ActionRun>) {
+        let mut lines = String.new()
+        for i in 0..runs.len() {
+            if i > 0 {
+                lines.push_str("\n")
+            }
+            lines.push_str(runs[i].line.display())
+        }
+        let alert = Alert {
+            title: self.tr_fmt("set.actions.confirm_title", [("name", name)]),
+            about: self.tr_fmt("set.actions.confirm_body", [("commands", lines)]),
+            ok: self.tr("menu.run"),
+            danger: false,
+            cancel: self.tr("action.cancel"),
+        }
+        self.ask(alert, act(|app: &mut FastDir| app.enqueue_actions(&runs)))
+    }
+
+    /// Queue one operation per item, so multi-select actions run in order.
+    priv fn enqueue_actions(&mut self, runs: &List<ActionRun>) {
+        for i in 0..runs.len() {
+            let run = runs[i].clone()
+            let label = self.tr_fmt("set.actions.op_label", [("name", "{run.name}"), ("item", "{run.item}")])
+            self.enqueue(List<select.Target>.new(), PendingKind.Action { run }, label)
+        }
+    }
+
+    fn start_action_run(&mut self, label: String, run: ActionRun) {
+        // No totals: the progress bar stays indeterminate.
+        let _ = self.begin_op(label, 0, 0, false)
+        let options = self.scan_options()
+        let job = run.clone()
+        self.work(
+            || {
+                let result = job.line.run()
+                let node = if job.refresh_after {
+                    Option.Some(scanner.scan_subtree(&path.Path.new(job.target), &options))
+                } else {
+                    Option.None
+                }
+                (result, node)
+            },
+            |app: &mut FastDir, done: (Result<RunOutput, String>, Option<Subtree>)| {
+                let (result, node) = done
+                if let Option.Some(n) = node {
+                    app.splice_refreshed(run.target, n)
+                }
+                // Actions are not cancellable once spawned; keep the queue going.
+                let _ = app.end_op()
+                app.report_action(&run, result)
+                app.start_next_op()
+            },
+        )
+    }
+
+    /// Replace a folder's node with a fresh scan, keeping the cursor where it was when possible.
+    priv fn splice_refreshed(&mut self, folder: str, node: Subtree) {
+        let tree = self.tree.clone() orelse return
+        let fs = path.Path.new(folder)
+        let at = tree.get().read(|t: &Tree| t.find(&fs)) orelse return
+        if at.is_empty() {
+            // The scan root cannot be spliced in place.
+            self.start_scan(folder)
+            return
+        }
+        let select = self.splice_subtree(folder, node)
+        if let Option.Some(p) = select.clone() {
+            tree.get().write(|t: &mut Tree| {
+                    if let Option.Some(n) = t.get_mut(p.as_slice()) {
+                        n.set_expanded(true)
+                    }
+                })
+        }
+        match self.selected_fs_path() {
+            Option.Some((_, previous, _)) => self.tree_changed_keeping_selection(previous, select),
+            Option.None => self.tree_changed(select),
+        }
+    }
+
+    priv fn report_action(&mut self, run: &ActionRun, result: Result<RunOutput, String>) {
+        let failed = self.tr_fmt("set.actions.failed_title", [("name", "{run.name}")])
+        let output = match result {
+            Result.Ok(o) => o,
+            Result.Err(problem) => {
+                self.notify_error(failed, problem)
+                return
+            }
+        }
+        if run.show_output {
+            self.show_action_output(run, &output)
+        }
+        if !output.success {
+            let text = output.combined()
+            let shown = if text.is_empty() { self.tr("set.actions.no_output") } else { truncate_output(text, 1500) }
+            let body = self.tr_fmt("set.actions.failed_body", [("code", code_of(&output)), ("output", shown)])
+            self.notify_error(failed, body)
+        }
+    }
+
+    priv fn show_action_output(&mut self, run: &ActionRun, output: &RunOutput) {
+        let title = self.tr_fmt("set.actions.output_title", [("name", "{run.name}")])
+        let status = if output.success {
+            self.tr_fmt("set.actions.done", [("name", "{run.name}")])
+        } else {
+            self.tr_fmt("set.actions.exit_code", [("code", code_of(output))])
+        }
+        let text = output.combined()
+        let shown = if text.is_empty() { self.tr("set.actions.no_output") } else { truncate_output(text, 40000) }
+        let body = "{run.line.display()}\n\n{shown}"
+        self.open_dialog(
+            Dialog
+                .new(title, 760.0)
+                .body(|app: &FastDir, w: f64|: Element<Msg> {
+                    let ui = &app.ui
+                    let words = ui.paragraph(body, ui.style(12.0, ui.c.foreground, ui.c.background), w)
+                    let (high, room) = (kit.tall(&words), ui.s(420.0))
+                    if high <= room {
+                        return words
+                    }
+                    ui.scroll_box("action-output", words, w, high).width(w).height(room)
+                })
+                .footer(|app: &FastDir, w: f64|: Element<Msg> {
+                    let ui = &app.ui
+                    hflex(List.from([
+                            ui.label(status, ui.style(12.0, ui.c.muted_fg, ui.c.background)),
+                            fill_space(),
+                            ui
+                                .button("action-output-close")
+                                .look(Look.Outline)
+                                .label(app.tr("action.close"))
+                                .on(act(|app: &mut FastDir| app.close_dialog()))
+                                .build(),
+                        ]), 0.0)
+                }),
+        )
+    }
+}
+
+test "long output is cut on a character boundary" {
+    assert_eq(truncate_output("short", 10).as_str(), "short")?
+    assert_eq(truncate_output("ñañaña", 4).as_str(), "ña\n…")?
+}

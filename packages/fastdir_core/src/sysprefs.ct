@@ -1,0 +1,226 @@
+/// Operating-system accessibility preferences: reduced motion, high
+/// contrast and the "make text bigger" scale. Non-Windows platforms report
+/// the defaults.
+
+use fastdir_locale.wide.{encode_utf16_z}
+
+/// Accessibility preferences the user set in the OS.
+struct AccessibilityPrefs : Copy, Clone, Debug {
+    /// Animations should be skipped.
+    reduce_motion: bool,
+    /// A high-contrast theme is active.
+    high_contrast: bool,
+    /// Text size multiplier (1.0 = 100%).
+    text_scale: f32,
+}
+
+AccessibilityPrefs : Default {
+    fn default(): AccessibilityPrefs {
+        AccessibilityPrefs {
+            reduce_motion: false,
+            high_contrast: false,
+            text_scale: 1.0,
+        }
+    }
+}
+
+AccessibilityPrefs : Eq {
+    fn eq(&self, other: &AccessibilityPrefs): bool {
+        self.reduce_motion == other.reduce_motion
+            && self.high_contrast == other.high_contrast
+            && self.text_scale == other.text_scale
+    }
+}
+
+/// The system colours of an active high-contrast theme, as `(r, g, b)`.
+struct HighContrastColors : Copy, Clone, Eq, Debug {
+    /// Window background.
+    window: (u8, u8, u8),
+    /// Window text.
+    text: (u8, u8, u8),
+    /// Selection background.
+    highlight: (u8, u8, u8),
+    /// Selection text.
+    highlight_text: (u8, u8, u8),
+    /// Disabled / secondary text.
+    gray_text: (u8, u8, u8),
+    /// Hyperlinks.
+    hotlight: (u8, u8, u8),
+}
+
+priv struct HighContrastW : C, Copy, Clone {
+    cb_size: u32,
+    dw_flags: u32,
+    lpsz_default_scheme: CPtr<u16>,
+}
+
+c {
+    fn GetSysColor(index: i32): u32
+    fn SystemParametersInfoW(
+        ui_action: u32,
+        ui_param: u32,
+        pv_param: CPtr<CVoid>,
+        f_win_ini: u32,
+    ): i32
+    fn RegGetValueW(
+        hkey: CPtr<CVoid>,
+        lp_sub_key: CPtr<u16>,
+        lp_value: CPtr<u16>,
+        dw_flags: u32,
+        pdw_type: CPtr<u32>,
+        pv_data: CPtr<CVoid>,
+        pcb_data: CPtr<u32>,
+    ): i32
+    fn pow(base: f64, exp: f64): f64
+}
+
+/// The high-contrast palette, if a high-contrast theme is active.
+fn high_contrast_colors(): Option<HighContrastColors> {
+    if target.os == target.Os.Windows {
+        if !query().high_contrast {
+            return Option.None
+        }
+        let rgb = |index: i32|: (u8, u8, u8) {
+            let c = unsafe { GetSysColor(index) }
+            (
+                (c & 0xFF) as u8,
+                ((c >> 8) & 0xFF) as u8,
+                ((c >> 16) & 0xFF) as u8,
+            )
+        }
+        // COLOR_WINDOW (5), COLOR_WINDOWTEXT (8), COLOR_HIGHLIGHT (13),
+        // COLOR_HIGHLIGHTTEXT (14), COLOR_GRAYTEXT (17), COLOR_HOTLIGHT (26).
+        Option.Some(HighContrastColors {
+            window: rgb(5),
+            text: rgb(8),
+            highlight: rgb(13),
+            highlight_text: rgb(14),
+            gray_text: rgb(17),
+            hotlight: rgb(26),
+        })
+    } else {
+        Option.None
+    }
+}
+
+/// WCAG relative luminance of an sRGB colour.
+fn relative_luminance(rgb: (u8, u8, u8)): f64 {
+    let lin = |ch: u8|: f64 {
+        let c = ch as f64 / 255.0
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            unsafe { pow((c + 0.055) / 1.055, 2.4) }
+        }
+    }
+    0.2126 * lin(rgb.0) + 0.7152 * lin(rgb.1) + 0.0722 * lin(rgb.2)
+}
+
+/// WCAG contrast ratio between two colours (1.0 to 21.0).
+fn contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)): f64 {
+    let la = relative_luminance(a)
+    let lb = relative_luminance(b)
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// A text-scale percentage from the OS as a safe multiplier.
+fn text_scale_from_percent(percent: u32): f32 {
+    let v = percent as f32 / 100.0
+    if v < 1.0 {
+        1.0
+    } else if v > 2.25 {
+        2.25
+    } else {
+        v
+    }
+}
+
+/// Read the current preferences.
+fn query(): AccessibilityPrefs {
+    let mut prefs = AccessibilityPrefs.default()
+    if target.os == target.Os.Windows {
+        let spi_getclientareaanimation: u32 = 4162
+        let spi_gethighcontrast: u32 = 66
+        let hcf_highcontraston: u32 = 1
+        let rrf_rt_reg_dword: u32 = 16
+        let hkey_current_user: CPtr<CVoid> = unsafe { (-2147483647 as i64) as usize as CPtr<CVoid> }
+
+        let mut animations: i32 = 1
+        let ok_anim = unsafe {
+            SystemParametersInfoW(
+                spi_getclientareaanimation,
+                0,
+                &mut animations as CPtr<i32> as CPtr<CVoid>,
+                0,
+            )
+        }
+        if ok_anim != 0 {
+            prefs.reduce_motion = animations == 0
+        }
+
+        // sizeof(HIGHCONTRASTW) is 16 on 64-bit Windows (4 + 4 + 8), 12 on 32-bit.
+        let hc_size: u32 = if target.pointer_width == 64 { 16 } else { 12 }
+        let mut hc = HighContrastW {
+            cb_size: hc_size,
+            dw_flags: 0,
+            lpsz_default_scheme: unsafe { 0 as CPtr<u16> },
+        }
+        let ok_hc = unsafe {
+            SystemParametersInfoW(
+                spi_gethighcontrast,
+                hc.cb_size,
+                &mut hc as CPtr<HighContrastW> as CPtr<CVoid>,
+                0,
+            )
+        }
+        if ok_hc != 0 {
+            prefs.high_contrast = (hc.dw_flags & hcf_highcontraston) != 0
+        }
+
+        let subkey = encode_utf16_z(r#"Software\Microsoft\Accessibility"#)
+        let name = encode_utf16_z("TextScaleFactor")
+        let mut value: u32 = 0
+        let mut size: u32 = 4
+        let null_type = unsafe { 0 as CPtr<u32> }
+        let status = unsafe {
+            RegGetValueW(
+                hkey_current_user,
+                &subkey[0] as CPtr<u16>,
+                &name[0] as CPtr<u16>,
+                rrf_rt_reg_dword,
+                null_type,
+                &mut value as CPtr<u32> as CPtr<CVoid>,
+                &mut size as CPtr<u32>,
+            )
+        }
+        if status == 0 && value > 0 {
+            prefs.text_scale = text_scale_from_percent(value)
+        }
+    }
+    prefs
+}
+
+test "text_scale_is_clamped" {
+    assert_eq(text_scale_from_percent(100), 1.0)?
+    assert_eq(text_scale_from_percent(150), 1.5)?
+    assert_eq(text_scale_from_percent(50), 1.0)?
+    assert_eq(text_scale_from_percent(900), 2.25)?
+}
+
+test "contrast_ratio_matches_wcag_reference_values" {
+    let bw = contrast_ratio((0, 0, 0), (255, 255, 255))
+    let diff_bw = if bw > 21.0 { bw - 21.0 } else { 21.0 - bw }
+    assert(diff_bw < 0.000000001)?
+    let ww = contrast_ratio((255, 255, 255), (255, 255, 255))
+    let diff_ww = if ww > 1.0 { ww - 1.0 } else { 1.0 - ww }
+    assert(diff_ww < 0.000000001)?
+    // #767676 on white is the classic 4.54:1 AA boundary colour.
+    let r = contrast_ratio((0x76, 0x76, 0x76), (255, 255, 255))
+    assert(r >= 4.5 && r < 4.6)?
+}
+
+test "query_does_not_panic" {
+    let prefs = query()
+    assert(prefs.text_scale >= 1.0)?
+}

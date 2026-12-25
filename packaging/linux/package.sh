@@ -5,7 +5,8 @@
 #   packaging/linux/package.sh <version> [bin-dir] [out-dir]
 #
 #   version  release version without the leading "v" (e.g. 0.3.2)
-#   bin-dir  directory holding `fastdir` and `fastdir-cli` (default: target/release)
+#   bin-dir  directory holding `fastdir` and `fastdir_cli` (default:
+#            target/carrot/release/bin)
 #   out-dir  where the packages are written (default: dist)
 #
 # Needs a Debian/Ubuntu host (dpkg-shlibdeps computes the .deb dependencies)
@@ -14,7 +15,7 @@
 set -euo pipefail
 
 version=${1:?usage: package.sh <version> [bin-dir] [out-dir]}
-bin_dir=$(realpath "${2:-target/release}")
+bin_dir=$(realpath "${2:-target/carrot/release/bin}")
 mkdir -p "${3:-dist}"
 out_dir=$(realpath "${3:-dist}")
 nfpm=${NFPM:-nfpm}
@@ -31,7 +32,17 @@ trap 'rm -rf "$work"' EXIT
 # ----------------------------------------------------------------------
 stage="$work/root"
 install -Dm755 "$bin_dir/fastdir" "$stage/usr/bin/fastdir"
-install -Dm755 "$bin_dir/fastdir-cli" "$stage/usr/bin/fastdir-cli"
+install -Dm755 "$bin_dir/fastdir_cli" "$stage/usr/bin/fastdir-cli"
+# AccessKit for screen readers, loaded at run time (packaging/accesskit.sh).
+speech=${ACCESSKIT_DIR:-$repo/target/accesskit}
+for lib in "$speech"/libaccesskit-*.so; do
+    if [ ! -f "$lib" ]; then
+        echo "no AccessKit in $speech: run packaging/accesskit.sh linux first" >&2
+        exit 1
+    fi
+    install -Dm644 "$lib" "$stage/usr/lib/fastdir/$(basename "$lib")"
+done
+install -Dm644 "$speech/accesskit-LICENSE.txt" "$stage/usr/share/licenses/fastdir/accesskit-LICENSE.txt"
 install -Dm644 "$here/$app_id.desktop" "$stage/usr/share/applications/$app_id.desktop"
 install -Dm644 "$repo/assets/logo.svg" "$stage/usr/share/icons/hicolor/scalable/apps/$app_id.svg"
 for size in 16 24 32 48 64 128 256 512; do
@@ -60,12 +71,14 @@ echo "Linked libraries: ${needed[*]}"
 echo "Newest glibc symbol: $glibc"
 
 # Loaded with dlopen at run time, so invisible to objdump / dpkg-shlibdeps:
-# the Vulkan loader (rendering), Wayland and xkbcommon (windowing, input)
-# and fontconfig (font lookup).
-deb_extra=(libvulkan1 libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1)
-rpm_extra=("libvulkan.so.1()(64bit)" "libwayland-client.so.0()(64bit)"
-    "libxkbcommon.so.0()(64bit)" "libxkbcommon-x11.so.0()(64bit)"
-    "libfontconfig.so.1()(64bit)")
+# Wayland, X11 and xkbcommon (windowing, input), and fontconfig, FreeType and
+# HarfBuzz (font lookup and text).
+deb_extra=(libwayland-client0 libwayland-cursor0 libxkbcommon0 libx11-6 libxi6
+    libxcursor1 libfontconfig1 libfreetype6 libharfbuzz0b)
+rpm_extra=("libwayland-client.so.0()(64bit)" "libwayland-cursor.so.0()(64bit)"
+    "libxkbcommon.so.0()(64bit)" "libX11.so.6()(64bit)" "libXi.so.6()(64bit)"
+    "libXcursor.so.1()(64bit)" "libfontconfig.so.1()(64bit)"
+    "libfreetype.so.6()(64bit)" "libharfbuzz.so.0()(64bit)")
 
 mkdir -p "$work/shlibdeps/debian"
 echo "Source: fastdir" > "$work/shlibdeps/debian/control"
@@ -122,13 +135,9 @@ overrides:
   deb:
     depends:
 $(yaml_list "${deb_depends[@]}")
-    recommends:
-      - "mesa-vulkan-drivers | vulkan-icd"
   rpm:
     depends:
 $(yaml_list "${rpm_depends[@]}")
-    recommends:
-      - "mesa-vulkan-drivers"
 deb:
   fields:
     Bugs: https://github.com/enekocm7/fastdir/issues
@@ -148,8 +157,7 @@ if [ "${SKIP_APPIMAGE:-0}" != 1 ]; then
     mkdir -p "$appdir"
     cp -a "$stage/usr" "$appdir/"
     # linuxdeploy bundles the libraries that are not part of every desktop
-    # (its excludelist keeps glibc, the GPU drivers and the Vulkan loader
-    # out); the AppImage runtime sets $APPIMAGE, which the updater uses to
+    # (its excludelist keeps glibc and the GPU drivers out); the AppImage runtime sets $APPIMAGE, which the updater uses to
     # replace the file in place.
     (
         cd "$work"

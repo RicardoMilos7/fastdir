@@ -1,0 +1,83 @@
+//! The console a windowed `fastdir.exe` was started from.
+
+use fastdir_locale.wide.encode_utf16_z
+
+priv const ATTACH_PARENT_PROCESS: u32 = 4294967295
+priv const STD_INPUT_HANDLE: u32 = 4294967286
+priv const STD_OUTPUT_HANDLE: u32 = 4294967285
+priv const STD_ERROR_HANDLE: u32 = 4294967284
+/// `_O_BINARY`.
+priv const BINARY: i32 = 0x8000
+priv const GENERIC_READ_WRITE: u32 = 0xC0000000
+priv const FILE_SHARE_READ_WRITE: u32 = 3
+priv const OPEN_EXISTING: u32 = 3
+
+c {
+    fn AttachConsole(process_id: u32): i32
+    fn GetStdHandle(std_handle: u32): usize
+    fn SetStdHandle(std_handle: u32, handle: usize): i32
+    fn _open_osfhandle(handle: usize, flags: i32): i32
+    fn _dup2(from: i32, to: i32): i32
+    fn CreateFileW(
+        name: CPtr<u16>,
+        access: u32,
+        share: u32,
+        sec: CPtr<CVoid>,
+        creation: u32,
+        flags: u32,
+        template: usize,
+    ): usize
+}
+
+priv fn is_missing_handle(which: u32): bool {
+    let h = unsafe { GetStdHandle(which) }
+    let invalid: usize = 0 - 1
+    h == 0 || h == invalid
+}
+
+/// Connect a GUI-subsystem process to the console it was started from, so
+/// `fastdir scan ...` can print. Redirected handles (pipes, files) are
+/// inherited regardless and are left alone; only missing ones are pointed
+/// at the parent's console. A no-op elsewhere and when there is no parent
+/// console (e.g. started from Explorer).
+fn attach_parent_console() {
+    if target.os != target.Os.Windows {
+        return
+    }
+    let mut wanted = List<(u32, i32)>.new()
+    for (which, file) in [(STD_INPUT_HANDLE, 0), (STD_OUTPUT_HANDLE, 1), (STD_ERROR_HANDLE, 2)] {
+        if is_missing_handle(which) {
+            wanted.push((which, file))
+        }
+    }
+    if wanted.is_empty() {
+        return
+    }
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return
+        }
+        let invalid: usize = 0 - 1
+        for (which, file) in wanted.iter() {
+            let name = encode_utf16_z(if which == STD_INPUT_HANDLE { "CONIN$" } else { "CONOUT$" })
+            let h = CreateFileW(
+                &name[0] as CPtr<u16>,
+                GENERIC_READ_WRITE,
+                FILE_SHARE_READ_WRITE,
+                CPtr.null(),
+                OPEN_EXISTING,
+                0,
+                0,
+            )
+            if h != invalid {
+                let _ = SetStdHandle(which, h)
+                // Carrot reads and panics through the C library's file numbers, which a windowed
+                // program starts without.
+                let opened = _open_osfhandle(h, BINARY)
+                if opened >= 0 {
+                    let _ = _dup2(opened, file)
+                }
+            }
+        }
+    }
+}

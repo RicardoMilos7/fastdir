@@ -1,0 +1,175 @@
+use fastdir_locale
+
+const UNITS: [str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"]
+
+fn bytes(n: u64): String {
+    bytes_with(n, false)
+}
+
+/// Byte formatting with an explicit unit system.
+///
+/// `decimal` selects SI units (KB/MB, 1000-based, e.g. for users coming from
+/// macOS or drive manufacturers); otherwise binary units (KiB-style labels
+/// shown as KB/MB, 1024-based, the Windows convention) are used.
+fn bytes_with(n: u64, decimal: bool): String {
+    let base: f64 = if decimal { 1000.0 } else { 1024.0 }
+    let limit_dec: u64 = 1000
+    let limit_bin: u64 = 1024
+    if (n < limit_dec && decimal) || (n < limit_bin && !decimal) {
+        return "{n} B"
+    }
+    let mut v = n as f64
+    let mut u: usize = 0
+    while v >= base && u < UNITS.len() - 1 {
+        v = v / base
+        u += 1
+    }
+    let unit = UNITS[u]
+    if v >= 100.0 {
+        "{v:.0} {unit}"
+    } else if v >= 10.0 {
+        "{v:.1} {unit}"
+    } else {
+        "{v:.2} {unit}"
+    }
+}
+
+fn count(n: u64): String {
+    count_in(n, "en")
+}
+
+/// Integer with locale digit grouping (`1234567` -> `1,234,567` in English,
+/// `1.234.567` in German, `1 234 567` in French).
+fn count_in(n: u64, lang: str): String {
+    fastdir_locale.format_count(n, lang)
+}
+
+fn percent(part: u64, whole: u64): String {
+    percent_in(part, whole, "en")
+}
+
+/// Percentage with one decimal in the locale's decimal separator.
+fn percent_in(part: u64, whole: u64, lang: str): String {
+    fastdir_locale.format_percent(part, whole, lang)
+}
+
+fn date(unix: i64): String {
+    date_in(unix, "en")
+}
+
+/// Absolute timestamp in the locale's date order.
+fn date_in(unix: i64, lang: str): String {
+    fastdir_locale.format_date(unix, lang)
+}
+
+fn date_with(unix: i64, relative: bool): String {
+    date_with_in(unix, relative, "en")
+}
+
+/// Timestamp formatting: absolute (`2026-11-02 12:30`) or relative
+/// (`3 days ago`), for the file list's "Last Change" column.
+fn date_with_in(unix: i64, relative: bool, lang: str): String {
+    if unix <= 0 {
+        return String.new()
+    }
+    if !relative {
+        return fastdir_locale.format_date(unix, lang)
+    }
+    let now = time.SystemTime.now().unix_secs()
+    fastdir_locale.format_relative_secs(now.saturating_sub(unix), lang)
+}
+
+fn duration(d: time.Duration): String {
+    let s = d.as_secs_f64()
+    if s < 60.0 {
+        "{s:.1}s"
+    } else {
+        let mins = (s / 60.0) as u64
+        let secs = (s % 60.0) as u64
+        "{mins}m {secs:02}s"
+    }
+}
+
+test "bytes_uses_binary_units_and_sensible_precision" {
+    let kb: u64 = 1024
+    let five_gb: u64 = 5 * 1024 * 1024 * 1024
+    assert_eq(bytes(0), String.from("0 B"))?
+    assert_eq(bytes(1023), String.from("1023 B"))?
+    assert_eq(bytes(kb), String.from("1.00 KB"))?
+    assert_eq(bytes(10 * kb), String.from("10.0 KB"))?
+    assert_eq(bytes(150 * kb), String.from("150 KB"))?
+    assert_eq(bytes(five_gb), String.from("5.00 GB"))?
+}
+
+test "bytes_with_supports_decimal_units" {
+    let five_gb: u64 = 5000000000
+    assert_eq(bytes_with(999, true), String.from("999 B"))?
+    assert_eq(bytes_with(1000, true), String.from("1.00 KB"))?
+    assert_eq(bytes_with(1500, true), String.from("1.50 KB"))?
+    assert_eq(bytes_with(1024, true), String.from("1.02 KB"))?
+    assert_eq(bytes_with(1024, false), String.from("1.00 KB"))?
+    assert_eq(bytes_with(five_gb, true), String.from("5.00 GB"))?
+}
+
+test "count_groups_thousands" {
+    assert_eq(count(0), String.from("0"))?
+    assert_eq(count(999), String.from("999"))?
+    assert_eq(count(1000), String.from("1,000"))?
+    assert_eq(count(1234567), String.from("1,234,567"))?
+}
+
+test "percent_handles_empty_totals" {
+    assert_eq(percent(0, 0), String.from("—"))?
+    assert_eq(percent(1, 4), String.from("25.0%"))?
+    assert_eq(percent(2, 3), String.from("66.7%"))?
+}
+
+test "dates_before_the_epoch_are_blank" {
+    assert_eq(date(0), String.new())?
+    assert_eq(date(-1), String.new())?
+    assert(!date(1700000000).is_empty())?
+}
+
+test "relative_dates_count_back_from_now" {
+    let now = time.SystemTime.now().unix_secs()
+    assert_eq(date_with(0, true), String.new())?
+    assert_eq(date_with(now, true), String.from("just now"))?
+    assert_eq(date_with(now - 90, true), String.from("1 minute ago"))?
+    assert_eq(date_with(now - 3600, true), String.from("1 hour ago"))?
+    assert_eq(date_with(now - 3 * 86400, true), String.from("3 days ago"))?
+    assert_eq(date_with(now - 14 * 86400, true), String.from("2 weeks ago"))?
+    assert_eq(date_with(now - 400 * 86400, true), String.from("1 year ago"))?
+    assert(!date_with(1700000000, false).contains("ago"))?
+}
+
+test "durations_switch_to_minutes" {
+    assert_eq(duration(time.Duration.from_millis(1500)), String.from("1.5s"))?
+    assert_eq(duration(time.Duration.from_secs(61)), String.from("1m 01s"))?
+}
+
+test "format_edge_cases_are_deterministic" {
+    let mb: u64 = 1024 * 1024
+    let dec_mb: u64 = 1000000
+    let u64_max: u64 = 18446744073709551615
+    assert_eq(bytes(mb), String.from("1.00 MB"))?
+    assert_eq(bytes_with(dec_mb, true), String.from("1.00 MB"))?
+    assert_eq(bytes_with(dec_mb, false), String.from("977 KB"))?
+    assert(bytes(u64_max).ends_with("PB"))?
+    assert(bytes_with(u64_max, true).ends_with("PB"))?
+    assert_eq(count(1000000), String.from("1,000,000"))?
+    assert_eq(count(1000000000), String.from("1,000,000,000"))?
+    assert_eq(percent(1, 1), String.from("100.0%"))?
+    assert_eq(percent(0, 5), String.from("0.0%"))?
+    assert_eq(percent(1, 3), String.from("33.3%"))?
+    assert_eq(duration(time.Duration.from_secs(0)), String.from("0.0s"))?
+    assert_eq(duration(time.Duration.from_secs(59)), String.from("59.0s"))?
+    assert_eq(duration(time.Duration.from_secs(60)), String.from("1m 00s"))?
+    assert_eq(duration(time.Duration.from_secs(3600)), String.from("60m 00s"))?
+    let now = time.SystemTime.now().unix_secs()
+    assert_eq(date_with(now - 60, true), String.from("1 minute ago"))?
+    assert_eq(date_with(now - 120, true), String.from("2 minutes ago"))?
+    assert_eq(date_with(now - 2 * 3600, true), String.from("2 hours ago"))?
+    assert_eq(date_with(now - 8 * 86400, true), String.from("1 week ago"))?
+    assert_eq(date_with(now - 60 * 86400, true), String.from("2 months ago"))?
+    assert_eq(date_with(now - 2 * 365 * 86400, true), String.from("2 years ago"))?
+}
