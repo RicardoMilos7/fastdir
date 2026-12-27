@@ -15,6 +15,10 @@ FastDir scans drives and folders in parallel. Explore a treemap or sunburst
 chart to find large files, compare scans to see what grew, and review
 duplicate files before you remove them.
 
+![FastDir showing the Studio folder by size, a breakdown by file extension, and a color-coded treemap](assets/fastdir-screenshot.png)
+
+*Example scan using synthetic data. Each block represents a file, sized by its storage use and colored by extension.*
+
 ## Install
 
 Choose a package from the [latest release](https://github.com/enekocm7/fastdir/releases/latest).
