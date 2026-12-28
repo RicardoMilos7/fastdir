@@ -53,7 +53,7 @@ To build the packages locally (Debian/Ubuntu host with `dpkg-dev`,
 ```sh
 carrot build --release --locked
 packaging/accesskit.sh linux
-packaging/linux/package.sh 0.4.1 target/carrot/release/bin dist   # SKIP_APPIMAGE=1 to skip the AppImage
+packaging/linux/package.sh 0.5.0 target/carrot/release/bin dist   # SKIP_APPIMAGE=1 to skip the AppImage
 ```
 
 ### Decisions

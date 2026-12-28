@@ -1,5 +1,5 @@
 ; Inno Setup script for FastDir.
-; Build: iscc /DAppVersion=0.4.1 /DSourceExe=..\target\carrot\release\bin\fastdir.exe /DSourceCliExe=..\target\carrot\release\bin\fastdir_cli.exe /DSpeechDir=..\target\accesskit /DIconFile=..\assets\fastdir.ico fastdir.iss
+; Build: iscc /DAppVersion=0.5.0 /DSourceExe=..\target\carrot\release\bin\fastdir.exe /DSourceCliExe=..\target\carrot\release\bin\fastdir_cli.exe /DSpeechDir=..\target\accesskit /DIconFile=..\assets\fastdir.ico fastdir.iss
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
