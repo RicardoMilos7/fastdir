@@ -181,6 +181,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The macOS build of Carrot 0.13.2 loads Homebrew's Z3 library.
+      - name: Install Z3
+        run: brew install z3
+
       - name: Install Carrot
         run: |
           curl -fsSL https://raw.githubusercontent.com/RicardoMilos7/carrot/main/install.sh | sh

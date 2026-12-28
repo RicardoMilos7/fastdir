@@ -623,6 +623,9 @@ DirectWrite {
 
 /// The face name of the desktop's message font, as GPUI's `.SystemUIFont` resolves it.
 priv fn message_font(): List<u16> {
+    if target.os != target.Os.Windows {
+        return wide("Segoe UI")
+    }
     unsafe {
         // NONCLIENTMETRICSW: 504 bytes, with lfMessageFont at 408 and its face name 28 bytes in.
         let mut data = filled<u32>(126, 0)

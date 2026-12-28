@@ -1692,6 +1692,9 @@ AlignedBuf {
 }
 
 priv fn read_at(handle_raw: usize, offset: u64, buf: &mut List<u8>, dst_off: usize, total: usize): bool {
+    if target.os != target.Os.Windows {
+        return false
+    }
     let mut done: usize = 0
     let max_chunk: usize = 4294901760
     while done < total {
@@ -1725,6 +1728,9 @@ priv fn read_at(handle_raw: usize, offset: u64, buf: &mut List<u8>, dst_off: usi
 }
 
 priv fn ntfs_volume(p: &path.Path): Option<List<u16>> {
+    if target.os != target.Os.Windows {
+        return Option.None
+    }
     let abs_str = match fsops.absolute(p.as_str()) {
         Result.Ok(abs) => abs,
         Result.Err(_) => return Option.None,
@@ -1776,6 +1782,9 @@ priv fn ntfs_volume(p: &path.Path): Option<List<u16>> {
 }
 
 priv fn record_of(p: &path.Path): Option<u64> {
+    if target.os != target.Os.Windows {
+        return Option.None
+    }
     let abs = match fsops.absolute(p.as_str()) {
         Result.Ok(abs) => abs,
         Result.Err(_) => return Option.None,

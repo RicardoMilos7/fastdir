@@ -11,6 +11,7 @@
   freetype,
   harfbuzz,
   libxkbcommon,
+  openssl,
   wayland,
   xorg,
 }:
@@ -58,6 +59,8 @@ stdenv.mkDerivation {
     makeWrapper
     unzip
   ];
+
+  buildInputs = [ openssl ];
 
   buildPhase = ''
     runHook preBuild

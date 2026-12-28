@@ -215,6 +215,9 @@ priv const FILE_MUST_EXIST: u32 = 0x1000
 priv const FILE_SYSTEM_PATH: u32 = 0x80058000
 
 priv unsafe fn entry(library: str, name: str): CPtr<CVoid> {
+    if target.os != target.Os.Windows {
+        return 0 as CPtr<CVoid>
+    }
     let file = wide(library)
     let module = LoadLibraryW((&file[0]) as CPtr<u16>)
     let symbol = cstring.CString.from(name)
@@ -240,6 +243,9 @@ fn pick_path(folders: bool, button: str): Option<String> {
 }
 
 priv unsafe fn run_dialog(folders: bool, button: str): Option<String> {
+    if target.os != target.Os.Windows {
+        return Option.None
+    }
     let make = entry("ole32.dll", "CoCreateInstance") as c fn(
         CPtr<GUID>,
         CPtr<CVoid>,

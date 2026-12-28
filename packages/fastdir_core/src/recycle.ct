@@ -95,7 +95,7 @@ priv struct Apartment {
 
 Apartment : Drop {
     fn drop(&mut self) {
-        if self.entered {
+        if target.os == target.Os.Windows && self.entered {
             unsafe { CoUninitialize() }
         }
     }
@@ -138,6 +138,9 @@ priv fn shell_name(p: str): Result<String, String> {
 
 /// Move the file or folder at `p` to the Recycle Bin.
 fn recycle(p: str): Result<(), String> {
+    if target.os != target.Os.Windows {
+        return Result.Err(String.from("the Recycle Bin is only on Windows"))
+    }
     let name = encode_utf16_z(shell_name(p)?)
     let null = unsafe { 0 as CPtr<CVoid> }
     let (class, operation_id, item_id) = (FILE_OPERATION, IFILE_OPERATION, ISHELL_ITEM)

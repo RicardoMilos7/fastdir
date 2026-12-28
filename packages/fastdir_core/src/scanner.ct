@@ -1151,6 +1151,9 @@ fn named_streams(p: &path.Path): Streams {
 }
 
 priv fn named_streams_win(p: str): Streams {
+    if target.os != target.Os.Windows {
+        return Streams.new()
+    }
     let wide = wide_z(p)
     let bad = invalid_handle_val()
     let handle_raw = unsafe {
@@ -2819,6 +2822,9 @@ fn is_folder(p: str): bool {
 }
 
 priv fn file_attributes(p: str): u32 {
+    if target.os != target.Os.Windows {
+        return INVALID_ATTRIBUTES
+    }
     let mut wide: List<u16> = .with_capacity(p.len() + 5)
     wide_z_into(p, &mut wide)
     unsafe { GetFileAttributesW(&wide[0] as CPtr<u16>) }

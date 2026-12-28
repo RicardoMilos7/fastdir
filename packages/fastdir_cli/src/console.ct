@@ -30,6 +30,9 @@ c {
 }
 
 priv fn is_missing_handle(which: u32): bool {
+    if target.os != target.Os.Windows {
+        return false
+    }
     let h = unsafe { GetStdHandle(which) }
     let invalid: usize = 0 - 1
     h == 0 || h == invalid

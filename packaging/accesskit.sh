@@ -38,7 +38,15 @@ if [ "${sum%% *}" != "$sha256" ]; then
     exit 1
 fi
 
-unzip -qj "$work/$name.zip" "$name/lib/$inside" "$name/LICENSE-MIT" -d "$work/files"
+if command -v unzip > /dev/null; then
+    unzip -qj "$work/$name.zip" "$name/lib/$inside" "$name/LICENSE-MIT" -d "$work/files"
+else
+    # Windows runners have no unzip, but the tar that comes with Windows reads zip files.
+    mkdir "$work/files"
+    "$(cygpath "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$work/$name.zip")" \
+        -C "$(cygpath -w "$work/files")" --strip-components 1 "$name/lib/$inside" "$name/LICENSE-MIT"
+    mv "$work/files/lib/$inside" "$work/files/"
+fi
 mkdir -p "$out_dir"
 mv "$work/files/$(basename "$inside")" "$out_dir/$file"
 mv "$work/files/LICENSE-MIT" "$out_dir/accesskit-LICENSE.txt"
