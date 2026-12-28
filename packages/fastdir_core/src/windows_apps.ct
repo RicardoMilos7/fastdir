@@ -17,7 +17,7 @@ use std.sync.RwLock
 use fastdir_locale.wide.{encode_utf16_z}
 
 use model.{Arena, DirBuilder, Subtree, Tree}
-use scanner.{Progress, ScanObserver, ScanOptions, replay, scan_subtree}
+use scanner.{Progress, ScanObserver, ScanOptions, is_folder, replay, scan_subtrees}
 
 /// The folder name Windows keeps Store packages in.
 const WINDOWS_APPS: str = "WindowsApps"
@@ -168,6 +168,33 @@ fn unreadable_windows_apps(tree: &Tree): List<path.Path> {
     out
 }
 
+/// Whether each of `paths` is a folder. There are hundreds of registered packages and every check
+/// waits for the disk, so some threads share them.
+priv fn existing_folders(paths: [path.Path]): List<bool> {
+    let found: List<AtomicBool> = paths.iter().map(|_| AtomicBool.new(false)).collect()
+    let next = AtomicUsize.new(0)
+    let look = || {
+        loop {
+            let i = next.fetch_add(1)
+            if i >= paths.len() {
+                break
+            }
+            found[i].store(is_folder(paths[i].as_str()))
+        }
+    }
+    let workers = (paths.len() / 16).min(16)
+    if workers < 2 {
+        look()
+    } else {
+        thread.scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| look())
+            }
+        })
+    }
+    found.iter().map(|f| f.load()).collect()
+}
+
 /// The package folders named in `names` that exist inside the unreadable
 /// `WindowsApps` folders of `tree` and are not in the tree yet.
 fn package_dirs(tree: &Tree, names: [String]): List<PackageDir> {
@@ -181,20 +208,15 @@ fn package_dirs(tree: &Tree, names: [String]): List<PackageDir> {
                 }
             }
         }
+        let mut wanted: List<path.Path> = .with_capacity(names.len())
         for name in names {
-            if !is_plain_name(name) {
-                continue
+            if is_plain_name(name) && !present.contains(&name.to_lowercase()) {
+                wanted.push(parent.join(name))
             }
-            let lower = name.to_lowercase()
-            if present.contains(&lower) {
-                continue
-            }
-            let full = parent.join(name)
-            let is_dir = match fs.metadata(full.as_str()) {
-                Result.Ok(m) => m.is_dir(),
-                Result.Err(_) => false,
-            }
-            if is_dir {
+        }
+        let there = existing_folders(wanted.as_slice())
+        for (i, full) in wanted.into_iter().enumerate() {
+            if there[i] {
                 out.push(PackageDir {
                     parent: parent.clone(),
                     path: full,
@@ -205,21 +227,20 @@ fn package_dirs(tree: &Tree, names: [String]): List<PackageDir> {
     out
 }
 
-/// Scan each package folder. Stops early (returning what it has) once
-/// `progress` is cancelled. Does not touch any tree, so it can run without
-/// holding a lock on a live one.
+/// Scan the package folders, all on one thread pool; none once `progress` is
+/// cancelled. Does not touch any tree, so it can run without holding a lock
+/// on a live one.
 fn scan_packages(dirs: [PackageDir], options: &ScanOptions, progress: &Progress): List<(path.Path, Subtree)> {
     let mut out: List<(path.Path, Subtree)> = .with_capacity(dirs.len())
+    if progress.cancelled() {
+        return out
+    }
+    let mut paths: List<path.Path> = .with_capacity(dirs.len())
     for dir in dirs {
-        if progress.cancelled() {
-            break
-        }
-        let cur_path = dir.path.as_str()
-        progress.current.lock(|cur: &mut String| {
-            cur.clear()
-            cur.push_str(cur_path)
-        })
-        out.push((dir.parent.clone(), scan_subtree(&dir.path, options)))
+        paths.push(dir.path.clone())
+    }
+    for (i, sub) in scan_subtrees(paths.as_slice(), options, progress).into_iter().enumerate() {
+        out.push((dirs[i].parent.clone(), sub))
     }
     out
 }

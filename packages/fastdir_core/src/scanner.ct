@@ -183,6 +183,7 @@ priv const OPEN_EXISTING: u32 = 3
 priv const FILE_FLAG_BACKUP_SEMANTICS: u32 = 33554432
 priv const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 2097152
 priv const INVALID_FILE_SIZE: u32 = 4294967295
+priv const INVALID_ATTRIBUTES: u32 = 4294967295
 priv const ERROR_INVALID_FUNCTION: u32 = 1
 priv const ERROR_NO_MORE_FILES: u32 = 18
 priv const ERROR_NOT_SUPPORTED: u32 = 50
@@ -2774,6 +2775,144 @@ fn scan_subtree(p: &path.Path, options: &ScanOptions): Subtree {
     scan_detached(p, name, &progress, options, no_obs)
 }
 
+/// Scan several folders on one thread pool, each into its own subtree; the results are in the
+/// order of `paths`. Much faster than one `scan_subtree` after another when there are many small
+/// ones. A file hard-linked into more than one of them is counted once. When `progress` is
+/// cancelled the folders not listed yet stay empty.
+fn scan_subtrees(paths: [path.Path], options: &ScanOptions, progress: &Progress): List<Subtree> {
+    // File ids are only unique within a volume, so each volume gets a scan of its own.
+    let mut groups: List<(Option<String>, List<usize>)> = .new()
+    let mut parents = Map<String, Option<String>>.new()
+    for i in 0..paths.len() {
+        let key = volume_of(&paths[i], &mut parents)
+        match groups.iter().position(|g| g.0 == key) {
+            Option.Some(at) => groups[at].1.push(i),
+            Option.None => groups.push((key, List.from([i]))),
+        }
+    }
+    let mut out: List<Option<Subtree>> = .with_capacity(paths.len())
+    for _ in 0..paths.len() {
+        out.push(Option.None)
+    }
+    for (_, members) in groups.into_iter() {
+        scan_group(paths, members.as_slice(), options, progress, &mut out)
+    }
+    out.into_iter().filter_map(|sub: Option<Subtree>| sub).collect()
+}
+
+/// Whether there is a folder at `p`, or a link to one. A single system call for ordinary folders,
+/// unlike `fs.metadata`, which goes through a helper thread.
+fn is_folder(p: str): bool {
+    if target.os == target.Os.Windows {
+        let attrs = file_attributes(p)
+        if attrs == INVALID_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return false
+        }
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            return true
+        }
+    }
+    match fs.metadata(p) {
+        Result.Ok(m) => m.is_dir(),
+        Result.Err(_) => false,
+    }
+}
+
+priv fn file_attributes(p: str): u32 {
+    let mut wide: List<u16> = .with_capacity(p.len() + 5)
+    wide_z_into(p, &mut wide)
+    unsafe { GetFileAttributesW(&wide[0] as CPtr<u16>) }
+}
+
+/// The key of the volume the folder at `p` is really on. Only links are resolved one by one;
+/// everything else is on the volume of its parent, which `parents` remembers.
+priv fn volume_of(p: &path.Path, parents: &mut Map<String, Option<String>>): Option<String> {
+    if target.os != target.Os.Windows {
+        return Option.None
+    }
+    let attrs = file_attributes(p.as_str())
+    let is_link = attrs == INVALID_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    let Option.Some(parent) = p.parent() else {
+        return real_volume(p.as_str())
+    }
+    if is_link {
+        return real_volume(p.as_str())
+    }
+    let key = parent.as_str().to_string()
+    if let Option.Some(known) = parents.get(&key) {
+        return (*known).clone()
+    }
+    let volume = real_volume(key)
+    parents.insert(key, volume.clone())
+    volume
+}
+
+priv fn real_volume(p: str): Option<String> {
+    match fs.canonicalize(p) {
+        Result.Ok(real) => volume_key(real),
+        Result.Err(_) => volume_key(p),
+    }
+}
+
+/// Scan the `members` of `paths`, which are all on one volume, and put each result at its index.
+priv fn scan_group(
+    paths: [path.Path],
+    members: [usize],
+    options: &ScanOptions,
+    progress: &Progress,
+    out: &mut List<Option<Subtree>>,
+) {
+    let links = LinkTracker.new()
+    let ctx = ScanContext.for_scan(&paths[members[0]], options)
+    let mut roots: List<ScanRoot> = .with_capacity(members.len())
+    let mut own_arenas: List<Mutex<Arena>> = .with_capacity(members.len())
+    let mut nodes: List<Mutex<Option<Node>>> = .with_capacity(members.len())
+    let mut owners: List<u16> = .with_capacity(members.len())
+    for i in members {
+        let p = paths[i].as_str()
+        let owner = match ctx.owners.clone() {
+            Option.Some(col) => col.get().owner_of_root(p),
+            Option.None => NO_OWNER,
+        }
+        roots.push(ScanRoot {
+            path: p.to_string(),
+            modified: 0,
+            owner: owner,
+            volume: ctx.root_info.clone(),
+        })
+        own_arenas.push(Mutex<Arena>.new(Arena.new()))
+        nodes.push(Mutex<Option<Node>>.new(Option.None))
+        owners.push(owner)
+    }
+    let mut arenas: List<&Mutex<Arena>> = .with_capacity(members.len())
+    for i in 0..own_arenas.len() {
+        arenas.push(&own_arenas[i])
+    }
+    let no_obs: Option<&NoObserver> = Option.None
+    scan_roots(roots, arenas.as_slice(), progress, &links, &ctx, no_obs, |i: usize, node: Node| {
+        nodes[i].lock(|n: &mut Option<Node>| { *n = Option.Some(node) })
+    })
+    for (k, i) in members.iter().enumerate() {
+        let mut arena = own_arenas[k].lock(|a: &mut Arena|: Arena { mem.replace(a, Arena.new()) })
+        let Option.Some(node) = nodes[k].lock(|n: &mut Option<Node>|: Option<Node> { mem.take(n) }) else {
+            continue
+        }
+        let name = match paths[i].file_name() {
+            Option.Some(nm) => nm,
+            Option.None => paths[i].as_str().to_string(),
+        }
+        out[i] = Option.Some(
+            match ctx.owners.clone() {
+                Option.Some(col) => {
+                    arena.set_owners(col.get().snapshot())
+                    Subtree.new_owned(arena, name, node, owners[k])
+                }
+                Option.None => Subtree.new(arena, name, node),
+            },
+        )
+    }
+}
+
 /// Report the finished folder at `at` (an index path in `tree`) and
 /// everything below it to `observer`, in the order a scan would: each
 /// folder's files, then its sub-folders, then the folder itself. Does
@@ -3060,6 +3199,36 @@ test "scan_live_keeps_owner_indices_aligned_across_folders" {
             Result.Ok(())
         })?
 
+    let _ = fs.remove_dir_all(dir.as_str())
+    return Result.Ok(())
+}
+
+test "scan_subtrees_matches_one_scan_per_folder" {
+    let dir = make_temp_dir("subtrees")
+    let mut paths: List<path.Path> = .new()
+    for i in 0..(40 as usize) {
+        let pkg = dir.join("pkg{i}")
+        let _ = fs.create_dir_all(pkg.join("a").join("b").as_str())
+        write_zeros(&pkg.join("top.bin"), 10 + i)
+        write_zeros(&pkg.join("a").join("b").join("deep.bin"), 100 * i)
+        paths.push(pkg)
+    }
+    paths.push(dir.join("missing"))
+    let options = ScanOptions.new()
+    let progress = Progress.new()
+    let subs = scan_subtrees(paths.as_slice(), &options, &progress)
+    assert_eq(subs.len(), paths.len())?
+    for (i, sub) in subs.iter().enumerate() {
+        let alone = scan_subtree(&paths[i], &options)
+        assert_eq(sub.root().size, alone.root().size)?
+        assert_eq(sub.root().files, alone.root().files)?
+        assert_eq(sub.root().dirs, alone.root().dirs)?
+    }
+    assert_eq(subs[7].root().size, 717)?
+    assert_eq(subs[40].root().size, 0)?
+    assert_eq(progress.errors.load(), 1)?
+    let none: List<path.Path> = .new()
+    assert(scan_subtrees(none.as_slice(), &options, &progress).is_empty())?
     let _ = fs.remove_dir_all(dir.as_str())
     return Result.Ok(())
 }

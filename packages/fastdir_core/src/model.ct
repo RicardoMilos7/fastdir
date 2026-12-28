@@ -2564,27 +2564,41 @@ Tree {
         let Option.Some(start_ref) = self.get(p) else {
             return out
         }
-        let mut start_path = List<u32>.with_capacity(p.len())
-        start_path.extend_from_slice(p)
-        let mut stack = List<(Node, NodePath)>.new()
-        stack.push((*start_ref, start_path))
-        while let Option.Some((node, cur)) = stack.pop() {
-            if !node.is_dir() {
-                continue
-            }
-            if node.error() {
-                out.push(cur.clone())
-            }
+        if !start_ref.is_dir() {
+            return out
+        }
+        let mut cur = List<u32>.with_capacity(p.len() + 32)
+        cur.extend_from_slice(p)
+        if start_ref.error() {
+            out.push(cur.clone())
+        }
+        // The open folders from the start down to the current one, each with the index of its next
+        // child. `cur` is the path of the last one.
+        let mut stack = List<(Node, usize)>.new()
+        stack.push((*start_ref, 0))
+        while let Option.Some((node, from)) = stack.pop() {
             let kids = self.children(&node)
-            let mut i = kids.len()
-            while i > 0 {
-                i -= 1
-                let child = kids[i]
-                if child.is_dir() {
-                    let mut cp = cur.clone()
-                    cp.push(i as u32)
-                    stack.push((child, cp))
+            let mut deeper = false
+            for i in from..kids.len() {
+                let child = &kids[i]
+                if !child.is_dir() || (child.dirs == 0 && !child.error()) {
+                    continue
                 }
+                cur.push(i as u32)
+                if child.error() {
+                    out.push(cur.clone())
+                }
+                // Without folders below it there is nothing more to find in this one.
+                if child.dirs > 0 {
+                    stack.push((node, i + 1))
+                    stack.push((*child, 0))
+                    deeper = true
+                    break
+                }
+                let _ = cur.pop()
+            }
+            if !deeper {
+                let _ = cur.pop()
             }
         }
         out
@@ -3402,6 +3416,37 @@ test "shadow_copies_take_what_metadata_leaves" {
     assert_eq(tree.shadow_copy_bytes(), Option.Some(10 as u64))?
     assert(tree.unknown_bytes().is_none())?
     assert_eq(tree.root().size, 200 as u64)?
+}
+
+test "unreadable_dirs_returns_to_the_folders_above" {
+    let mut arena = Arena.new()
+    let folder = |arena: &mut Arena, denied: bool, kids: List<(str, Node)>|: Node {
+        let mut b = DirBuilder.new(0)
+        if denied {
+            b.set_error()
+        }
+        for (name, node) in kids.into_iter() {
+            b.add_dir(name, node)
+        }
+        b.commit(arena)
+    }
+    let empty = folder(&mut arena, false, List.new())
+    let locked = folder(&mut arena, true, List.new())
+    let deep = folder(&mut arena, false, List.from([("empty", empty), ("locked", locked)]))
+    let partly = folder(&mut arena, true, List.from([("locked", locked)]))
+    let a = folder(&mut arena, false, List.from([("deep", deep), ("partly", partly), ("empty", empty)]))
+    let root = folder(&mut arena, false, List.from([("a", a), ("empty", empty), ("z", locked)]))
+    let tree = Tree.new(Subtree.new(arena, "r", root), path.Path.new("/r"))
+
+    let mut found: List<String> = .new()
+    for at in tree.unreadable_dirs().iter() {
+        let p = tree.fs_path(at.as_slice()).unwrap()
+        found.push(p.as_str().replace("\\", "/"))
+    }
+    found.sort()
+    assert_eq(found.join(" "), String.from("/r/a/deep/locked /r/a/partly /r/a/partly/locked /r/z"))?
+    let at = tree.find(&path.Path.new("/r/a")).unwrap()
+    assert_eq(tree.unreadable_dirs_in(at.as_slice()).len(), 3)?
 }
 
 test "unreadable_dirs_lists_error_folders_in_order" {
