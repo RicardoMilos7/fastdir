@@ -223,13 +223,17 @@ FastDir {
     priv fn results_room(&self): f64 {
         let ui = &self.ui
         let mut room = self.height - self.ui.px(TITLE_BAR_H) - ui.s(42.0) - ui.s(26.0)
+        (room - self.banner_height()).max(0.0)
+    }
+
+    /// Height of the banner above the results, 0 without one.
+    fn banner_height(&self): f64 {
         for el in [self.compare_banner(self.width), self.saved_banner(self.width), self.elevate_banner(self.width)] {
             if let Option.Some(b) = el {
-                room -= tall(&b)
-                break
+                return tall(&b)
             }
         }
-        room.max(0.0)
+        0.0
     }
 
     /// Once the results have been on screen, the panels keep their proportions when a banner
@@ -275,7 +279,7 @@ FastDir {
             Phase.Ready => self.last_errors,
             Phase.Home => 0,
         }
-        if errors == 0 {
+        if errors == 0 || self.unreadable_dismissed {
             return Option.None
         }
         let ui = &self.ui
@@ -304,6 +308,7 @@ FastDir {
                     .on(act(|app: &mut FastDir| app.restart_here())),
             )
         }
+        buttons.push(self.dismiss_unreadable(ui))
         let mut lines = List<(String, u32)>.new()
         lines.push((self.tr_fmt("banner.limited", [("errors", self.count(errors))]), ui.c.warning))
         Option.Some(self.banner(width, fade(ui.c.warning, 0.12), lines, buttons))

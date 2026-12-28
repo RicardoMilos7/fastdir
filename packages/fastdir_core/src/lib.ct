@@ -19,6 +19,7 @@ use mft
 use model
 use page
 use recycle
+use remove
 use scanfile
 use scanner
 use sysprefs

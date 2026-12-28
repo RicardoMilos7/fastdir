@@ -253,9 +253,9 @@ FastDir {
     }
 
     /// The search field of the toolbar.
-    fn search_field(&self, ui: &Ui): Element<Msg> {
+    fn search_field(&self, ui: &Ui, width: f64): Element<Msg> {
         ui
-            .field("search", ui.s(240.0))
+            .field("search", width)
             .size(Size.Small)
             .hint(self.mod_tip("search.placeholder"))
             .cleanable(self.tr("action.clear"))

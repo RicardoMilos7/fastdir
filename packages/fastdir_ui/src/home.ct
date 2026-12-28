@@ -16,7 +16,7 @@ use radish.{Align, CursorIcon, DisplayList, Effect, Element, Input, Kind, Rect, 
 use app.{FastDir, Msg, Phase, Scanning, act, is_folder}
 use colors.{fade, over}
 use icon.Icon
-use kit.{Look, Size, gap, hflex, leaf, press_events, tall}
+use kit.{Btn, Look, Size, gap, hflex, leaf, press_events, tall}
 use lists.ListTab
 use overlay.Tone
 use paint.{At, BOLD, SEMIBOLD, Ui}
@@ -87,6 +87,7 @@ FastDir {
             expected,
         })
         self.saved = Option.None
+        self.unreadable_dismissed = false
         self.scan_root = Option.Some(root.clone())
         self.settings.startup.last_path = Option.Some(root.clone())
         self.settings.save()
@@ -508,7 +509,7 @@ FastDir {
                 ]), ui.s(12.0)))
         let tiny = ui.style(12.0, ui.c.muted_fg, bg)
         parts.push(ui.boxed_text(p.current, tiny, ui.s(760.0), ui.line_height(tiny.size), At.Center))
-        if p.errors > 0 {
+        if p.errors > 0 && !self.unreadable_dismissed {
             let warn = ui.style(12.0, ui.c.warning, bg)
             // The line is centred beside a taller button, which can leave another half pixel.
             let spare = (ui.s(24.0) - ui.line_height(warn.size)) / 2.0
@@ -528,6 +529,7 @@ FastDir {
                         .build(),
                 )
             }
+            row.push(self.dismiss_unreadable(ui).build())
             parts.push(hflex(row, ui.s(12.0)))
         }
         parts.push(
@@ -541,6 +543,17 @@ FastDir {
                 .build(),
         )
         parts
+    }
+
+    /// Closes the warning about unreadable folders for this scan.
+    fn dismiss_unreadable(&self, ui: &Ui): Btn {
+        ui
+            .button("dismiss-unreadable")
+            .look(Look.Ghost)
+            .size(Size.Small)
+            .icon(Icon.Close)
+            .tooltip(self.tr("action.close"))
+            .on(act(|app: &mut FastDir| { app.unreadable_dismissed = true }))
     }
 
     priv fn stat_card(&self, key: str, value: String): Element<Msg> {

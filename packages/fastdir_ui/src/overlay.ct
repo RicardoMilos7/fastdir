@@ -811,6 +811,9 @@ FastDir {
         let open = self.notice_over.is_some()
         let mut cards = List<(Element<Msg>, f64)>.new()
         let mut top = 0.0
+        // Below a banner, whose buttons are at the same end of the window.
+        let banner = if self.is_ready() { self.banner_height() } else { 0.0 }
+        let begin = ui.px(TITLE_BAR_H) + 16.0 + if banner > 0.0 { ui.s(42.0) + banner } else { 0.0 }
         // Newest first: it is in front, at the top of the stack.
         for rank in 0..count {
             let n = &self.notices[count - 1 - rank]
@@ -833,7 +836,7 @@ FastDir {
             let y = if open { top } else { rank as f64 * NOTICE_STEP }
             top += h + NOTICE_STEP
             let x = self.width - 16.0 - NOTICE_W + inset
-            cards.push((card.at(x - 32.0, self.ui.px(TITLE_BAR_H) + 16.0 + y + slide - 32.0), h))
+            cards.push((card.at(x - 32.0, begin + y + slide - 32.0), h))
         }
         while let Option.Some((card, _)) = cards.pop() {
             out.push(card)

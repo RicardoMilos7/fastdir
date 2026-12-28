@@ -7,6 +7,7 @@ priv use std.sync.RwLock
 priv use std.time
 
 priv use fastdir_core.model.{Arena, DirBuilder, Subtree, Tree}
+priv use fastdir_core.scanner.Progress
 priv use fastdir_settings.Settings
 priv use radish.{
     AccessNode,
@@ -23,7 +24,7 @@ priv use radish.{
     check_accessibility,
 }
 
-priv use app.{FastDir, Msg, act}
+priv use app.{FastDir, Msg, Phase, Scanning, act}
 priv use overlay
 
 /// A window with its own empty settings folder: tests run in an empty directory of their own.
@@ -177,6 +178,109 @@ test "renaming focuses its field with the name selected and renames on Enter" {
     assert(d.program.model.dialogs.is_empty())?
     assert(fs.exists("data/renamed"))?
     assert(!fs.exists("data/{old}"))?
+    finish(&mut d)
+}
+
+/// Check that the toolbar shows all its buttons in a window `width` wide, with the progress
+/// between them.
+priv fn toolbar_fits(d: &mut Driver<FastDir, Msg>, width: f64): Result<()> {
+    d.resize(width, 920.0, 1.0)
+    d.program.model.window_changed(width, 920.0, 1.0, false)
+    send(d, Msg.Noop)
+    show(d)
+    let mut end = 0.0
+    for key in [
+        "drives",
+        "search",
+        "hide-empty",
+        "op-progress",
+        "scan-progress",
+        "busy",
+        "home",
+        "settings",
+        "more",
+        "theme",
+    ] {
+        let Option.Some(id) = d.find_key(key) else {
+            // Only the progress may be left out.
+            assert(key == "op-progress" || key == "scan-progress" || key == "busy", "no {key} at {width}")?
+            continue
+        }
+        let at = d.bounds(id).unwrap()
+        assert(at.x >= end, "{key} starts at {at.x}, before {end}, at {width}")?
+        end = at.x + at.width
+    }
+    assert(end <= width, "the toolbar ends at {end} of {width}")?
+    return Result.Ok(())
+}
+
+test "the toolbar fits narrow windows while something runs" {
+    let mut d = window()
+    let progress = Shared.new(Progress.new())
+    progress.get().files.store(1873204)
+    d.program.model.phase = Phase.Scanning(Scanning {
+        progress: progress,
+        root: "C:\\".to_string(),
+        started: time.Instant.now(),
+        expected: Option.Some(1000),
+    })
+    let widths = [900.0, 1000.0, 1130.0, 1250.0, 1440.0]
+    for width in widths {
+        toolbar_fits(&mut d, width)?
+        assert(d.find_key("scan-progress").is_some() || width < 1100.0, "no progress at {width}")?
+    }
+    d.program.model.busy = Option.Some("Comparing this scan with an older one that has a long name".to_string())
+    for width in widths {
+        toolbar_fits(&mut d, width)?
+    }
+}
+
+test "the warning about unreadable folders can be closed until the next scan" {
+    let mut d = scanned()
+    // The card saying that the scan is complete is in its place at once, and must not cover the button.
+    d.program.model.reduce_motion = true
+    d.program.model.last_errors = 3
+    send(&mut d, Msg.Noop)
+    show(&mut d)
+    assert(d.find_key("show-unreadable").is_some())?
+    assert(d.click("dismiss-unreadable"))?
+    show(&mut d)
+    assert(d.find_key("show-unreadable").is_none())?
+    finish(&mut d)
+
+    // On the scanning page, and still closed once the results show.
+    let progress = Shared.new(Progress.new())
+    progress.get().errors.store(3)
+    let model = &mut d.program.model
+    model.unreadable_dismissed = false
+    model.settings.scan.show_partial_results = false
+    model.phase = Phase.Scanning(Scanning {
+        progress: progress,
+        root: "C:\\".to_string(),
+        started: time.Instant.now(),
+        expected: Option.None,
+    })
+    send(&mut d, Msg.Noop)
+    show(&mut d)
+    assert(d.click("dismiss-unreadable"))?
+    show(&mut d)
+    assert(d.find_key("dismiss-unreadable").is_none())?
+    assert(d.find_key("stop-scan").is_some())?
+    d.program.model.phase = Phase.Ready
+    send(&mut d, Msg.Noop)
+    show(&mut d)
+    assert(d.find_key("dismiss-unreadable").is_none())?
+
+    let root = d.program.model.scan_root.clone().unwrap()
+    send(&mut d, act(|app: &mut FastDir| app.start_scan(root)))
+    assert(!d.program.model.unreadable_dismissed)?
+    for _ in 0..500 {
+        if d.program.model.is_ready() {
+            break
+        }
+        time.sleep(time.Duration.from_millis(10))
+        d.advance(10)
+    }
     finish(&mut d)
 }
 

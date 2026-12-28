@@ -1,0 +1,607 @@
+use std.atomic.AtomicUsize
+/// Permanent deletes on several threads.
+///
+/// Every folder is listed once, which also tells what each entry is and how big. Its files are
+/// removed in batches any thread can take, and the folder goes when nothing is left below it.
+/// Whatever a direct system call cannot remove gets a second, slower try that clears the
+/// read-only attribute and knows the reason when it fails.
+use std.encoding
+
+use fastdir_locale.{io_text}
+
+use fsops.{DeleteReport, OpProgress, absolute, is_not_found, retry_remove_dir, retry_remove_file}
+use scanner.{
+    CloseHandle,
+    CreateFileW,
+    Win32FindDataW,
+    invalid_handle_val,
+    is_dot_wide,
+    join_path_str,
+    wide_z,
+    wide_z_into,
+}
+
+c {
+    fn DeleteFileW(name: CPtr<u16>): i32
+    fn RemoveDirectoryW(name: CPtr<u16>): i32
+    fn FindFirstFileExW(
+        lp_file_name: CPtr<u16>,
+        f_info_level_id: i32,
+        lp_find_file_data: CPtr<CVoid>,
+        f_search_op: i32,
+        lp_search_filter: CPtr<CVoid>,
+        dw_additional_flags: u32,
+    ): CPtr<CVoid>
+    fn FindNextFileW(h_find_file: CPtr<CVoid>, lp_find_file_data: CPtr<CVoid>): i32
+    fn FindClose(h_find_file: CPtr<CVoid>): i32
+    fn GetLastError(): u32
+}
+
+priv const DIRECTORY: u32 = 16
+priv const REPARSE_POINT: u32 = 1024
+/// Set in the tags of links (symbolic links and junctions), not in those of cloud folders.
+priv const NAME_SURROGATE: u32 = 0x20000000
+/// For `CreateFileW` in the tests.
+priv const GENERIC_READ: u32 = 0x80000000
+priv const NO_MORE_FILES: u32 = 18
+
+/// Files a thread takes at once.
+priv const BATCH: usize = 32
+priv const MAX_THREADS: usize = 16
+
+priv enum What : Copy, Clone, Eq {
+    File,
+    Folder,
+    /// A link to a file or folder, which is removed itself and never followed.
+    Link,
+    FolderLink,
+}
+
+priv struct Item {
+    name: String,
+    what: What,
+    size: u64,
+}
+
+/// A folder being removed.
+priv struct Folder {
+    path: String,
+    /// Which of the paths to delete it belongs to.
+    root: usize,
+    parent: Option<usize>,
+    /// Batches and folders in it that are not done yet.
+    pending: usize,
+    /// Something in it stays, so it has to stay too.
+    stays: bool,
+}
+
+priv enum Job {
+    List(usize),
+    Files(usize, String, List<Item>),
+    /// Everything in the folder is gone.
+    Close(usize),
+}
+
+priv struct Work {
+    /// The newest last: taking those first finishes folders before starting others.
+    jobs: List<Job>,
+    folders: List<Folder>,
+    unused: List<usize>,
+    /// Folders not finished yet.
+    open: usize,
+}
+
+Work {
+    priv fn add_folder(&mut self, folder: Folder) {
+        self.open += 1
+        let id = match self.unused.pop() {
+            Option.Some(id) => {
+                self.folders[id] = folder
+                id
+            }
+            Option.None => {
+                self.folders.push(folder)
+                self.folders.len() - 1
+            }
+        }
+        self.jobs.push(Job.List(id))
+    }
+
+    /// One of the parts of folder `id` is done; `stays` when some of it is still there.
+    priv fn part_done(&mut self, id: usize, stays: bool) {
+        self.folders[id].pending -= 1
+        if stays {
+            self.folders[id].stays = true
+        }
+        if self.folders[id].pending == 0 {
+            self.jobs.push(Job.Close(id))
+        }
+    }
+
+    /// Folder `id` is finished: gone, or `stays`.
+    priv fn finish(&mut self, id: usize, stays: bool) {
+        self.unused.push(id)
+        self.open -= 1
+        if let Option.Some(parent) = self.folders[id].parent {
+            self.part_done(parent, stays)
+        }
+    }
+}
+
+/// A failure, and which of the paths to delete it belongs to.
+priv struct Failure {
+    root: usize,
+    path: String,
+    reason: String,
+}
+
+/// Delete `paths` with everything below them. The reports are in the same order. Links are
+/// removed themselves, never followed.
+fn remove_all(paths: [String], progress: &OpProgress): List<DeleteReport> {
+    let mut work = Work {
+        jobs: List<Job>.new(),
+        folders: List<Folder>.new(),
+        unused: List<usize>.new(),
+        open: 0,
+    }
+    let failures = Mutex<List<Failure>>.new(List<Failure>.new())
+    // Paths that are files go in batches too, below a folder that is never removed.
+    let mut loose = List<(usize, String)>.new()
+    for root in 0..paths.len() {
+        let p = paths[root].as_str()
+        let full = absolute(p) orelse p.to_string()
+        match fs.metadata(full) {
+            Result.Ok(meta) if meta.is_dir() && !meta.is_symlink() => work.add_folder(Folder {
+                path: full,
+                root,
+                parent: Option.None,
+                pending: 0,
+                stays: false,
+            }),
+            Result.Ok(_) => loose.push((root, full)),
+            Result.Err(e) => {
+                if !is_not_found(&e) {
+                    let reason = io_text(&e)
+                    failures.lock(|f: &mut List<Failure>| { f.push(Failure { root, path: p.to_string(), reason }) })
+                }
+            }
+        }
+    }
+
+    let next_loose = AtomicUsize.new(0)
+    let threads = if work.open == 0 {
+        (loose.len() / BATCH + 1).min(thread.available_parallelism()).min(MAX_THREADS)
+    } else {
+        thread.available_parallelism().max(2).min(MAX_THREADS)
+    }
+    let state = Mutex<Work>.new(work)
+    let changed = Condvar.new()
+    let run = || {
+        let mut wide = List<u16>.with_capacity(300)
+        loop {
+            let i = next_loose.fetch_add(1)
+            if i >= loose.len() || progress.is_cancelled() {
+                break
+            }
+            let (root, p) = (loose[i].0, loose[i].1.as_str())
+            if let Option.Some(reason) = remove_slowly(p, progress) {
+                failures.lock(|f: &mut List<Failure>| { f.push(Failure { root, path: p.to_string(), reason }) })
+            }
+        }
+        work_on(&state, &changed, &failures, progress, &mut wide)
+    }
+    if threads < 2 {
+        run()
+    } else {
+        thread.scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| run())
+            }
+        })
+    }
+
+    let mut reports: List<DeleteReport> = .with_capacity(paths.len())
+    for _ in 0..paths.len() {
+        reports.push(DeleteReport.new())
+    }
+    let mut failed = failures.into_inner()
+    failed.sort_by(|a: &Failure, b: &Failure|: Ordering { a.path.cmp(&b.path) })
+    for f in failed.into_iter() {
+        reports[f.root].failed.push((f.path, f.reason))
+    }
+    if progress.is_cancelled() {
+        for i in 0..paths.len() {
+            reports[i].cancelled = fs.metadata(paths[i].as_str()).is_ok()
+        }
+    }
+    reports
+}
+
+/// Take jobs until there are none left.
+priv fn work_on(
+    state: &Mutex<Work>,
+    changed: &Condvar,
+    failures: &Mutex<List<Failure>>,
+    progress: &OpProgress,
+    wide: &mut List<u16>,
+) {
+    let fail = |id: usize, path: String, reason: String| {
+        let root = state.lock(|w: &mut Work|: usize { w.folders[id].root })
+        failures.lock(|f: &mut List<Failure>| { f.push(Failure { root, path, reason }) })
+    }
+    loop {
+        let taken = changed.wait_until(state, |w: &mut Work|: Option<Option<Job>> {
+            match w.jobs.pop() {
+                Option.Some(job) => Option.Some(Option.Some(job)),
+                Option.None => if w.open == 0 { Option.Some(Option.None) } else { Option.None }
+            }
+        })
+        let Option.Some(job) = taken else {
+            return
+        }
+        match job {
+            Job.List(id) => {
+                let (path, root) = state.lock(|w: &mut Work|: (String, usize) {
+                    (w.folders[id].path.clone(), w.folders[id].root)
+                })
+                let mut stays = progress.is_cancelled()
+                let mut items = List<Item>.new()
+                if !stays {
+                    match list(path, wide) {
+                        Result.Ok(found) => { items = found }
+                        Result.Err(e) => if !is_not_found(&e) {
+                            stays = true
+                            fail(id, path.clone(), io_text(&e))
+                        }
+                    }
+                }
+                let mut folders = List<Folder>.new()
+                let mut batches = List<Job>.new()
+                let mut batch = List<Item>.new()
+                for item in items.into_iter() {
+                    if item.what == What.Folder {
+                        folders.push(Folder {
+                            path: join_path_str(path, item.name),
+                            root,
+                            parent: Option.Some(id),
+                            pending: 0,
+                            stays: false,
+                        })
+                    } else {
+                        batch.push(item)
+                        if batch.len() == BATCH {
+                            batches.push(Job.Files(id, path.clone(), mem.replace(&mut batch, List<Item>.new())))
+                        }
+                    }
+                }
+                if !batch.is_empty() {
+                    batches.push(Job.Files(id, path, batch))
+                }
+                let mut new = Option.Some((folders, batches))
+                state.lock(|w: &mut Work| {
+                    let Option.Some((folders, batches)) = mem.take(&mut new) else {
+                        return
+                    }
+                    // One more for this listing.
+                    w.folders[id].pending = folders.len() + batches.len() + 1
+                    for folder in folders.into_iter() {
+                        w.add_folder(folder)
+                    }
+                    for job in batches.into_iter() {
+                        w.jobs.push(job)
+                    }
+                    w.part_done(id, stays)
+                })
+                changed.notify_all()
+            }
+            Job.Files(id, folder, items) => {
+                let mut stays = false
+                let (mut gone, mut bytes): (u64, u64) = (0, 0)
+                for item in items.iter() {
+                    if progress.is_cancelled() {
+                        stays = true
+                        break
+                    }
+                    let p = join_path_str(folder, item.name)
+                    if remove_directly(p, item.what, wide) {
+                        gone += 1
+                        bytes += item.size
+                    } else if let Option.Some(reason) = remove_slowly(p, progress) {
+                        stays = true
+                        fail(id, p, reason)
+                    }
+                }
+                progress.add(gone, bytes)
+                state.lock(|w: &mut Work| w.part_done(id, stays))
+                changed.notify_one()
+            }
+            Job.Close(id) => {
+                let (path, kept) = state.lock(|w: &mut Work|: (String, bool) {
+                    (w.folders[id].path.clone(), w.folders[id].stays)
+                })
+                let mut stays = kept || progress.is_cancelled()
+                if !stays {
+                    if let Option.Some(reason) = remove_empty(path, wide) {
+                        stays = true
+                        fail(id, path, reason)
+                    } else {
+                        progress.add(1, 0)
+                    }
+                }
+                let over = state.lock(|w: &mut Work|: bool {
+                    w.finish(id, stays)
+                    w.open == 0
+                })
+                if over {
+                    changed.notify_all()
+                } else {
+                    changed.notify_one()
+                }
+            }
+        }
+    }
+}
+
+/// Remove a file or link with one system call. False when that did not work.
+priv fn remove_directly(p: str, what: What, wide: &mut List<u16>): bool {
+    if target.os == target.Os.Windows {
+        wide_z_into(p, wide)
+        unsafe {
+            let name = &wide[0] as CPtr<u16>
+            (if what == What.FolderLink { RemoveDirectoryW(name) } else { DeleteFileW(name) }) != 0
+        }
+    } else {
+        fs.remove_file(p).is_ok()
+    }
+}
+
+/// Remove a file or link, clearing its read-only attribute if need be. Returns why it is still
+/// there, or nothing when it is gone.
+priv fn remove_slowly(p: str, progress: &OpProgress): Option<String> {
+    let meta = match fs.metadata(p) {
+        Result.Ok(m) => m,
+        Result.Err(e) => return if is_not_found(&e) { Option.None } else { Option.Some(io_text(&e)) },
+    }
+    let is_link = meta.is_symlink()
+    match retry_remove_file(p, &meta, is_link) {
+        Result.Ok(()) => {
+            progress.add(1, if is_link { 0 } else { meta.size })
+            Option.None
+        }
+        Result.Err(e) => if is_not_found(&e) { Option.None } else { Option.Some(io_text(&e)) }
+    }
+}
+
+/// Remove an empty folder. Returns why it is still there, or nothing when it is gone.
+priv fn remove_empty(p: str, wide: &mut List<u16>): Option<String> {
+    let mut wait: u64 = 1
+    loop {
+        if target.os == target.Os.Windows && remove_directly(p, What.FolderLink, wide) {
+            return Option.None
+        }
+        let meta = match fs.metadata(p) {
+            Result.Ok(m) => m,
+            Result.Err(e) => return if is_not_found(&e) { Option.None } else { Option.Some(io_text(&e)) },
+        }
+        match retry_remove_dir(p, &meta) {
+            Result.Ok(()) => return Option.None,
+            Result.Err(e) => {
+                // A file another program still has open can take a moment to go.
+                if target.os != target.Os.Windows || wait > 32 {
+                    return Option.Some(io_text(&e))
+                }
+            }
+        }
+        time.sleep(time.Duration.from_millis(wait))
+        wait *= 2
+    }
+}
+
+/// What is in the folder `p`.
+priv fn list(p: str, wide: &mut List<u16>): Result<List<Item>, io.IoError> {
+    if target.os == target.Os.Windows {
+        if let Option.Some(items) = list_windows(p, wide) {
+            return Result.Ok(items)
+        }
+    }
+    let mut out = List<Item>.new()
+    for name in fs.read_dir(p)?.into_iter() {
+        // An entry nothing is known about is treated as a file: removing it says what is wrong.
+        let (what, size): (What, u64) = match fs.metadata(join_path_str(p, name)) {
+            Result.Ok(m) => if m.is_symlink() {
+                (What.Link, 0)
+            } else if m.is_dir() {
+                (What.Folder, 0)
+            } else {
+                (What.File, m.size)
+            }
+            Result.Err(_) => (What.File, 0),
+        }
+        out.push(Item { name, what, size })
+    }
+    Result.Ok(out)
+}
+
+/// The whole listing, or nothing when Windows could not give it.
+priv fn list_windows(p: str, wide: &mut List<u16>): Option<List<Item>> {
+    if target.os != target.Os.Windows {
+        return Option.None
+    }
+    wide_z_into(join_path_str(p, "*"), wide)
+    let mut data = Win32FindDataW.empty()
+    // Basic information, any name, large reads.
+    let handle = unsafe {
+        FindFirstFileExW(
+            &wide[0] as CPtr<u16>,
+            1,
+            &mut data as CPtr<Win32FindDataW> as CPtr<CVoid>,
+            0,
+            0 as CPtr<CVoid>,
+            2,
+        ) as usize
+    }
+    if handle == invalid_handle_val() {
+        return Option.None
+    }
+    let mut out = List<Item>.new()
+    let mut whole = true
+    loop {
+        let mut len: usize = 0
+        while len < 260 && data.c_file_name[len] != 0 {
+            len += 1
+        }
+        let name = data.c_file_name[0..len]
+        if !is_dot_wide(name) {
+            let attrs = data.dw_file_attributes
+            let link = (attrs & REPARSE_POINT) != 0 && (data.dw_reserved0 & NAME_SURROGATE) != 0
+            let folder = (attrs & DIRECTORY) != 0
+            let what = if folder {
+                if link {
+                    What.FolderLink
+                } else {
+                    What.Folder
+                }
+            } else if link {
+                What.Link
+            } else {
+                What.File
+            }
+            let size = if what == What.File {
+                ((data.n_file_size_high as u64) << 32) | (data.n_file_size_low as u64)
+            } else {
+                0
+            }
+            out.push(Item { name: encoding.from_utf16_lossy(name), what, size })
+        }
+        if (unsafe { FindNextFileW(handle as CPtr<CVoid>, &mut data as CPtr<Win32FindDataW> as CPtr<CVoid>) }) == 0 {
+            whole = (unsafe { GetLastError() }) == NO_MORE_FILES
+            break
+        }
+    }
+    let _ = unsafe { FindClose(handle as CPtr<CVoid>) }
+    if whole {
+        Option.Some(out)
+    } else {
+        Option.None
+    }
+}
+
+/// Run a command of the Windows shell.
+priv fn run_cmd(args: List<str>) {
+    let mut cmd = process.Command.new("cmd")
+    cmd.arg("/c")
+    for a in args.iter() {
+        cmd.arg(a)
+    }
+    assert(cmd.output().unwrap().status.success())
+}
+
+/// Folders with files of 3 bytes. Returns how many items there are, `root` included.
+priv fn many_items(root: str): u64 {
+    let mut items: u64 = 1
+    fs.create_dir_all(root).unwrap()
+    for d in 0..12 {
+        fs.create_dir_all("{root}/d{d}/deep").unwrap()
+        items += 2
+        for f in 0..40 {
+            fs.write("{root}/d{d}/f{f}", "abc".as_bytes()).unwrap()
+            fs.write("{root}/d{d}/deep/f{f}", "abc".as_bytes()).unwrap()
+            items += 2
+        }
+    }
+    items
+}
+
+test "many folders are removed and every item is counted once" {
+    let dir = fsops.temp_dir_test("remove-many")
+    let root = "{dir}/t"
+    let items = many_items(root)
+    let progress = OpProgress.new()
+    let paths: List<String> = List.from([root.clone()])
+    let reports = remove_all(paths.as_slice(), &progress)
+    assert_eq(reports.len(), 1)?
+    assert(reports[0].complete())?
+    assert(!fs.exists(root))?
+    assert_eq(progress.items.load(), items)?
+    assert_eq(progress.bytes.load(), 12 * 80 * 3)?
+    fs.remove_dir_all(dir).unwrap()
+}
+
+test "several paths are removed together, a missing one is no failure" {
+    let dir = fsops.temp_dir_test("remove-several")
+    let _ = many_items("{dir}/a")
+    fs.write("{dir}/file", "1234".as_bytes()).unwrap()
+    fs.write("{dir}/kept", "1234".as_bytes()).unwrap()
+    let progress = OpProgress.new()
+    let paths: List<String> = List.from(["{dir}/file", "{dir}/missing", "{dir}/a"])
+    let reports = remove_all(paths.as_slice(), &progress)
+    assert_eq(reports.len(), 3)?
+    for r in reports.iter() {
+        assert(r.complete())?
+    }
+    assert(!fs.exists("{dir}/file") && !fs.exists("{dir}/a"))?
+    assert(fs.exists("{dir}/kept"))?
+    fs.remove_dir_all(dir).unwrap()
+}
+
+test "cancelling before the start leaves everything" {
+    let dir = fsops.temp_dir_test("remove-cancel")
+    let root = "{dir}/t"
+    let _ = many_items(root)
+    let progress = OpProgress.new()
+    progress.cancel()
+    let paths: List<String> = List.from([root.clone(), "{dir}/missing"])
+    let reports = remove_all(paths.as_slice(), &progress)
+    assert(reports[0].cancelled && !reports[1].cancelled)?
+    assert(reports[0].failed.is_empty())?
+    assert(fs.exists("{root}/d11/deep/f39"))?
+    fs.remove_dir_all(dir).unwrap()
+}
+
+test "links are removed and what they lead to stays" {
+    if target.os == target.Os.Windows {
+        let dir = fsops.temp_dir_test("remove-links")
+        fs.create_dir_all("{dir}/outside").unwrap()
+        fs.write("{dir}/outside/precious", "abc".as_bytes()).unwrap()
+        fs.create_dir_all("{dir}/t/sub").unwrap()
+        let outside = path.Path.new(dir).join("outside").as_str().replace("/", "\\")
+        for link in ["{dir}/t/sub/link", "{dir}/direct"] {
+            let link = link.replace("/", "\\")
+            run_cmd(List.from(["mklink", "/J", link.as_str(), outside.as_str()]))
+        }
+        let progress = OpProgress.new()
+        let paths: List<String> = List.from(["{dir}/t", "{dir}/direct"])
+        let reports = remove_all(paths.as_slice(), &progress)
+        assert(reports[0].complete() && reports[1].complete())?
+        assert(!fs.exists("{dir}/t") && !fs.exists("{dir}/direct"))?
+        assert(fs.exists("{dir}/outside/precious"))?
+        fs.remove_dir_all(dir).unwrap()
+    }
+}
+
+test "read-only files go, a file in use stays with its folders" {
+    if target.os == target.Os.Windows {
+        let dir = fsops.temp_dir_test("remove-stuck")
+        let root = "{dir}/t"
+        let _ = many_items(root)
+        let read_only = "{root}/d1/f1".replace("/", "\\")
+        run_cmd(List.from(["attrib", "+R", read_only.as_str()]))
+        let used = "{root}/d3/deep/f7"
+        let wide = wide_z(used)
+        // Opened without sharing, so nobody can delete it.
+        let handle = unsafe { CreateFileW(&wide[0] as CPtr<u16>, GENERIC_READ, 0, CPtr.null(), 3, 0, CPtr.null()) }
+        assert(unsafe { handle as usize } != invalid_handle_val())?
+        let progress = OpProgress.new()
+        let paths: List<String> = List.from([root.clone()])
+        let reports = remove_all(paths.as_slice(), &progress)
+        unsafe {
+            let _ = CloseHandle(handle)
+        }
+        assert_eq(reports[0].failed.len(), 1)?
+        assert(reports[0].failed[0].0.ends_with("f7"))?
+        assert(!reports[0].failed[0].1.is_empty())?
+        assert(fs.exists(used))?
+        assert(!fs.exists("{root}/d1") && !fs.exists("{root}/d3/f1"))?
+        fs.remove_dir_all(dir).unwrap()
+    }
+}

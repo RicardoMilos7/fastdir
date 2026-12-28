@@ -9,6 +9,7 @@ use fastdir_core.elevate
 use fastdir_core.fsops
 use fastdir_core.fsops.OpProgress
 use fastdir_core.model.{NodeKind, NodePath, SHADOW_COPIES_NAME, Subtree, Tree, UNKNOWN_NAME}
+use fastdir_core.remove.{remove_all}
 use fastdir_core.scanner
 use fastdir_locale
 use fastdir_settings.DeleteAction
@@ -527,11 +528,23 @@ FastDir {
             || {
                 let (mut items, mut bytes): (u64, u64) = (0, 0)
                 let mut out = List<DeleteOutcome>.new()
+                // Permanent deletes take all the items at once, the Recycle Bin one at a time.
+                let mut removed = List<fsops.DeleteReport>.new()
+                if permanent {
+                    let paths: List<String> = targets.iter().map(|t| t.fs.clone()).collect()
+                    removed = remove_all(paths.as_slice(), progress.get())
+                    removed.reverse()
+                }
                 for t in targets.into_iter() {
-                    let report = fsops.delete_tracked(t.fs, permanent, progress.get())
+                    let report = match removed.pop() {
+                        Option.Some(report) => report,
+                        Option.None => fsops.delete_tracked(t.fs, permanent, progress.get()),
+                    }
                     items += t.items
                     bytes += t.size
-                    progress.get().reach(items, bytes)
+                    if !permanent {
+                        progress.get().reach(items, bytes)
+                    }
                     let gone = fs.metadata(t.fs).is_err()
                     // Part of the folder may be gone: re-measure what is left.
                     let rest = if !gone && permanent && t.is_dir && !report.complete() {

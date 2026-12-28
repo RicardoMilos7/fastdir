@@ -5,6 +5,7 @@ use std.cstring.WideCString
 use fastdir_locale.{io_text}
 
 use recycle
+use remove.{remove_all}
 
 c {
     fn GetFileAttributesW(lp_file_name: CPtr<u16>): u32
@@ -163,9 +164,11 @@ priv fn clear_readonly(p: str, meta: &fs.Metadata): bool {
 
 fn delete(p: str, permanent: bool): Result<(), String> {
     if permanent {
-        let meta = fs.metadata(p).map_err(|e| "{io_text(&e)}")?
-        let res = if meta.is_dir() { fs.remove_dir_all(p) } else { fs.remove_file(p) }
-        res.map_err(|e| "{io_text(&e)}")
+        let _ = fs.metadata(p).map_err(|e| "{io_text(&e)}")?
+        match remove_tree(p).pop() {
+            Option.Some((stuck, reason)) => Result.Err(if stuck == p { reason } else { "{stuck}: {reason}" }),
+            Option.None => Result.Ok(()),
+        }
     } else {
         trash_delete(p)
     }
@@ -284,8 +287,7 @@ fn delete_tracked(p: str, permanent: bool, progress: &OpProgress): DeleteReport 
         return report
     }
     if permanent {
-        let _ = remove_tree(p, progress, &mut report.failed)
-        report.cancelled = progress.is_cancelled() && fs.metadata(p).is_ok()
+        return remove_one(p, progress)
     } else if let Result.Err(e) = trash_delete(p) {
         report.failed.push((p.to_string(), e))
     }
@@ -331,66 +333,15 @@ priv fn retry_remove_file(p: str, meta: &fs.Metadata, is_link: bool): Result<(),
     }
 }
 
-/// Remove `p` and everything below it, depth first. Returns whether
-/// `p` itself is gone. Failures are collected rather than aborting.
-priv fn remove_tree(p: str, progress: &OpProgress, failed: &mut List<(String, String)>): bool {
-    if progress.is_cancelled() {
-        return false
-    }
-    let meta = match fs.metadata(p) {
-        Result.Ok(m) => m,
-        Result.Err(e) => {
-            if is_not_found(&e) {
-                return true
-            }
-            failed.push((p.to_string(), "{io_text(&e)}"))
-            return false
-        }
-    }
-    // Symlinks and junctions are removed themselves, never followed.
-    if meta.is_dir() {
-        let names = match fs.read_dir(p) {
-            Result.Ok(it) => it,
-            Result.Err(e) => {
-                failed.push((p.to_string(), "{io_text(&e)}"))
-                return false
-            }
-        }
-        let base = path.Path.new(p)
-        let mut all_gone = true
-        for name in names.iter() {
-            let child = base.join(name)
-            if !remove_tree(child.as_str(), progress, failed) {
-                all_gone = false
-            }
-        }
-        if !all_gone {
-            return false
-        }
-        match retry_remove_dir(p, &meta) {
-            Result.Ok(()) => {
-                progress.add(1, 0)
-                true
-            }
-            Result.Err(e) => {
-                failed.push((p.to_string(), "{io_text(&e)}"))
-                false
-            }
-        }
-    } else {
-        let is_link = meta.is_symlink()
-        match retry_remove_file(p, &meta, is_link) {
-            Result.Ok(()) => {
-                let bytes = if is_link { 0 as u64 } else { meta.size }
-                progress.add(1, bytes)
-                true
-            }
-            Result.Err(e) => {
-                failed.push((p.to_string(), "{io_text(&e)}"))
-                false
-            }
-        }
-    }
+/// Permanently delete `p` with everything below it.
+priv fn remove_one(p: str, progress: &OpProgress): DeleteReport {
+    let paths = List.from([p.to_string()])
+    remove_all(paths.as_slice(), progress).pop() orelse DeleteReport.new()
+}
+
+/// Remove what a copy left behind. Returns what could not be removed, with the reasons.
+priv fn remove_tree(p: str): List<(String, String)> {
+    remove_one(p, &OpProgress.new()).failed
 }
 
 /// Why `move_into_tracked` did not move anything.
@@ -478,9 +429,7 @@ fn move_into_tracked(src: str, dest_dir: str, progress: &OpProgress): Result<Mov
     }
     if let Result.Err(e) = copy_tracked(src, dest, progress) {
         let cancelled = e.kind() == io.IoErrorKind.Interrupted && progress.is_cancelled()
-        let mut cleanup: List<(String, String)> = .new()
-        let dummy = OpProgress.new()
-        let _ = remove_tree(dest, &dummy, &mut cleanup)
+        let cleanup = remove_tree(dest)
         let reason = if cancelled { String.from("Cancelled") } else { "Copy failed: {io_text(&e)}" }
         if cleanup.is_empty() {
             if cancelled {
@@ -493,9 +442,7 @@ fn move_into_tracked(src: str, dest_dir: str, progress: &OpProgress): Result<Mov
             MoveError.Failed("{reason}, and the partial copy could not be fully removed ({first.0}: {first.1})"),
         )
     }
-    let mut leftover: List<(String, String)> = .new()
-    let dummy = OpProgress.new()
-    let _ = remove_tree(src, &dummy, &mut leftover)
+    let leftover = remove_tree(src)
     Result.Ok(Moved { dest, leftover })
 }
 

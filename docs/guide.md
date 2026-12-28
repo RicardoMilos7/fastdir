@@ -133,7 +133,8 @@ fastdir.exe scan.fdscan  open a binary scan saved earlier
 
   Folders that could not be read are listed by **Show folders** on the
   warning banner, or by double-clicking `<Unknown>`; click one to jump to it
-  in the tree. Run as administrator to include them. When *Skip the Windows
+  in the tree. Run as administrator to include them. The **×** closes the
+  warning until the next scan. When *Skip the Windows
   folder* is on, the same dialog notes that its bytes are in `<Unknown>`. The
   CLI lists the unreadable folders in the `unreadable` field and also reads
   Store packages one by one.

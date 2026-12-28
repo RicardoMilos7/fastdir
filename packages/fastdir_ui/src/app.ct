@@ -161,6 +161,8 @@ struct FastDir {
     last_scan: Option<(time.Duration, bool)>,
     /// Folders that could not be read in the last finished scan (access denied).
     last_errors: u64,
+    /// The user closed the warning about them; it stays away until the next scan.
+    unreadable_dismissed: bool,
     /// Tree generation the visible rows were built from during a live scan.
     partial_generation: u64,
     rows: List<Row>,
@@ -271,6 +273,7 @@ FastDir {
             scan_root: Option.None,
             last_scan: Option.None,
             last_errors: 0,
+            unreadable_dismissed: false,
             partial_generation: 0,
             rows: List<Row>.new(),
             tab: ListTab.Tree,

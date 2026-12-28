@@ -47,6 +47,24 @@ priv struct Win32FindDataW : C, Copy, Clone {
     c_alternate_file_name: [u16; 14],
 }
 
+Win32FindDataW {
+    priv fn empty(): Win32FindDataW {
+        let zero_ft = FileTimeWin { dw_low_date_time: 0, dw_high_date_time: 0 }
+        Win32FindDataW {
+            dw_file_attributes: 0,
+            ft_creation_time: zero_ft,
+            ft_last_access_time: zero_ft,
+            ft_last_write_time: zero_ft,
+            n_file_size_high: 0,
+            n_file_size_low: 0,
+            dw_reserved0: 0,
+            dw_reserved1: 0,
+            c_file_name: [0 as u16; 260],
+            c_alternate_file_name: [0 as u16; 14],
+        }
+    }
+}
+
 priv struct Win32FileAttributeData : C, Copy, Clone {
     dw_file_attributes: u32,
     ft_creation_time: FileTimeWin,
@@ -1816,19 +1834,7 @@ priv fn list_dir_find<F: FnMut(str, Entry)>(p: str, cluster: u64, cb: &mut F): b
     wide.push(star)
     wide.push(0 as u16)
 
-    let zero_ft = FileTimeWin { dw_low_date_time: 0, dw_high_date_time: 0 }
-    let mut data = Win32FindDataW {
-        dw_file_attributes: 0,
-        ft_creation_time: zero_ft,
-        ft_last_access_time: zero_ft,
-        ft_last_write_time: zero_ft,
-        n_file_size_high: 0,
-        n_file_size_low: 0,
-        dw_reserved0: 0,
-        dw_reserved1: 0,
-        c_file_name: [0 as u16; 260],
-        c_alternate_file_name: [0 as u16; 14],
-    }
+    let mut data = Win32FindDataW.empty()
     let bad = invalid_handle_val()
     let handle_raw = unsafe {
         let null_filter = 0 as CPtr<CVoid>

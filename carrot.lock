@@ -60,42 +60,42 @@ dependencies = []
 
 [[package]]
 name = "fastdir"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = ["fastdir_cli", "fastdir_ui", "fastdir_updater"]
 
 [[package]]
 name = "fastdir_cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = ["fastdir_core", "fastdir_locale", "fastdir_settings", "fastdir_treemap", "json"]
 
 [[package]]
 name = "fastdir_core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = ["crypto", "fastdir_locale", "fastdir_settings", "json"]
 
 [[package]]
 name = "fastdir_locale"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = []
 
 [[package]]
 name = "fastdir_settings"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = ["fastdir_locale", "json", "toml"]
 
 [[package]]
 name = "fastdir_treemap"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = ["fastdir_core", "fastdir_locale", "images"]
 
 [[package]]
 name = "fastdir_ui"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = ["fastdir_core", "fastdir_locale", "fastdir_settings", "fastdir_treemap", "fastdir_updater", "fonts", "graphics", "images", "radish"]
 
 [[package]]
 name = "fastdir_updater"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = ["archive", "crypto", "fastdir_locale", "http", "json", "semver", "tempfile", "tls"]
 
 [[package]]
