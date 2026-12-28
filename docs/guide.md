@@ -472,9 +472,8 @@ number in the downloaded filename.
 | Debian, Ubuntu, Mint, Pop!_OS | `sudo apt install ./FastDir-<version>-amd64.deb` | install the next `.deb` the same way |
 | Fedora, RHEL / Alma / Rocky, openSUSE | `sudo dnf install ./FastDir-<version>-x86_64.rpm` (`sudo zypper install …` on openSUSE) | install the next `.rpm` the same way |
 | Arch, Manjaro, EndeavourOS | `paru -S fastdir-bin` (or any AUR helper) | your AUR helper |
-| NixOS / Nix | `nix run github:enekocm7/fastdir` (CLI: `nix run github:enekocm7/fastdir#fastdir-cli -- scan /`) | `nix profile upgrade` / your flake inputs |
 | Any distribution | `chmod +x FastDir-<version>-x86_64.AppImage && ./FastDir-<version>-x86_64.AppImage` | in the app (**Update now** replaces the AppImage file) |
 | Any distribution | unpack `FastDir-<version>-linux-x64.tar.gz` | download the next release by hand |
 
-For `.deb`, `.rpm`, AUR, and Nix installations, FastDir directs you to your
+For `.deb`, `.rpm`, and AUR installations, FastDir directs you to your
 package manager when an update is available.

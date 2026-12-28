@@ -96,7 +96,7 @@ dependencies = ["fastdir_core", "fastdir_locale", "fastdir_settings", "fastdir_t
 [[package]]
 name = "fastdir_updater"
 version = "0.5.0"
-dependencies = ["archive", "crypto", "fastdir_locale", "http", "json", "semver", "tempfile"]
+dependencies = ["archive", "crypto", "fastdir_locale", "http", "json", "semver", "tempfile", "tls"]
 
 [[package]]
 name = "filelock"

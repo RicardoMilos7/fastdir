@@ -25,6 +25,7 @@ use http.{Client, HttpError}
 use json.{Document, Value}
 use semver.Version
 use tempfile.temp_dir
+use tls.TrustStore
 
 priv const LATEST_URL: str = "https://api.github.com/repos/enekocm7/fastdir/releases/latest"
 priv const RELEASES_URL: str = "https://api.github.com/repos/enekocm7/fastdir/releases?per_page=20"
@@ -357,8 +358,35 @@ fn hash_for(sums: str, file: str): Option<String> {
     Option.None
 }
 
+/// Where systems keep their certificate authorities.
+priv const CERTIFICATE_FILES: [str; 5] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+]
+
+/// The authorities this system trusts. OpenSSL looks for them where the system it was built on
+/// keeps them, which is the wrong place for the copy inside the AppImage and the macOS app.
+priv fn system_authorities(): Option<TrustStore> {
+    if target.os == target.Os.Windows {
+        return Option.None
+    }
+    for file in CERTIFICATE_FILES {
+        let mut store = TrustStore.system()
+        if store.add_pem_file(file).is_ok() {
+            return Option.Some(store)
+        }
+    }
+    Option.None
+}
+
 priv fn make_client(timeouts: bool): Client {
     let mut client = Client.new()
+    if let Option.Some(store) = system_authorities() {
+        let _ = client.trust(&store)
+    }
     client.user_agent = user_agent()
     client.connect_timeout = Option.Some(Duration.from_secs(15))
     if timeouts {

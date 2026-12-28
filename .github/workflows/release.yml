@@ -181,9 +181,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The macOS build of Carrot 0.13.2 loads Homebrew's Z3 library.
-      - name: Install Z3
-        run: brew install z3
+      # The macOS build of Carrot 0.13.2 loads Homebrew's Z3 library. OpenSSL is
+      # linked statically, since Macs do not come with it: a folder with only
+      # the static libraries leaves the linker no choice.
+      - name: Install Z3 and OpenSSL
+        run: |
+          brew install z3 openssl@3
+          mkdir -p "$RUNNER_TEMP/openssl"
+          cp "$(brew --prefix openssl@3)"/lib/lib{ssl,crypto}.a "$RUNNER_TEMP/openssl/"
+          echo "LIBRARY_PATH=$RUNNER_TEMP/openssl" >> "$GITHUB_ENV"
 
       - name: Install Carrot
         run: |
@@ -209,6 +215,16 @@ jobs:
       - name: Fetch AccessKit (screen readers)
         shell: bash
         run: packaging/accesskit.sh macos
+
+      - name: Check that only system libraries are needed
+        run: |
+          for bin in fastdir fastdir_cli; do
+            otool -L "target/carrot/release/bin/$bin"
+            if otool -L "target/carrot/release/bin/$bin" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/)'; then
+              echo "$bin needs a library that Macs do not have" >&2
+              exit 1
+            fi
+          done
 
       - name: Package tarball and dmg
         shell: bash
@@ -290,21 +306,6 @@ jobs:
           "$fastdir" scan /usr --max-depth 1 > /dev/null
           "$cli" scan / --max-depth 1 > scan.json
           head -c 400 scan.json; echo
-
-  # Builds the Nix flake so `nix run github:enekocm7/fastdir` keeps working.
-  nix:
-    name: Nix flake
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: cachix/install-nix-action@v31
-
-      - name: Build
-        run: |
-          nix build -L .#fastdir
-          ./result/bin/fastdir-cli scan / --max-depth 1 > /dev/null
-          nix flake check --no-build
 
   # One release with every platform's files and a single SHA256SUMS.txt (the
   # in-app updater looks its download up in that file).

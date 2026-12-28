@@ -10,7 +10,6 @@ artifacts without publishing anything).
 | `macos` | `FastDir-<v>-macos-arm64.dmg` and `.tar.gz` |
 | `linux` | `FastDir-<v>-linux-x64.tar.gz`, `FastDir-<v>-amd64.deb`, `FastDir-<v>-x86_64.rpm`, `FastDir-<v>-x86_64.AppImage` |
 | `linux-test` | installs the `.deb` on Debian 13 and Ubuntu 24.04, the `.rpm` on Fedora and the AppImage on Debian 13, then runs both binaries and scans `/` |
-| `nix` | builds the flake (`nix build .#fastdir`) |
 | `publish` | (tags only) one GitHub release with all files and a single `SHA256SUMS.txt` |
 | `aur` | (stable tags only) pushes [`aur/fastdir-bin/PKGBUILD`](aur/fastdir-bin/PKGBUILD) to the AUR |
 
@@ -31,7 +30,6 @@ FastDir runs, but screen readers see an empty window.
 | [`linux/package.sh`](linux/package.sh) | Stages the install tree, works out runtime dependencies and builds the `.deb`/`.rpm` (nfpm) and the AppImage (linuxdeploy) |
 | [`linux/io.github.enekocm7.FastDir.desktop`](linux/io.github.enekocm7.FastDir.desktop) | Desktop entry (application menu launcher) |
 | [`linux/io.github.enekocm7.FastDir.metainfo.xml`](linux/io.github.enekocm7.FastDir.metainfo.xml) | AppStream metadata for GNOME Software, KDE Discover, Flathub and AppImageHub |
-| [`nix/package.nix`](nix/package.nix) | Nix derivation used by the root [`flake.nix`](../flake.nix) |
 | [`aur/fastdir-bin/PKGBUILD`](aur/fastdir-bin/PKGBUILD) | AUR binary package, repackaging the `.deb` |
 
 Every package installs:
