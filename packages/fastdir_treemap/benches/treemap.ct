@@ -5,7 +5,18 @@
 use std.mem
 use std.path
 
-use fastdir_treemap.{Arena, DirBuilder, Rect, RenderOptions, Subtree, Tree, render, squarify}
+use fastdir_treemap.{
+    Arena,
+    DirBuilder,
+    Rect,
+    RenderOptions,
+    ReportOptions,
+    Subtree,
+    Tree,
+    export_html_to_file,
+    render,
+    squarify,
+}
 use fastdir_treemap.sunburst
 
 priv const SEED: u64 = 0x9E37_79B9_7F4A_7C15
@@ -98,6 +109,16 @@ bench "squarify 100000" {
 bench "render 1280x720 10k" {
     with_tree(|| flat_tree(10000), |tree: &Tree| {
         let _ = black_box(render(tree, tree.root(), 1280, 720, [0, 0, 0], &options()))
+    })
+}
+
+/// The whole HTML report. Encoding its treemap as PNG is most of the work.
+bench "html report 10k" {
+    with_tree(|| flat_tree(10000), |tree: &Tree| {
+        let root: [u32; 0] = []
+        let dest = path.Path.new("fastdir-bench-report.html")
+        let rows = export_html_to_file(tree, root[0..0], &ReportOptions.default(), &dest).unwrap()
+        let _ = black_box(rows)
     })
 }
 

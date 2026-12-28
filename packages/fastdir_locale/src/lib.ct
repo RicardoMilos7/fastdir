@@ -11,8 +11,8 @@
 /// `format_relative`.
 
 use std.encoding
-
 priv use std.atomic.AtomicUsize
+priv use std.build
 
 priv use ar
 priv use cs
@@ -35,9 +35,10 @@ use en.{KEYS}
 use os_error.{io_text, os_text}
 use wide
 
-/// Package version.
+/// Version of the running program, from `version` in the workspace's
+/// `carrot.toml`: the one place where it is written down.
 fn version(): str {
-    "0.4.1"
+    build.package_version
 }
 
 /// Metadata for a supported UI language.

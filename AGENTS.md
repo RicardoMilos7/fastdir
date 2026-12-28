@@ -28,8 +28,7 @@ keep everything else GUI-free so it builds and tests quickly.
 
 ## Building, running and testing
 
-Needs a Carrot newer than 0.12.1 (until one is released, build the compiler
-from the `main` branch of <https://github.com/RicardoMilos7/carrot>).
+Needs [Carrot](https://github.com/RicardoMilos7/carrot) 0.13.2 or newer.
 
 ```sh
 # Format everything
@@ -57,9 +56,10 @@ suite above must pass, with no new warnings in code you touched.
 ## Benchmarks: required for anything that touches scanning or performance
 
 The benchmarks live in `packages/fastdir_core/benches/scanner.ct` (scan default
-/ exclusions / 1 vs all threads, arena build, sorting, MFT parse and build) and
+/ exclusions / 1 vs all threads, arena build, filling and sorting a huge folder,
+sorting alone, finding duplicates, MFT parse and build) and
 `packages/fastdir_treemap/benches/treemap.ct` (squarify layout for 1k / 10k /
-100k nodes, CPU render, sunburst render and hit test).
+100k nodes, CPU render, HTML report, sunburst render and hit test).
 
 **You must run the benchmarks** when a change:
 
@@ -108,6 +108,8 @@ small one: say which benchmark regressed, by how much, and why it is acceptable
 
 ## Code conventions
 
+- **The version** is written down once, as `version` in the root `carrot.toml`.
+  Code reads it with `fastdir_locale.version()`.
 - **User-facing strings** go through `fastdir_locale` (`t` / `fmt`), never
   hard-coded in the UI. Add new keys to `en.ct` and translate them in **all**
   16 languages; the `every_language_covers_every_key` test enforces this.

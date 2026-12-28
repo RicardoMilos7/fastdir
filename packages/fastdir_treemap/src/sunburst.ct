@@ -248,6 +248,7 @@ priv fn child_spans<F: FnMut(usize, f64, f64): bool>(
         if total == 0 {
             return
         }
+        let scale = span / (total as f64)
         let mut acc: u64 = 0
         let mut start = a0
         for (i, c) in children.iter().enumerate() {
@@ -255,11 +256,11 @@ priv fn child_spans<F: FnMut(usize, f64, f64): bool>(
             if size == 0 {
                 return
             }
-            if span * ((size as f64) / (total as f64)) < min_ang {
+            if (size as f64) * scale < min_ang {
                 return
             }
             acc = acc.saturating_add(size)
-            let end = if acc >= total { a1 } else { a0 + span * ((acc as f64) / (total as f64)) }
+            let end = if acc >= total { a1 } else { a0 + (acc as f64) * scale }
             if end > start && !f(i, start, end) {
                 return
             }
@@ -337,22 +338,73 @@ priv fn visible_rings_go(
     opts: &RenderOptions,
     deepest: &mut u32,
 ) {
+    // If this folder has no subdirectories and its children's ring is already
+    // covered by `*deepest`, visiting it cannot increase `*deepest`.
+    if node.dirs == 0 && depth <= *deepest {
+        return
+    }
     let children = tree.children(node)
+    let only_check_any = node.dirs == 0 || depth >= MAX_RINGS
     child_spans(tree, node, a0, a1, min_ang, opts, |i: usize, c0: f64, c1: f64|: bool {
         if depth > *deepest {
             *deepest = depth
         }
-        if depth < MAX_RINGS && children[i].is_dir() {
-            visible_rings_go(tree, &children[i], c0, c1, depth + 1, min_ang, opts, deepest)
+        if only_check_any {
+            return false
+        }
+        let child = &children[i]
+        if child.is_dir() && (child.dirs > 0 || depth + 1 > *deepest) {
+            visible_rings_go(tree, child, c0, c1, depth + 1, min_ang, opts, deepest)
         }
         *deepest < MAX_RINGS
     })
 }
 
+priv fn visible_rings_fast(
+    tree: &Tree,
+    node: &Node,
+    depth: u32,
+    root_scale: f64,
+    min_ang: f64,
+    deepest: &mut u32,
+) {
+    if node.dirs == 0 && depth <= *deepest {
+        return
+    }
+    let children = tree.children(node)
+    let only_check_any = node.dirs == 0 || depth >= MAX_RINGS
+    for c in children {
+        let size = c.size
+        if size == 0 || (size as f64) * root_scale < min_ang {
+            return
+        }
+        if depth > *deepest {
+            *deepest = depth
+        }
+        if only_check_any {
+            return
+        }
+        if c.is_dir() && (c.dirs > 0 || depth + 1 > *deepest) {
+            visible_rings_fast(tree, &c, depth + 1, root_scale, min_ang, deepest)
+            if *deepest >= MAX_RINGS {
+                return
+            }
+        }
+    }
+}
+
 /// How many rings the tree under `root` fills, up to `MAX_RINGS`.
 priv fn visible_rings(tree: &Tree, root: &Node, min_ang: f64, opts: &RenderOptions): u32 {
     let mut deepest: u32 = 0
-    visible_rings_go(tree, root, 0.0, TAU, 1, min_ang, opts, &mut deepest)
+    if !opts.use_disk && !has_hidden_special(tree.children(root), opts.show_free, opts.show_unknown) {
+        let total = node_size(root, false)
+        if total > 0 {
+            let root_scale = TAU / (total as f64)
+            visible_rings_fast(tree, root, 1, root_scale, min_ang, &mut deepest)
+        }
+    } else {
+        visible_rings_go(tree, root, 0.0, TAU, 1, min_ang, opts, &mut deepest)
+    }
     if deepest < 1 {
         1
     } else {

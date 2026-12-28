@@ -268,14 +268,92 @@ Filter {
         if self.glob {
             glob_match(self.query_str, name)
         } else {
-            name.to_lowercase().contains(self.query_lower)
+            contains_icase(name, self.query_lower)
         }
     }
+}
+
+priv fn ascii_lower_byte(b: u8): u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+/// Zero-allocation case-insensitive substring check for ASCII inputs
+/// (`needle_lower` is already lowercased); falls back to Unicode otherwise.
+priv fn contains_icase(haystack: str, needle_lower: str): bool {
+    if !haystack.is_ascii() || !needle_lower.is_ascii() {
+        return haystack.to_lowercase().contains(needle_lower)
+    }
+    let hb = haystack.as_bytes()
+    let nb = needle_lower.as_bytes()
+    let nlen = nb.len()
+    if nlen == 0 {
+        return true
+    }
+    if nlen > hb.len() {
+        return false
+    }
+    let last = hb.len() - nlen
+    let first = nb[0]
+    let mut i: usize = 0
+    while i <= last {
+        if ascii_lower_byte(hb[i]) == first {
+            let mut j: usize = 1
+            while j < nlen && ascii_lower_byte(hb[i + j]) == nb[j] {
+                j += 1
+            }
+            if j == nlen {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn glob_match_ascii(p: [u8], n: [u8]): bool {
+    let plen = p.len()
+    let nlen = n.len()
+    let mut pi: usize = 0
+    let mut ni: usize = 0
+    let mut has_star = false
+    let mut star_pi: usize = 0
+    let mut star_name: usize = 0
+    while ni < nlen {
+        if pi < plen && (p[pi] == 63 || ascii_lower_byte(p[pi]) == ascii_lower_byte(n[ni])) {
+            pi += 1
+            ni += 1
+        } else if pi < plen && p[pi] == 42 {
+            has_star = true
+            star_pi = pi
+            pi += 1
+            star_name = ni
+        } else if has_star {
+            star_name += 1
+            ni = star_name
+            pi = star_pi + 1
+        } else {
+            return false
+        }
+    }
+    while pi < plen {
+        if p[pi] != 42 {
+            return false
+        }
+        pi += 1
+    }
+    true
 }
 
 /// Case-insensitive glob match supporting `*` (any run, including empty) and
 /// `?` (exactly one character). The whole name must match.
 fn glob_match(pattern: str, name: str): bool {
+    if pattern.is_ascii() && name.is_ascii() {
+        return glob_match_ascii(pattern.as_bytes(), name.as_bytes())
+    }
     let p_lower = pattern.to_lowercase()
     let n_lower = name.to_lowercase()
     let pchars = p_lower.to_char_list()

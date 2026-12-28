@@ -7,9 +7,10 @@
 /// compactly in an `Arena`:
 ///
 /// - A `Node` is 40 bytes of plain data with no heap allocation of its own.
-/// - A directory's children are one flat `List<Node>` (a *block*), kept sorted
-///   by size, so they can be handed out as a plain slice. A directory refers
-///   to its block by a `u32` id.
+/// - A directory's children are one contiguous run of nodes (a *block*), kept
+///   sorted by size, so they can be handed out as a plain slice. Blocks are
+///   packed into shared slabs of nodes, and a directory refers to its block by
+///   a `u32` id, which stays the same when an edit moves the block.
 /// - Every name lives in a shared, append-only list of 1 MiB string chunks; a
 ///   node stores only a `u32` offset and a 10-bit length into it.
 /// - Owners (an opt-in scan setting) live per block in a side array of `u16`
@@ -162,8 +163,23 @@ const NO_BLOCK: u32 = 4294967295
 priv const CHUNK_BITS: u32 = 20
 const CHUNK_SIZE: usize = 1048576
 
+/// Blocks are packed into slabs of this many nodes. The place of a block is
+/// `slab << SLAB_BITS | offset_in_slab`. A slab whose only block is a big one
+/// may be longer, because only the start of a block has to be addressable.
+/// 320 KiB stay below the size from which Windows maps memory for every single
+/// allocation.
+priv const SLAB_BITS: u32 = 13
+priv const SLAB_NODES: usize = 8192
+
+/// A block above this many nodes gets a slab of its own, so that closing the
+/// open slab never wastes more than this.
+priv const OWN_SLAB_NODES: usize = 2048
+
 /// The names of a folder are copied in one piece up to this many bytes.
 priv const NAMES_AT_ONCE: usize = 16384
+
+/// A builder that is used again keeps buffers for this many children.
+priv const KEPT_NODES: usize = 1024
 
 /// One file or directory (40 bytes of plain data). Its name and children live
 /// in the owning `Tree` (or `Subtree`). Children are always kept sorted by
@@ -203,7 +219,10 @@ priv fn pack_time(unix: i64): u32 {
 /// The longest prefix of `name` that fits in a node, cut at a character
 /// boundary.
 priv fn clip_name(name: str): str {
-    let mut end = if name.len() < MAX_NAME_LEN { name.len() } else { MAX_NAME_LEN }
+    if name.len() <= MAX_NAME_LEN {
+        return name
+    }
+    let mut end = MAX_NAME_LEN
     while !name.is_char_boundary(end) {
         end -= 1
     }
@@ -372,21 +391,223 @@ priv fn cmp_nodes_by_size_and_name(a: &Node, b: &Node, chunks: [String]): Orderi
     na.cmp(&nb)
 }
 
-priv fn cmp_builder_nodes(a: &Node, b: &Node, names: str): Ordering {
-    let ord = b.size.cmp(&a.size)
-    if ord != Ordering.Equal {
-        return ord
-    }
+priv fn cmp_builder_names(a: &Node, b: &Node, names: [u8]): Ordering {
     let sa = a.name_off as usize
     let sb = b.name_off as usize
-    let na = names[sa..sa + a.name_len()]
-    let nb = names[sb..sb + b.name_len()]
-    na.cmp(&nb)
+    let la = a.name_len()
+    let lb = b.name_len()
+    let min_l = if la < lb { la } else { lb }
+    let mut i: usize = 0
+    while i < min_l {
+        let ca = names[sa + i]
+        let cb = names[sb + i]
+        if ca != cb {
+            return if ca < cb { Ordering.Less } else { Ordering.Greater }
+        }
+        i += 1
+    }
+    if la < lb {
+        Ordering.Less
+    } else if la > lb {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn builder_node_less(a: &Node, b: &Node, names: [u8]): bool {
+    if a.size != b.size {
+        return a.size > b.size
+    }
+    cmp_builder_names(a, b, names) == Ordering.Less
+}
+
+priv fn insertion_sort_nodes(nodes: &mut List<Node>, lo: usize, hi: usize, names: [u8]) {
+    let mut i = lo + 1
+    while i < hi {
+        let key = nodes[i]
+        let mut j = i
+        while j > lo && builder_node_less(&key, &nodes[j - 1], names) {
+            nodes[j] = nodes[j - 1]
+            j -= 1
+        }
+        if j != i {
+            nodes[j] = key
+        }
+        i += 1
+    }
+}
+
+priv fn insertion_sort_nodes_by_name(nodes: &mut List<Node>, lo: usize, hi: usize, names: [u8]) {
+    let mut i = lo + 1
+    while i < hi {
+        let key = nodes[i]
+        let mut j = i
+        while j > lo && cmp_builder_names(&key, &nodes[j - 1], names) == Ordering.Less {
+            nodes[j] = nodes[j - 1]
+            j -= 1
+        }
+        if j != i {
+            nodes[j] = key
+        }
+        i += 1
+    }
+}
+
+priv fn cmp_builder_nodes(a: &Node, b: &Node, names: [u8]): Ordering {
+    if a.size != b.size {
+        b.size.cmp(&a.size)
+    } else {
+        cmp_builder_names(a, b, names)
+    }
+}
+
+priv fn sort_builder_nodes(nodes: &mut List<Node>, names: [u8]) {
+    let n = nodes.len()
+    if n <= 1 {
+        return
+    }
+    if n <= 24 {
+        insertion_sort_nodes(nodes, 0, n, names)
+        return
+    }
+    if n < 256 {
+        nodes.sort_unstable_by(|a: &Node, b: &Node|: Ordering { cmp_builder_nodes(a, b, names) })
+        return
+    }
+    // Check which bytes of `size` actually vary across all nodes (and if already sorted).
+    let first_sz = nodes[0].size
+    let mut all_or: u64 = first_sz
+    let mut all_and: u64 = first_sz
+    let mut sorted = true
+    let mut i: usize = 1
+    while i < n {
+        let s = nodes[i].size
+        all_or = all_or | s
+        all_and = all_and & s
+        if sorted && builder_node_less(&nodes[i], &nodes[i - 1], names) {
+            sorted = false
+        }
+        i += 1
+    }
+    if sorted {
+        return
+    }
+    let diff = all_or ^ all_and
+    if diff != 0 {
+        let mut scratch = (*nodes).clone()
+        let mut in_scratch = false
+        let mut counts: [usize; 256] = [0; 256]
+        let mut shift: u32 = 0
+        while shift < 64 {
+            if ((diff >> shift) & 255) != 0 {
+                for k in 0..(256 as usize) {
+                    counts[k] = 0
+                }
+                unsafe {
+                    let src_ptr = if !in_scratch { &(*nodes)[0] as CPtr<Node> } else { &scratch[0] as CPtr<Node> }
+                    let dst_ptr = if !in_scratch {
+                        &mut scratch[0] as CPtr<Node>
+                    } else {
+                        &mut (*nodes)[0] as CPtr<Node>
+                    }
+                    for idx in 0..n {
+                        let b = 255 - ((((*(src_ptr + idx)).size >> shift) & 255) as usize)
+                        counts[b] += 1
+                    }
+                    let mut sum: usize = 0
+                    for k in 0..(256 as usize) {
+                        let c = counts[k]
+                        counts[k] = sum
+                        sum += c
+                    }
+                    for idx in 0..n {
+                        let node = *(src_ptr + idx)
+                        let b = 255 - (((node.size >> shift) & 255) as usize)
+                        let pos = counts[b]
+                        *(dst_ptr + pos) = node
+                        counts[b] = pos + 1
+                    }
+                }
+                in_scratch = !in_scratch
+            }
+            shift += 8
+        }
+        if in_scratch {
+            *nodes = scratch
+        }
+    }
+    // Tie-break equal-size runs by name ascending.
+    let mut run_start: usize = 0
+    while run_start < n {
+        let sz = nodes[run_start].size
+        let mut run_end = run_start + 1
+        while run_end < n && nodes[run_end].size == sz {
+            run_end += 1
+        }
+        let run_len = run_end - run_start
+        if run_len > 1 {
+            if run_len <= 24 {
+                insertion_sort_nodes_by_name(nodes, run_start, run_end, names)
+            } else {
+                let mut run = nodes[run_start..run_end]
+                run.sort_by(|a: &Node, b: &Node|: Ordering { cmp_builder_names(a, b, names) })
+            }
+        }
+        run_start = run_end
+    }
+}
+
+/// Sort `nodes` and keep the owner of each at the same place in `owners`.
+priv fn sort_owned_nodes(nodes: &mut List<Node>, owners: &mut List<u16>, names: [u8]) {
+    let mut pairs = List<(Node, u16)>.with_capacity(nodes.len())
+    for i in 0..nodes.len() {
+        pairs.push((nodes[i], owners[i]))
+    }
+    pairs.sort_unstable_by(|a: &(Node, u16), b: &(Node, u16)|: Ordering { cmp_builder_nodes(&a.0, &b.0, names) })
+    for i in 0..pairs.len() {
+        nodes[i] = pairs[i].0
+        owners[i] = pairs[i].1
+    }
+}
+
+/// Where the children of one directory lie in `Arena.slabs`.
+struct Block : Copy, Clone, Debug, Default {
+    start: u32,
+    len: u32,
+}
+
+Block {
+    priv fn slab(&self): usize {
+        (self.start >> SLAB_BITS) as usize
+    }
+
+    priv fn offset(&self): usize {
+        (self.start as usize) & (SLAB_NODES - 1)
+    }
+
+    /// One past the last node, in the slab.
+    priv fn end(&self): usize {
+        self.offset() + (self.len as usize)
+    }
+}
+
+/// What an unused place of a slab holds. It looks like an empty folder without
+/// a name, so a pass over whole slabs that wants files skips it.
+priv fn unused_node(): Node {
+    Node.new(NodeKind.Dir, 0, 0, 0)
 }
 
 /// Storage for the blocks of children and the names of a tree.
 struct Arena : Debug, Default {
-    blocks: List<List<Node>>,
+    /// Place of every block, by block id.
+    blocks: List<Block>,
+    /// The nodes of all blocks. Places that no block uses hold `unused_node`.
+    slabs: List<List<Node>>,
+    /// The slab new blocks go to, if it exists.
+    open_slab: usize,
+    /// Unused places in `slabs`, reclaimed by `compact_nodes`.
+    dead_nodes: usize,
     /// Optional owner index for every node in `blocks`, parallel to it.
     /// Empty when owners were not collected (zero heap allocation).
     block_owners: List<List<u16>>,
@@ -402,7 +623,10 @@ struct Arena : Debug, Default {
 Arena {
     fn new(): Arena {
         Arena {
-            blocks: List<List<Node>>.new(),
+            blocks: List<Block>.new(),
+            slabs: List<List<Node>>.new(),
+            open_slab: 0,
+            dead_nodes: 0,
             block_owners: List<List<u16>>.new(),
             free_blocks: List<u32>.new(),
             chunks: List<String>.new(),
@@ -428,7 +652,8 @@ Arena {
             let shift: usize = 32 - (CHUNK_BITS as usize)
             let max_chunks: usize = 1 << shift
             assert(self.chunks.len() < max_chunks)
-            self.chunks.push(String.with_capacity(CHUNK_SIZE))
+            let init_cap = if len > 4096 { len } else { 4096 }
+            self.chunks.push(String.with_capacity(init_cap))
         }
         let chunk_ix = self.chunks.len() - 1
         ((chunk_ix as u32) << CHUNK_BITS) | (self.chunks[chunk_ix].len() as u32)
@@ -442,7 +667,144 @@ Arena {
         if node.block == NO_BLOCK {
             return self.empty_nodes.as_slice()
         }
-        self.blocks[node.block as usize].as_slice()
+        self.nodes(node.block)
+    }
+
+    /// The children stored as block `id`.
+    priv fn nodes(&self, id: u32): [Node] {
+        let b = self.blocks[id as usize]
+        self.slabs[b.slab()].as_slice()[b.offset()..b.end()]
+    }
+
+    /// Copy `nodes` to unused space in the slabs.
+    priv fn place_nodes(&mut self, nodes: [Node]): Block {
+        let n = nodes.len()
+        let max_slabs: usize = 1 << (32 - (SLAB_BITS as usize))
+        let ix = if n > OWN_SLAB_NODES {
+            self.slabs.push(List<Node>.with_capacity(n))
+            self.slabs.len() - 1
+        } else {
+            let has_open = self.open_slab < self.slabs.len()
+            if !has_open || self.slabs[self.open_slab].len() + n > SLAB_NODES {
+                if has_open {
+                    self.slabs[self.open_slab].shrink_to_fit()
+                }
+                self.open_slab = self.slabs.len()
+                // The first slab grows step by step, because many arenas stay
+                // small. An arena that filled one gets whole slabs.
+                let room = if has_open { SLAB_NODES } else { n }
+                self.slabs.push(List<Node>.with_capacity(room))
+            }
+            let len = self.slabs[self.open_slab].len()
+            let cap = self.slabs[self.open_slab].capacity()
+            if len + n > cap {
+                let want = (cap * 4).max(len + n).min(SLAB_NODES)
+                self.slabs[self.open_slab].reserve_exact(want - len)
+            }
+            self.open_slab
+        }
+        assert(ix < max_slabs, "too many directories")
+        let start = ((ix as u32) << SLAB_BITS) | (self.slabs[ix].len() as u32)
+        self.slabs[ix].extend_from_slice(nodes)
+        Block { start: start, len: n as u32 }
+    }
+
+    /// Give up the nodes of `b` from index `keep` on.
+    priv fn release_nodes(&mut self, b: Block, keep: usize) {
+        if b.len == 0 {
+            return
+        }
+        let slab = b.slab()
+        let from = b.offset() + keep
+        if b.end() == self.slabs[slab].len() {
+            self.slabs[slab].truncate(from)
+            return
+        }
+        let unused = unused_node()
+        for i in from..b.end() {
+            self.slabs[slab][i] = unused
+        }
+        self.dead_nodes += b.end() - from
+    }
+
+    /// Replace the nodes of block `id`, in place when they fit there.
+    priv fn write_nodes(&mut self, id: u32, nodes: [Node]) {
+        let ix = id as usize
+        let b = self.blocks[ix]
+        let n = nodes.len()
+        let slab = b.slab()
+        let off = b.offset()
+        if b.len > 0 && b.end() == self.slabs[slab].len() && (off == 0 || off + n <= SLAB_NODES) {
+            // The last block of a slab can grow and shrink freely.
+            self.slabs[slab].truncate(off)
+            self.slabs[slab].extend_from_slice(nodes)
+            self.blocks[ix].len = n as u32
+        } else if n <= (b.len as usize) {
+            for i in 0..n {
+                self.slabs[slab][off + i] = nodes[i]
+            }
+            self.release_nodes(b, n)
+            self.blocks[ix].len = n as u32
+        } else {
+            self.release_nodes(b, 0)
+            self.blocks[ix] = self.place_nodes(nodes)
+        }
+    }
+
+    /// Free block `id`, whose nodes nobody refers to any more.
+    priv fn free_block(&mut self, id: u32) {
+        let ix = id as usize
+        let b = self.blocks[ix]
+        self.release_nodes(b, 0)
+        self.blocks[ix] = Block { start: 0, len: 0 }
+        if ix < self.block_owners.len() {
+            self.block_owners[ix].clear()
+        }
+        self.free_blocks.push(id)
+    }
+
+    /// Pack the slabs again once edits left a quarter of them unused.
+    priv fn maybe_compact_nodes(&mut self) {
+        if self.dead_nodes <= SLAB_NODES {
+            return
+        }
+        let mut stored: usize = 0
+        for slab in self.slabs.iter() {
+            stored += slab.len()
+        }
+        if self.dead_nodes * 4 > stored {
+            self.compact_nodes()
+        }
+    }
+
+    priv fn compact_nodes(&mut self) {
+        let old = mem.take(&mut self.slabs)
+        self.open_slab = 0
+        self.dead_nodes = 0
+        for ix in 0..self.blocks.len() {
+            let b = self.blocks[ix]
+            if b.len > 0 {
+                self.blocks[ix] = self.place_nodes(old[b.slab()].as_slice()[b.offset()..b.end()])
+            }
+        }
+        self.trim()
+    }
+
+    /// Give back the spare capacity of an arena that is complete.
+    priv fn trim(&mut self) {
+        for slab in self.slabs.iter_mut() {
+            if slab.capacity() > slab.len() {
+                slab.shrink_to_fit()
+            }
+        }
+        for chunk in self.chunks.iter_mut() {
+            if chunk.capacity() > chunk.len() {
+                chunk.shrink_to_fit()
+            }
+        }
+        if self.blocks.capacity() > self.blocks.len() {
+            self.blocks.shrink_to_fit()
+        }
     }
 
     /// The owners referenced by this tree (empty unless they were collected).
@@ -478,29 +840,33 @@ Arena {
     }
 
     /// Store a block of children and return its id (`NO_BLOCK` if empty).
-    priv fn push_block(&mut self, nodes: List<Node>, owners: List<u16>): u32 {
+    priv fn push_block(&mut self, nodes: [Node], owners: List<u16>): u32 {
         if nodes.is_empty() {
             return NO_BLOCK
         }
+        let place = self.place_nodes(nodes)
         let id = match self.free_blocks.pop() {
-            Option.Some(reused) => reused,
+            Option.Some(reused) => {
+                self.blocks[reused as usize] = place
+                reused
+            }
             Option.None => {
                 let len = self.blocks.len()
                 let max_id = NO_BLOCK as usize
                 if len >= max_id {
                     panic("too many directories")
                 }
-                self.blocks.push(List<Node>.new())
+                self.blocks.push(place)
                 len as u32
             }
         }
-        self.set_block(id, nodes, owners)
+        self.set_owners_of(id, nodes.len(), owners)
         id
     }
 
-    /// `push_block` for children whose names are still in `names`.
-    priv fn push_named_block(&mut self, nodes_in: List<Node>, names: str, owners: List<u16>): u32 {
-        let mut nodes = nodes_in
+    /// `push_block` for children whose names are still in `names`. It leaves
+    /// `nodes` with their names' places in this arena.
+    priv fn push_named_block(&mut self, nodes: &mut List<Node>, names: str, owners: List<u16>): u32 {
         if names.len() <= NAMES_AT_ONCE {
             // One copy for the lot; a chunk's unused end is small next to it.
             let base = self.name_space(names.len())
@@ -516,16 +882,19 @@ Arena {
                 self.set_name(c, names[start..end])
             }
         }
-        self.push_block(nodes, owners)
+        self.push_block(nodes.as_slice(), owners)
     }
 
-    /// Store one block's children and (optional) owner indices.
-    priv fn set_block(&mut self, id: u32, nodes: List<Node>, owners: List<u16>) {
+    /// Store the (optional) owner indices of block `id`, which has `node_len`
+    /// children.
+    priv fn set_owners_of(&mut self, id: u32, node_len: usize, owners_in: List<u16>) {
+        let mut owners = owners_in
         let ix = id as usize
-        let node_len = nodes.len()
-        self.blocks[ix] = nodes
         if !owners.is_empty() {
             assert_eq(owners.len(), node_len)
+            if owners.capacity() > owners.len() {
+                owners.shrink_to_fit()
+            }
             while self.block_owners.len() <= ix {
                 self.block_owners.push(List<u16>.new())
             }
@@ -536,20 +905,15 @@ Arena {
     }
 
     /// Replace the children of `dir` with `nodes`, reusing its block id.
-    priv fn set_children(&mut self, dir: &mut Node, nodes: List<Node>, owners: List<u16>) {
+    priv fn set_children(&mut self, dir: &mut Node, nodes: [Node], owners: List<u16>) {
         if dir.block == NO_BLOCK {
             dir.block = self.push_block(nodes, owners)
         } else if nodes.is_empty() {
-            let id = dir.block
-            let ix = id as usize
-            self.blocks[ix] = List<Node>.new()
-            if ix < self.block_owners.len() {
-                self.block_owners[ix].clear()
-            }
-            self.free_blocks.push(id)
+            self.free_block(dir.block)
             dir.block = NO_BLOCK
         } else {
-            self.set_block(dir.block, nodes, owners)
+            self.write_nodes(dir.block, nodes)
+            self.set_owners_of(dir.block, nodes.len(), owners)
         }
     }
 
@@ -573,17 +937,12 @@ Arena {
             if id == NO_BLOCK {
                 continue
             }
-            let ix = id as usize
-            let block = mem.take(&mut self.blocks[ix])
-            if ix < self.block_owners.len() {
-                self.block_owners[ix].clear()
-            }
-            self.free_blocks.push(id)
-            for c in block.iter() {
+            for c in self.nodes(id) {
                 Tree.account_ext(exts, &c, false)
                 *dead += c.name_len()
                 stack.push(c.block)
             }
+            self.free_block(id)
         }
     }
 
@@ -620,7 +979,7 @@ Arena {
         self.set_name(&mut n, node_name)
         if node.block != NO_BLOCK {
             let bix = node.block as usize
-            let block = mem.take(&mut src.blocks[bix])
+            let count = src.blocks[bix].len as usize
             let mut owners = List<u16>.new()
             if bix < src.block_owners.len() && !src.block_owners[bix].is_empty() {
                 let src_owners = src.block_owners[bix].as_slice()
@@ -631,11 +990,12 @@ Arena {
                     owners.push(m)
                 }
             }
-            let mut children = List<Node>.with_capacity(block.len())
-            for c in block.iter() {
+            let mut children = List<Node>.with_capacity(count)
+            for i in 0..count {
+                let c = src.nodes(node.block)[i]
                 children.push(self.import(src, &c, map))
             }
-            n.block = self.push_block(children, owners)
+            n.block = self.push_block(children.as_slice(), owners)
         }
         n
     }
@@ -650,6 +1010,10 @@ Arena {
         let max_chunks: usize = 1 << shift
         assert(self.chunks.len() + src.chunks.len() <= max_chunks)
         assert(self.blocks.len() + src.blocks.len() < (NO_BLOCK as usize))
+        let slab_base = self.slabs.len() as u32
+        let max_slabs: usize = 1 << (32 - (SLAB_BITS as usize))
+        assert(self.slabs.len() + src.slabs.len() <= max_slabs)
+        src.trim()
         let map = self.owner_map(&src.owners_table)
         for owners in src.block_owners.iter_mut() {
             for o in owners.iter_mut() {
@@ -662,16 +1026,27 @@ Arena {
         if root.block != NO_BLOCK {
             root.block = root.block + block_base
         }
-        for block in src.blocks.iter_mut() {
-            for n in block.iter_mut() {
+        for slab in src.slabs.iter_mut() {
+            for n in slab.iter_mut() {
                 n.name_off = n.name_off + name_add
                 if n.block != NO_BLOCK {
                     n.block = n.block + block_base
                 }
             }
         }
-        let src_blocks = mem.take(&mut src.blocks)
-        self.blocks.append(src_blocks)
+        for b in src.blocks.iter_mut() {
+            b.start = b.start + (slab_base << SLAB_BITS)
+        }
+        if self.slabs.is_empty() {
+            // Otherwise the first adopted slab would become the open one.
+            self.open_slab = src.slabs.len()
+        }
+        self.slabs.append(mem.take(&mut src.slabs))
+        self.blocks.append(mem.take(&mut src.blocks))
+        for id in mem.take(&mut src.free_blocks).into_iter() {
+            self.free_blocks.push(id + block_base)
+        }
+        self.dead_nodes += src.dead_nodes
         let src_bo = mem.take(&mut src.block_owners)
         if !src_bo.is_empty() {
             while self.block_owners.len() < (block_base as usize) {
@@ -679,8 +1054,7 @@ Arena {
             }
             self.block_owners.append(src_bo)
         }
-        let src_chunks = mem.take(&mut src.chunks)
-        self.chunks.append(src_chunks)
+        self.chunks.append(mem.take(&mut src.chunks))
         let roi = root_owner as usize
         let mapped_root = if roi < map.len() { map[roi] } else { NO_OWNER }
         (root, mapped_root)
@@ -772,7 +1146,7 @@ Subtree {
 }
 
 /// Collects one directory's entries, then stores them in an `Arena` as a block.
-struct DirBuilder : Debug {
+struct DirBuilder : Clone, Debug {
     node_val: Node,
     names: String,
     children: List<Node>,
@@ -791,9 +1165,22 @@ DirBuilder {
         }
     }
 
+    fn with_capacity(modified: i64, cap: usize): DirBuilder {
+        DirBuilder {
+            node_val: Node.new(NodeKind.Dir, 0, 0, modified),
+            names: String.with_capacity(cap * 16),
+            children: List<Node>.with_capacity(cap),
+            owners: List<u16>.new(),
+            finished: false,
+        }
+    }
+
     priv fn push(&mut self, name: str, node_in: Node, owner: u16) {
         let mut node = node_in
         let clipped = clip_name(name)
+        if self.names.is_empty() && !clipped.is_empty() {
+            self.names.reserve(256)
+        }
         node.set_name(self.names.len() as u32, clipped.len())
         self.names.push_str(clipped)
         let track_owners = owner != NO_OWNER || !self.owners.is_empty()
@@ -890,24 +1277,58 @@ DirBuilder {
         if self.finished {
             return
         }
-        let names = self.names.as_str()
-        if self.owners.is_empty() {
-            self.children.sort_unstable_by(|a: &Node, b: &Node|: Ordering { cmp_builder_nodes(a, b, names) })
-        } else {
-            let mut pairs = List<(Node, u16)>.with_capacity(self.children.len())
-            for i in 0..self.children.len() {
-                pairs.push((self.children[i], self.owners[i]))
-            }
-            pairs.sort_unstable_by(|a: &(Node, u16), b: &(Node, u16)|: Ordering {
-                cmp_builder_nodes(&a.0, &b.0, names)
-            })
-            for i in 0..pairs.len() {
-                self.children[i] = pairs[i].0
-                self.owners[i] = pairs[i].1
+        let names = self.names.as_bytes()
+        let n = self.children.len()
+        if n > 1 {
+            if self.owners.is_empty() {
+                sort_builder_nodes(&mut self.children, names)
+            } else {
+                sort_owned_nodes(&mut self.children, &mut self.owners, names)
             }
         }
         aggregate(&mut self.node_val, self.children.as_slice())
         self.finished = true
+    }
+
+    /// Forget all entries but keep the buffers, to collect another directory.
+    /// Those of a huge directory go, because every worker has such a builder.
+    priv fn reset(&mut self, modified: i64) {
+        self.node_val = Node.new(NodeKind.Dir, 0, 0, modified)
+        if self.children.capacity() > KEPT_NODES || self.names.capacity() > KEPT_NODES * 32 {
+            self.names = String.new()
+            self.children = List<Node>.new()
+        }
+        self.names.clear()
+        self.children.clear()
+        self.owners.clear()
+        self.finished = false
+    }
+
+    /// A copy of the entries so far in buffers of just the right size for them
+    /// and `more` entries whose names have `more_names` bytes together.
+    priv fn compact_copy(&self, more: usize, more_names: usize): DirBuilder {
+        let mut names = String.with_capacity(self.names.len() + more_names)
+        names.push_str(self.names)
+        let mut children = List<Node>.with_capacity(self.children.len() + more)
+        children.extend_from_slice(self.children.as_slice())
+        DirBuilder {
+            node_val: self.node_val,
+            names: names,
+            children: children,
+            owners: self.owners.clone(),
+            finished: false,
+        }
+    }
+
+    /// `commit_shared` that keeps the buffers for the next `reset`.
+    priv fn commit_reusing(&mut self, arena: &Mutex<Arena>): Node {
+        self.finish()
+        let mut builder = mem.replace(self, DirBuilder.new(0))
+        *self = arena.lock(|a: &mut Arena|: DirBuilder {
+            builder.store(a)
+            builder
+        })
+        self.node_val
     }
 
     /// Store the children in `arena` and return the directory's node.
@@ -932,9 +1353,8 @@ DirBuilder {
     }
 
     priv fn store(&mut self, arena: &mut Arena) {
-        let children = mem.take(&mut self.children)
         let owners = mem.take(&mut self.owners)
-        self.node_val.block = arena.push_named_block(children, self.names, owners)
+        self.node_val.block = arena.push_named_block(&mut self.children, self.names, owners)
     }
 }
 
@@ -1046,6 +1466,137 @@ priv fn heap_sift_down(heap: &mut List<TopCandidate>, start: usize) {
     }
 }
 
+/// Pack an ASCII file extension (<= 16 bytes, starting with `.`, no spaces)
+/// into a `u128` in lowercase with zero heap allocations.
+/// Returns `0` when there is no extension, `1` when the extension is non-ASCII
+/// (caller falls back to `extension_of`).
+priv fn ext_key_ascii(name: str): u128 {
+    let bytes = name.as_bytes()
+    let len = bytes.len()
+    if len < 3 {
+        return 0
+    }
+    let mut dot = len
+    let min_dot = if len > 16 { len - 16 } else { 1 }
+    let mut i = len
+    while i > min_dot {
+        i -= 1
+        let b = bytes[i]
+        if b == 46 {
+            dot = i
+            break
+        }
+        if b == 32 {
+            return 0
+        }
+    }
+    if dot >= len - 1 {
+        return 0
+    }
+    let ext_len = len - dot
+    if ext_len > 16 {
+        return 0
+    }
+    let mut key: u128 = 0
+    let mut k: usize = 0
+    while k < ext_len {
+        let b = bytes[dot + k]
+        if b >= 128 || b == 0 {
+            return 1
+        }
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        key = key | ((lb as u128) << ((k * 8) as u32))
+        k += 1
+    }
+    key
+}
+
+priv fn pack_ext_ascii(ext: str): u128 {
+    let bytes = ext.as_bytes()
+    let len = bytes.len()
+    if len == 0 || len > 16 {
+        return 0
+    }
+    let mut key: u128 = 0
+    let mut k: usize = 0
+    while k < len {
+        let b = bytes[k]
+        if b >= 128 || b == 0 {
+            return 0
+        }
+        key = key | ((b as u128) << ((k * 8) as u32))
+        k += 1
+    }
+    key
+}
+
+priv fn ext_key_to_string(key: u128): String {
+    let mut out = String.with_capacity(16)
+    let mut v = key
+    while v != 0 {
+        let b = (v & 255) as u8
+        out.push(b as char)
+        v = v >> 8
+    }
+    out
+}
+
+priv struct FastExtTotals : Clone {
+    ascii: Map<u128, (u64, u64)>,
+    other: ExtTotals,
+}
+
+FastExtTotals {
+    priv fn new(): FastExtTotals {
+        FastExtTotals {
+            ascii: Map<u128, (u64, u64)>.new(),
+            other: ExtTotals.new(),
+        }
+    }
+
+    priv fn add(&mut self, name: str, size: u64) {
+        let key = ext_key_ascii(name)
+        if key == 0 {
+            return
+        }
+        if key == 1 {
+            if let Option.Some(e) = extension_of(name) {
+                let entry = self.other.get_or_insert(e, (0 as u64, 0 as u64))
+                entry.0 += size
+                entry.1 += 1
+            }
+            return
+        }
+        let entry = self.ascii.get_or_insert(key, (0 as u64, 0 as u64))
+        entry.0 += size
+        entry.1 += 1
+    }
+
+    priv fn merge(self, right: FastExtTotals): FastExtTotals {
+        let (mut big_a, small_a) = if self.ascii.len() >= right.ascii.len() {
+            (self.ascii, right.ascii)
+        } else {
+            (right.ascii, self.ascii)
+        }
+        for (k, v) in small_a.into_iter() {
+            let entry = big_a.get_or_insert(k, (0 as u64, 0 as u64))
+            entry.0 += v.0
+            entry.1 += v.1
+        }
+        let (mut big_o, small_o) = if self.other.len() >= right.other.len() {
+            (self.other, right.other)
+        } else {
+            (right.other, self.other)
+        }
+        for (k, v) in small_o.into_iter() {
+            let entry = big_o.get_or_insert(k, (0 as u64, 0 as u64))
+            entry.0 += v.0
+            entry.1 += v.1
+        }
+        FastExtTotals { ascii: big_a, other: big_o }
+    }
+}
+
 fn extension_of(name: str): Option<String> {
     let Option.Some(dot) = name.rfind('.') else {
         return Option.None
@@ -1058,6 +1609,23 @@ fn extension_of(name: str): Option<String> {
         return Option.None
     }
     Option.Some(ext.to_lowercase())
+}
+
+/// The rank of the extension of the file `name`.
+priv fn ranked_ext(name: str, ascii: &Map<u128, u16>, others: &Map<String, u16>): u16 {
+    let key = ext_key_ascii(name)
+    if key == 0 {
+        return NO_EXT
+    }
+    if key != 1 {
+        return if let Option.Some(id) = ascii.get(&key) { *id } else { NO_EXT }
+    }
+    if let Option.Some(e) = extension_of(name) {
+        if let Option.Some(id) = others.get(&e) {
+            return *id
+        }
+    }
+    NO_EXT
 }
 
 /// A finished scan.
@@ -1086,6 +1654,7 @@ Tree {
             generation: 1,
             dead_name_bytes: 0,
         }
+        tree.sub.arena.trim()
         tree.build_extensions()
         tree
     }
@@ -1104,61 +1673,63 @@ Tree {
     /// Collect extension statistics in parallel, rank them by bytes and stamp
     /// every file with its rank.
     priv fn build_extensions(&mut self) {
-        let mut stats = ExtTotals.new()
         let chunks = self.sub.arena.chunks.as_slice()
-        let blocks = self.sub.arena.blocks.as_slice()
-        if blocks.len() >= 64 {
+        // Whole slabs, not blocks: the unused places in them are no files.
+        let slabs = self.sub.arena.slabs.as_slice()
+        let parallel = slabs.len() > 1
+        let fast_stats = if parallel {
             // Starting from `None` and not from an empty map: clones of one leak (carrot#2099).
-            let partials = blocks
+            // A slab is work enough for a task. By default the pipeline would
+            // keep 32 of them together.
+            let partials = slabs
                 .par_iter()
+                .with_min_len(1)
                 .fold(
-                    Option<ExtTotals>.None,
-                    |before: Option<ExtTotals>, block: &List<Node>|: Option<ExtTotals> {
-                        let mut m = before orelse ExtTotals.new()
-                        for n in block.iter() {
+                    Option<FastExtTotals>.None,
+                    |before: Option<FastExtTotals>, slab: &List<Node>|: Option<FastExtTotals> {
+                        let mut m = before orelse FastExtTotals.new()
+                        for n in slab.iter() {
                             if n.kind() == NodeKind.File {
-                                if let Option.Some(e) = extension_of(name_in(chunks, &n)) {
-                                    let entry = m.get_or_insert(e, (0 as u64, 0 as u64))
-                                    entry.0 += n.size
-                                    entry.1 += 1
-                                }
+                                m.add(name_in(chunks, &n), n.size)
                             }
                         }
                         Option.Some(m)
                     },
-                    |a: Option<ExtTotals>, b: Option<ExtTotals>|: Option<ExtTotals> {
+                    |a: Option<FastExtTotals>, b: Option<FastExtTotals>|: Option<FastExtTotals> {
                         let Option.Some(left) = a else {
                             return b
                         }
                         let Option.Some(right) = b else {
                             return Option.Some(left)
                         }
-                        let (mut big, small) = if left.len() >= right.len() { (left, right) } else { (right, left) }
-                        for (k, v) in small.into_iter() {
-                            let entry = big.get_or_insert(k, (0 as u64, 0 as u64))
-                            entry.0 += v.0
-                            entry.1 += v.1
-                        }
-                        Option.Some(big)
+                        Option.Some(left.merge(right))
                     },
                 )
-            stats = partials orelse ExtTotals.new()
+            partials orelse FastExtTotals.new()
         } else {
-            for block in blocks {
-                for n in block.iter() {
+            let mut m = FastExtTotals.new()
+            for slab in slabs {
+                for n in slab.iter() {
                     if n.kind() == NodeKind.File {
-                        if let Option.Some(e) = extension_of(name_in(chunks, &n)) {
-                            let entry = stats.get_or_insert(e, (0 as u64, 0 as u64))
-                            entry.0 += n.size
-                            entry.1 += 1
-                        }
+                        m.add(name_in(chunks, &n), n.size)
                     }
                 }
             }
+            m
         }
 
-        let mut exts = List<ExtStat>.with_capacity(stats.len())
-        for (name, val) in stats.into_iter() {
+        let mut exts = List<ExtStat>.with_capacity(fast_stats.ascii.len() + fast_stats.other.len())
+        for (key, val) in fast_stats.ascii.into_iter() {
+            let name = ext_key_to_string(key)
+            let cat = self.categories_map.category(name)
+            exts.push(ExtStat {
+                name: name,
+                bytes: val.0,
+                files: val.1,
+                category: cat,
+            })
+        }
+        for (name, val) in fast_stats.other.into_iter() {
             let cat = self.categories_map.category(name)
             exts.push(ExtStat {
                 name: name,
@@ -1180,46 +1751,30 @@ Tree {
             exts.truncate(max_exts)
         }
         let mut index = Map<String, u16>.with_capacity(exts.len())
+        let mut ascii_index = Map<u128, u16>.with_capacity(exts.len())
         for (i, e) in exts.iter().enumerate() {
-            index.insert(e.name.clone(), i as u16)
+            let id = i as u16
+            let key = pack_ext_ascii(e.name.as_str())
+            if key != 0 {
+                ascii_index.insert(key, id)
+            }
+            index.insert(e.name.clone(), id)
         }
 
-        if self.sub.arena.blocks.len() >= 64 {
-            let chunks_ref = self.sub.arena.chunks.as_slice()
-            let index_ref = &index
-            self.sub.arena.blocks.par_iter_mut().for_each(|block: &mut List<Node>| {
-                    for n in block.iter_mut() {
-                        if n.kind() == NodeKind.File {
-                            let ext_id = if let Option.Some(e) = extension_of(name_in(chunks_ref, &*n)) {
-                                if let Option.Some(id) = index_ref.get(&e) {
-                                    *id
-                                } else {
-                                    NO_EXT
-                                }
-                            } else {
-                                NO_EXT
-                            }
-                            n.ext = ext_id
-                        }
-                    }
-                })
-        } else {
-            let chunks_ref = self.sub.arena.chunks.as_slice()
-            for block in self.sub.arena.blocks.iter_mut() {
-                for n in block.iter_mut() {
-                    if n.kind() == NodeKind.File {
-                        let ext_id = if let Option.Some(e) = extension_of(name_in(chunks_ref, &*n)) {
-                            if let Option.Some(id) = index.get(&e) {
-                                *id
-                            } else {
-                                NO_EXT
-                            }
-                        } else {
-                            NO_EXT
-                        }
-                        n.ext = ext_id
-                    }
+        let index_ref = &index
+        let ascii_ref = &ascii_index
+        let stamp = |slab: &mut List<Node>| {
+            for n in slab.iter_mut() {
+                if n.kind() == NodeKind.File {
+                    n.ext = ranked_ext(name_in(chunks, &*n), ascii_ref, index_ref)
                 }
+            }
+        }
+        if parallel {
+            self.sub.arena.slabs.par_iter_mut().with_min_len(1).for_each(stamp)
+        } else {
+            for slab in self.sub.arena.slabs.iter_mut() {
+                stamp(slab)
             }
         }
 
@@ -1268,9 +1823,9 @@ Tree {
             return List<OwnerTotal>.new()
         }
         let mut totals = Map<u16, OwnerTotal>.new()
-        for (id, block) in self.sub.arena.blocks.iter().enumerate() {
+        for id in 0..self.sub.arena.blocks.len() {
             let owners = self.sub.arena.owners_of(id as u32)
-            for (i, node) in block.iter().enumerate() {
+            for (i, node) in self.sub.arena.nodes(id as u32).iter().enumerate() {
                 if node.kind() != NodeKind.File {
                     continue
                 }
@@ -1494,7 +2049,10 @@ Tree {
     priv fn at(&self, slot: Slot): &Node {
         match slot {
             Slot.Root => &self.sub.root_node,
-            Slot.In(b, i) => &self.sub.arena.blocks[b as usize][i],
+            Slot.In(b, i) => {
+                let at = self.sub.arena.blocks[b as usize]
+                &self.sub.arena.slabs[at.slab()][at.offset() + i]
+            }
         }
     }
 
@@ -1503,7 +2061,10 @@ Tree {
             return &mut self.sub.root_node
         }
         match slot {
-            Slot.In(b, i) => &mut self.sub.arena.blocks[b as usize][i],
+            Slot.In(b, i) => {
+                let at = self.sub.arena.blocks[b as usize]
+                &mut self.sub.arena.slabs[at.slab()][at.offset() + i]
+            }
             Slot.Root => panic("unreachable"),
         }
     }
@@ -1628,7 +2189,7 @@ Tree {
         let mut dead: usize = 0
         self.sub.arena.free_subtree(&node, &mut self.exts, &mut dead)
         self.dead_name_bytes += dead
-        self.sub.arena.set_children(&mut d, children, owners)
+        self.sub.arena.set_children(&mut d, children.as_slice(), owners)
         *self.at_mut(dir) = d
         node
     }
@@ -1649,7 +2210,7 @@ Tree {
             }
             owners.push(owner)
         }
-        self.sub.arena.set_children(&mut d, children, owners)
+        self.sub.arena.set_children(&mut d, children.as_slice(), owners)
         *self.at_mut(dir) = d
         k
     }
@@ -1664,26 +2225,30 @@ Tree {
             aggregate(&mut dir, empty)
         } else {
             let id = dir.block as usize
-            let blocks = &mut self.sub.arena.blocks
+            let at = self.sub.arena.blocks[id]
+            let (off, end) = (at.offset(), at.end())
+            let six = at.slab()
+            let slabs = &mut self.sub.arena.slabs
             let chunks = self.sub.arena.chunks.as_slice()
             let bo = &mut self.sub.arena.block_owners
             let has_owners = id < bo.len() && !bo[id].is_empty()
             if has_owners {
-                let mut pairs = List<(Node, u16)>.with_capacity(blocks[id].len())
-                for i in 0..blocks[id].len() {
-                    pairs.push((blocks[id][i], bo[id][i]))
+                let mut pairs = List<(Node, u16)>.with_capacity(end - off)
+                for i in off..end {
+                    pairs.push((slabs[six][i], bo[id][i - off]))
                 }
                 pairs.sort_unstable_by(|a: &(Node, u16), b: &(Node, u16)|: Ordering {
                     cmp_nodes_by_size_and_name(&a.0, &b.0, chunks)
                 })
                 for i in 0..pairs.len() {
-                    blocks[id][i] = pairs[i].0
+                    slabs[six][off + i] = pairs[i].0
                     bo[id][i] = pairs[i].1
                 }
             } else {
-                blocks[id].sort_unstable_by(|a: &Node, b: &Node|: Ordering { cmp_nodes_by_size_and_name(a, b, chunks) })
+                let mut children = slabs[six][off..end]
+                children.sort_by(|a: &Node, b: &Node|: Ordering { cmp_nodes_by_size_and_name(a, b, chunks) })
             }
-            aggregate(&mut dir, blocks[id].as_slice())
+            aggregate(&mut dir, slabs[six].as_slice()[off..end])
         }
         *self.at_mut(slot) = dir
     }
@@ -1764,6 +2329,7 @@ Tree {
         }
         self.generation += 1
         self.maybe_compact_names()
+        self.sub.arena.maybe_compact_nodes()
         new_path
     }
 
@@ -1782,13 +2348,12 @@ Tree {
         let old_slice = old.as_slice()
         let root_name = name_in(old_slice, &self.sub.root_node).to_string()
         self.sub.arena.set_name(&mut self.sub.root_node, root_name)
-        for b in 0..self.sub.arena.blocks.len() {
-            let blen = self.sub.arena.blocks[b].len()
-            for i in 0..blen {
-                let mut n = self.sub.arena.blocks[b][i]
-                let nm = name_in(old_slice, &n).to_string()
-                self.sub.arena.set_name(&mut n, nm)
-                self.sub.arena.blocks[b][i] = n
+        for s in 0..self.sub.arena.slabs.len() {
+            for i in 0..self.sub.arena.slabs[s].len() {
+                let mut n = self.sub.arena.slabs[s][i]
+                let old_place = n
+                self.sub.arena.set_name(&mut n, name_in(old_slice, &old_place))
+                self.sub.arena.slabs[s][i] = n
             }
         }
         self.dead_name_bytes = 0
@@ -1883,15 +2448,15 @@ Tree {
             if id == NO_BLOCK {
                 continue
             }
-            let bix = id as usize
-            let blen = self.sub.arena.blocks[bix].len()
-            for i in 0..blen {
-                let mut n = self.sub.arena.blocks[bix][i]
+            let at = self.sub.arena.blocks[id as usize]
+            let slab = at.slab()
+            for i in at.offset()..at.end() {
+                let mut n = self.sub.arena.slabs[slab][i]
                 if n.kind() == NodeKind.File {
                     let nm = self.sub.arena.name(&n).to_string()
                     n.ext = self.ext_id(nm)
                     Tree.account_ext(&mut self.exts, &n, true)
-                    self.sub.arena.blocks[bix][i] = n
+                    self.sub.arena.slabs[slab][i] = n
                 } else {
                     stack.push(n.block)
                 }
@@ -2041,9 +2606,11 @@ Tree {
         if block == NO_BLOCK {
             return
         }
-        for c in self.sub.arena.blocks[block as usize].iter_mut() {
-            if c.kind() == NodeKind.FreeSpace {
-                c.size = c.size.saturating_add(delta)
+        let at = self.sub.arena.blocks[block as usize]
+        let slab = &mut self.sub.arena.slabs[at.slab()]
+        for i in at.offset()..at.end() {
+            if slab[i].kind() == NodeKind.FreeSpace {
+                slab[i].size = slab[i].size.saturating_add(delta)
                 return
             }
         }
@@ -2054,9 +2621,11 @@ Tree {
         if block == NO_BLOCK {
             return
         }
-        for c in self.sub.arena.blocks[block as usize].iter_mut() {
-            if c.kind() == NodeKind.FreeSpace {
-                c.size = c.size.saturating_sub(delta)
+        let at = self.sub.arena.blocks[block as usize]
+        let slab = &mut self.sub.arena.slabs[at.slab()]
+        for i in at.offset()..at.end() {
+            if slab[i].kind() == NodeKind.FreeSpace {
+                slab[i].size = slab[i].size.saturating_sub(delta)
                 return
             }
         }
@@ -3170,4 +3739,93 @@ test "owner_totals_are_empty_without_collection" {
     assert_eq(tree.owner_at(empty[0..0]), NO_OWNER)?
     assert(tree.owner_name(NO_OWNER).is_none())?
     assert(tree.sub.arena.block_owners.is_empty())?
+}
+
+/// Every block lies inside its slab, no two overlap, and all the other places
+/// are counted as unused and hold nothing.
+priv fn check_slabs(arena: &Arena): Result<(), AssertError> {
+    let mut taken = List<List<bool>>.new()
+    for slab in arena.slabs.iter() {
+        let mut places = List<bool>.new()
+        places.resize(slab.len(), false)
+        taken.push(places)
+    }
+    for b in arena.blocks.iter() {
+        for i in b.offset()..b.end() {
+            assert(!taken[b.slab()][i])?
+            taken[b.slab()][i] = true
+        }
+    }
+    let mut unused: usize = 0
+    for (s, slab) in arena.slabs.iter().enumerate() {
+        for (i, node) in slab.iter().enumerate() {
+            if !taken[s][i] {
+                assert(node.kind() != NodeKind.File && node.block == NO_BLOCK && node.name_len() == 0)?
+                unused += 1
+            }
+        }
+    }
+    assert_eq(unused, arena.dead_nodes)
+}
+
+/// A folder `name` with sub-folders of `per_dir` files, `dirs` of them.
+priv fn wide_subtree(name: str, dirs: usize, per_dir: usize): Subtree {
+    let mut arena = Arena.new()
+    let mut top = DirBuilder.new(0)
+    for d in 0..dirs {
+        let mut b = DirBuilder.new(0)
+        for f in 0..per_dir {
+            b.add_file(format("{}-{}.txt", d, f), 10, 10, 0)
+        }
+        let node = b.commit(&mut arena)
+        top.add_dir(format("d{}", d), node)
+    }
+    let root = top.commit(&mut arena)
+    Subtree.new(arena, name, root)
+}
+
+test "blocks_of_all_sizes_are_packed_into_slabs" {
+    let mut arena = Arena.new()
+    let mut top = DirBuilder.new(0)
+    let sizes: [usize; 7] = [1, OWN_SLAB_NODES, OWN_SLAB_NODES + 1, SLAB_NODES * 2, 3, OWN_SLAB_NODES, 7]
+    for round in 0..3 {
+        for (k, n) in sizes.iter().enumerate() {
+            let mut b = DirBuilder.new(0)
+            for f in 0..n {
+                b.add_file(format("{}", f), 1, 1, 0)
+            }
+            let node = b.commit(&mut arena)
+            top.add_dir(format("{}-{}", round, k), node)
+        }
+    }
+    let root = top.commit(&mut arena)
+    let tree = Tree.new(Subtree.new(arena, "root", root), path.Path.new("/root"))
+    check_slabs(&tree.sub.arena)?
+    for dir in tree.children(tree.root()) {
+        assert_eq(tree.children(&dir).len(), dir.files as usize)?
+    }
+    assert_eq(tree.sub.arena.dead_nodes, 0)?
+}
+
+test "edits_keep_slabs_consistent_and_reclaim_space" {
+    let mut tree = sample_tree()
+    let empty: [u32; 0] = []
+    let _ = tree.adopt(empty[0..0], wide_subtree("kept", 20, 30)).unwrap()
+    let mut most: usize = 0
+    for round in 0..(40 as usize) {
+        // Scanning a folder again replaces it, moved in or copied.
+        let fresh = wide_subtree("again", 40, 50 + round)
+        let p = if round % 2 == 0 { tree.adopt(empty[0..0], fresh) } else { tree.insert(empty[0..0], fresh) }
+        let mut inner = p.unwrap()
+        inner.push(0)
+        inner.push(0)
+        let _ = tree.remove(inner.as_slice()).unwrap()
+        check_slabs(&tree.sub.arena)?
+        assert_eq(tree.root().files as usize, 3 + 600 + 40 * (50 + round) - 1)?
+        most = most.max(tree.sub.arena.dead_nodes)
+    }
+    // 40 rounds of some 2,800 nodes leave far more than that behind.
+    assert(most < SLAB_NODES * 2)?
+    let kept = tree.find(&path.Path.new("/root/kept/d7/7-3.txt")).unwrap()
+    assert_eq(tree.name(tree.get(kept.as_slice()).unwrap()), "7-3.txt")?
 }

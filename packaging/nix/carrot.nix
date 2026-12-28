@@ -1,6 +1,6 @@
-# The released Carrot compiler with its official packages. FastDir needs a
-# release newer than 0.12.1; when one is out, set `version` and take the
-# hashes from its SHA256SUMS (`nix hash convert --hash-algo sha256 <hex>`).
+# The released Carrot compiler with its official packages. FastDir needs 0.13.2
+# or newer. To update it, set `version` and take the hashes from the release's
+# SHA256SUMS (`nix hash convert --hash-algo sha256 <hex>`).
 {
   lib,
   stdenv,
@@ -12,10 +12,10 @@
 }:
 
 let
-  version = "0.12.1";
+  version = "0.13.2";
   hashes = {
-    x86_64-linux = "sha256-iaF81MRtcgUjkE6sjTU4Za3TPkYMalF8kRpBF91mIHk=";
-    aarch64-linux = "sha256-TS+NqZjpkeTzTsTvV+29ICQyx8KDfadFJBM6r3tETRY=";
+    x86_64-linux = "sha256-gysJQylT+ks8ssxZ4Z3r2hQFjytJq3LaPGByg0X62Bo=";
+    aarch64-linux = "sha256-7H3KwBlBTdVjEvZ4IpAKHwtLB5mwr4jRy7zKf/YmI9c=";
   };
   triple = "${stdenv.hostPlatform.parsed.cpu.name}-unknown-linux-gnu";
 in

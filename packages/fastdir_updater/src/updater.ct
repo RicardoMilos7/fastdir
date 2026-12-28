@@ -31,11 +31,13 @@ priv const RELEASES_URL: str = "https://api.github.com/repos/enekocm7/fastdir/re
 priv const SUMS_NAME: str = "SHA256SUMS.txt"
 priv const UPDATE_DIR: str = "FastDir-update"
 
-/// Version of the running package.
-const CURRENT_VERSION: str = "0.4.1"
+/// Version of the running program.
+fn current_version(): str {
+    fastdir_locale.version()
+}
 
 priv fn user_agent(): String {
-    "FastDir/{CURRENT_VERSION}"
+    "FastDir/{current_version()}"
 }
 
 // ----------------------------------------------------------------------
@@ -275,7 +277,7 @@ priv fn raw_to_release(raw: &RawRelease, version: Version): Release {
 Release {
     fn is_newer_than_current(&self): bool {
         let ver_str = "{self.version}"
-        is_newer(CURRENT_VERSION, ver_str.as_str())
+        is_newer(current_version(), ver_str.as_str())
     }
 
     /// The asset to download for this kind of install. `None` for installs
@@ -1193,4 +1195,9 @@ test "hex encoding" {
 test "sibling appends suffix" {
     let p = Path.windows("C:\\a\\FastDir.exe")
     assert_eq(sibling(&p, ".old"), Path.windows("C:\\a\\FastDir.exe.old"))?
+}
+
+test "the running version comes from the manifest" {
+    // Empty or unreadable, the updater would offer every release forever.
+    assert(Version.parse(current_version()).is_ok())?
 }

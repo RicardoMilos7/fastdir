@@ -25,5 +25,5 @@ use sysprefs
 use windows_apps
 
 fn version(): str {
-    "0.4.1"
+    fastdir_locale.version()
 }

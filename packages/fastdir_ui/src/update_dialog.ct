@@ -19,7 +19,7 @@ use scroll.clock
 FastDir {
     /// Runs once per launch: reports a finished update and starts the automatic check when it is due.
     fn startup_update_tasks(&mut self) {
-        let current = updater.CURRENT_VERSION
+        let current = updater.current_version()
         let before = self.settings.updates.last_run_version.clone()
         if before != Option.Some(current.to_string()) {
             self.settings.updates.last_run_version = Option.Some(current.to_string())
@@ -92,7 +92,7 @@ FastDir {
             Option.None => {
                 if manual {
                     let title = self.tr("upd.uptodate_title")
-                    let text = self.tr_fmt("upd.uptodate_body", [("version", updater.CURRENT_VERSION)])
+                    let text = self.tr_fmt("upd.uptodate_body", [("version", updater.current_version())])
                     self.notify_success(title, text)
                 }
                 return
@@ -114,7 +114,7 @@ FastDir {
 
     priv fn notify_available(&mut self, version: str) {
         let title = self.tr("upd.avail_title")
-        let mut text = self.tr_fmt("upd.avail_body", [("version", version), ("current", updater.CURRENT_VERSION)])
+        let mut text = self.tr_fmt("upd.avail_body", [("version", version), ("current", updater.current_version())])
         // No "Update now" for installs FastDir must not replace itself.
         if let Option.Some(hint) = self.no_self_update_hint(updater.detect_kind()) {
             text.push_str("\n")

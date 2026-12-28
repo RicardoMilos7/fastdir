@@ -17,6 +17,8 @@ use std.io
 use std.mem
 use std.path
 
+use fastdir_core.duplicates
+use fastdir_core.duplicates.{DuplicateOptions, DuplicateProgress}
 use fastdir_core.mft
 use fastdir_core.model.{Arena, DirBuilder, Subtree, Tree}
 use fastdir_core.scanner.{Progress, ScanOptions, default_thread_count, scan}
@@ -177,24 +179,51 @@ bench "tree sort huge dir" {
     black_box(dir)
 }
 
-/// The image the MFT bench parses, made on its first run and kept.
-priv static mut MFT_IMAGE: usize = 0
+/// The input of the running bench, made on its first run and kept. Each bench
+/// is a process of its own, so one slot is enough.
+priv static mut KEPT: usize = 0
 
-priv fn mft_image(): List<u8> {
+/// A copy of what `make` returned on the first run.
+priv fn kept<T: Clone, F: FnOnce(): T>(make: F): T {
     unsafe {
-        if MFT_IMAGE == 0 {
-            let kept = mem.ManuallyDrop { value: Heap.new(mft.synthetic_volume(2000, 100)) }
-            MFT_IMAGE = (&*kept.value as CPtr<List<u8>>) as usize
+        if KEPT == 0 {
+            let value = mem.ManuallyDrop { value: Heap.new(make()) }
+            KEPT = (&*value.value as CPtr<T>) as usize
         }
-        (*(MFT_IMAGE as CPtr<List<u8>>)).clone()
+        (*(KEPT as CPtr<T>)).clone()
     }
+}
+
+/// Only sorting and totalling that directory. The time includes a copy of the
+/// filled builder (two allocations), but not making 100,000 names.
+bench "tree finish huge dir" {
+    let mut dir = kept(|| {
+        let mut b = DirBuilder.new(0)
+        let mut rng = Rng { state: 7 }
+        fill(&mut b, &mut rng, 100000)
+        b
+    })
+    dir.finish()
+    black_box(dir)
+}
+
+/// Finding the duplicates in the on-disk tree: reading and hashing the files
+/// that have the size of another one.
+bench "find duplicates" {
+    let tree = kept(|| Shared.new(scan(bench_root(), Shared.new(Progress.new()), &ScanOptions.new()).tree))
+    let root: [u32; 0] = []
+    let mut options = DuplicateOptions.default()
+    options.min_size = 1000
+    let candidates = duplicates.collect(tree.get(), root[0..0], &options)
+    let report = duplicates.find_candidates(candidates, &options, Shared.new(DuplicateProgress.new()))
+    black_box(report)
 }
 
 /// Parsing raw MFT records and building the tree from them (the CPU side of
 /// the MFT scan; reading a real volume needs administrator rights). A copy of
 /// the 200 MB image is part of the time, because parsing changes it.
 bench "mft parse and build" {
-    let tree = mft.synthetic_tree(mft_image(), &ScanOptions.new())
+    let tree = mft.synthetic_tree(kept(|| mft.synthetic_volume(2000, 100)), &ScanOptions.new())
     assert_eq(tree.root().files as usize, 200000 as usize)
     black_box(tree)
 }

@@ -5,7 +5,6 @@
 
 use updater.{
     Asset,
-    CURRENT_VERSION,
     Channel,
     DownloadProgress,
     InstallKind,
@@ -13,6 +12,7 @@ use updater.{
     UpdateError,
     apply,
     cleanup,
+    current_version,
     detect_kind,
     discard_downloads,
     download,

@@ -407,10 +407,26 @@ fn build(old: &Tree, new: &Tree): ScanDiff {
     diff.removed_list.sort_unstable_by(|a: &RemovedEntry, b: &RemovedEntry|: Ordering {
         let ord = b.size.cmp(&a.size)
         if ord != Ordering.Equal {
-            ord
-        } else {
-            a.path.to_lowercase().cmp(&b.path.to_lowercase())
+            return ord
         }
+        let sa = a.path.as_str()
+        let sb = b.path.as_str()
+        if !sa.is_ascii() || !sb.is_ascii() {
+            return sa.to_lowercase().cmp(&sb.to_lowercase())
+        }
+        let ab = sa.as_bytes()
+        let bb = sb.as_bytes()
+        let min_l = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+        let mut i: usize = 0
+        while i < min_l {
+            let ca = if ab[i] >= 65 && ab[i] <= 90 { ab[i] + 32 } else { ab[i] }
+            let cb = if bb[i] >= 65 && bb[i] <= 90 { bb[i] + 32 } else { bb[i] }
+            if ca != cb {
+                return if ca < cb { Ordering.Less } else { Ordering.Greater }
+            }
+            i += 1
+        }
+        ab.len().cmp(&bb.len())
     })
     diff
 }

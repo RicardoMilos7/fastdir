@@ -601,6 +601,9 @@ fn is_visible(node: &Node, show_free: bool, show_unknown: bool): bool {
 }
 
 fn has_hidden_special(children: [Node], show_free: bool, show_unknown: bool): bool {
+    if show_free && show_unknown {
+        return false
+    }
     for c in children {
         if c.is_special() && !is_visible(&c, show_free, show_unknown) {
             return true
@@ -609,13 +612,26 @@ fn has_hidden_special(children: [Node], show_free: bool, show_unknown: bool): bo
     false
 }
 
-priv fn aspect_ratio(sz: f64, area_per_byte: f64, thickness: f64): f64 {
-    let len = sz * area_per_byte / thickness
-    if len > thickness {
-        len / thickness
-    } else {
-        thickness / len
+/// Find the count of leading non-zero-sized children in a size-descending slice.
+priv fn nonzero_count(children: [Node]): usize {
+    let len = children.len()
+    if len == 0 {
+        return 0
     }
+    if children[len - 1].size > 0 {
+        return len
+    }
+    let mut lo: usize = 0
+    let mut hi: usize = len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if children[mid].size > 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
 }
 
 /// Squarify `children` (sorted by size, descending) into `rc`. Calls `f`
@@ -623,10 +639,7 @@ priv fn aspect_ratio(sz: f64, area_per_byte: f64, thickness: f64): f64 {
 /// edge values so pixel rounding never overlaps.
 fn squarify<F: FnMut(usize, Rect)>(children: [Node], total: u64, rc_in: Rect, f_in: F) {
     let mut f = f_in
-    let mut n: usize = 0
-    while n < children.len() && children[n].size > 0 {
-        n += 1
-    }
+    let n = nonzero_count(children)
     if n == 0 || total == 0 {
         return
     }
@@ -643,18 +656,19 @@ fn squarify<F: FnMut(usize, Rect)>(children: [Node], total: u64, rc_in: Rect, f_
         let horizontal = w >= h
         let side = if horizontal { h } else { w }
         let area_per_byte = w * h / remaining
+        let inv_k = (side * side) / area_per_byte
 
-        let max_size = children[start].size as f64
+        let max_k = (children[start].size as f64) * inv_k
         let mut end = start
         let mut row_sum: f64 = 0.0
         let mut worst: f64 = f64.INFINITY
         while end < n {
             let s = children[end].size as f64
             let new_sum = row_sum + s
-            let thickness = new_sum * area_per_byte / side
-            let r_max = aspect_ratio(max_size, area_per_byte, thickness)
-            let r_cur = aspect_ratio(s, area_per_byte, thickness)
-            let new_worst = r_max.max(r_cur)
+            let sum_sq = new_sum * new_sum
+            let r_max = max_k / sum_sq
+            let r_min = sum_sq / (s * inv_k)
+            let new_worst = if r_max > r_min { r_max } else { r_min }
             if end > start && new_worst > worst {
                 break
             }
@@ -667,9 +681,10 @@ fn squarify<F: FnMut(usize, Rect)>(children: [Node], total: u64, rc_in: Rect, f_
         let frac = row_sum / remaining
         if horizontal {
             let split = if last_row { rc.x1 } else { rc.x0 + w * frac }
+            let scale = h / row_sum
             let mut y = rc.y0
             for i in start..end {
-                let y_next = if i + 1 == end { rc.y1 } else { y + h * ((children[i].size as f64) / row_sum) }
+                let y_next = if i + 1 == end { rc.y1 } else { y + (children[i].size as f64) * scale }
                 f(
                     i,
                     Rect {
@@ -684,9 +699,10 @@ fn squarify<F: FnMut(usize, Rect)>(children: [Node], total: u64, rc_in: Rect, f_
             rc.x0 = split
         } else {
             let split = if last_row { rc.y1 } else { rc.y0 + h * frac }
+            let scale = w / row_sum
             let mut x = rc.x0
             for i in start..end {
-                let x_next = if i + 1 == end { rc.x1 } else { x + w * ((children[i].size as f64) / row_sum) }
+                let x_next = if i + 1 == end { rc.x1 } else { x + (children[i].size as f64) * scale }
                 f(
                     i,
                     Rect {
@@ -731,18 +747,19 @@ priv fn squarify_sizes<F: FnMut(usize, Rect)>(
         let horizontal = w >= h
         let side = if horizontal { h } else { w }
         let area_per_byte = w * h / remaining
+        let inv_k = (side * side) / area_per_byte
 
-        let max_size = sizes[start] as f64
+        let max_k = (sizes[start] as f64) * inv_k
         let mut end = start
         let mut row_sum: f64 = 0.0
         let mut worst: f64 = f64.INFINITY
         while end < n {
             let s = sizes[end] as f64
             let new_sum = row_sum + s
-            let thickness = new_sum * area_per_byte / side
-            let r_max = aspect_ratio(max_size, area_per_byte, thickness)
-            let r_cur = aspect_ratio(s, area_per_byte, thickness)
-            let new_worst = r_max.max(r_cur)
+            let sum_sq = new_sum * new_sum
+            let r_max = max_k / sum_sq
+            let r_min = sum_sq / (s * inv_k)
+            let new_worst = if r_max > r_min { r_max } else { r_min }
             if end > start && new_worst > worst {
                 break
             }
@@ -755,9 +772,10 @@ priv fn squarify_sizes<F: FnMut(usize, Rect)>(
         let frac = row_sum / remaining
         if horizontal {
             let split = if last_row { rc.x1 } else { rc.x0 + w * frac }
+            let scale = h / row_sum
             let mut y = rc.y0
             for i in start..end {
-                let y_next = if i + 1 == end { rc.y1 } else { y + h * ((sizes[i] as f64) / row_sum) }
+                let y_next = if i + 1 == end { rc.y1 } else { y + (sizes[i] as f64) * scale }
                 f(
                     indices[i],
                     Rect {
@@ -772,9 +790,10 @@ priv fn squarify_sizes<F: FnMut(usize, Rect)>(
             rc.x0 = split
         } else {
             let split = if last_row { rc.y1 } else { rc.y0 + h * frac }
+            let scale = w / row_sum
             let mut x = rc.x0
             for i in start..end {
-                let x_next = if i + 1 == end { rc.x1 } else { x + w * ((sizes[i] as f64) / row_sum) }
+                let x_next = if i + 1 == end { rc.x1 } else { x + (sizes[i] as f64) * scale }
                 f(
                     indices[i],
                     Rect {
@@ -907,6 +926,7 @@ priv fn shade_leaf_into(
     if leaf.x0 >= leaf.x1 || y_lo >= y_hi {
         return
     }
+    assert(leaf.x1 <= canvas.width)
     if !cushion {
         let r = leaf.r.clamp(0.0, 255.0) as u8
         let g = leaf.g.clamp(0.0, 255.0) as u8
@@ -919,6 +939,9 @@ priv fn shade_leaf_into(
     let ia = AMBIENT
     let is_factor = 1.0 - ia
     let contrast = BRIGHTNESS / PALETTE_BRIGHTNESS
+    let c_r = leaf.r * contrast
+    let c_g = leaf.g * contrast
+    let c_b = leaf.b * contrast
     let s0 = leaf.s0
     let s1 = leaf.s1
     let s2 = leaf.s2
@@ -926,28 +949,79 @@ priv fn shade_leaf_into(
     let lx = light.lx
     let ly = light.ly
     let lz = light.lz
+    // The start of a row needs `f64`; the few hundred pixels after it do not.
+    // The brightness of a run of pixels is computed first, in a loop without
+    // branches or running sums, which the compiler turns into SIMD code.
+    let nx_start = (-(2.0 * s0 * ((leaf.x0 as f64) + 0.5) + s2)) as f32
+    let nx_step = (-2.0 * s0) as f32
+    let ny_step = -2.0 * s1
+    let ny_start = -(2.0 * s1 * ((y_lo as f64) + 0.5) + s3)
+    let light_x = lx as f32
+    let diffuse = is_factor as f32
+    let ambient = ia as f32
+    // The brightness is at most 1, so only a color above 255 can overflow.
+    let overflows = c_r > 255.0 || c_g > 255.0 || c_b > 255.0
+    let (f_r, f_g, f_b) = (c_r as f32, c_g as f32, c_b as f32)
+    let mut shades: [f32; 64] = [0.0; 64]
     for iy in y_lo..y_hi {
-        let ny = -(2.0 * s1 * ((iy as f64) + 0.5) + s3)
-        let ny_sq = ny * ny + 1.0
-        let ny_ly_lz = ny * ly + lz
+        let ny = ny_start + ny_step * ((iy - y_lo) as f64)
+        let ny_sq = (ny * ny + 1.0) as f32
+        let ny_ly_lz = (ny * ly + lz) as f32
         let row = canvas.row(iy)
-        for ix in leaf.x0..leaf.x1 {
-            let nx = -(2.0 * s0 * ((ix as f64) + 0.5) + s2)
-            let mut cosa = (nx * lx + ny_ly_lz) / (nx * nx + ny_sq).sqrt()
-            if cosa > 1.0 {
-                cosa = 1.0
+        let mut x = leaf.x0
+        while x < leaf.x1 {
+            let run = (leaf.x1 - x).min(shades.len())
+            let base = (x - leaf.x0) as i32
+            for i in 0..run {
+                let nx = nx_start + nx_step * ((base + (i as i32)) as f32)
+                let cosa = (nx * light_x + ny_ly_lz) / (nx * nx + ny_sq).sqrt()
+                shades[i] = ambient + (diffuse * cosa).max(0.0).min(diffuse)
             }
-            let mut pixel = is_factor * cosa
-            if pixel < 0.0 {
-                pixel = 0.0
+            if overflows {
+                for i in 0..run {
+                    let shade = shades[i] as f64
+                    let mut r = c_r * shade
+                    let mut g = c_g * shade
+                    let mut b = c_b * shade
+                    if r > 255.0 || g > 255.0 || b > 255.0 {
+                        normalize(&mut r, &mut g, &mut b)
+                    }
+                    unsafe { row.set_unchecked(x + i, r as u8, g as u8, b as u8) }
+                }
+            } else {
+                for i in 0..run {
+                    let shade = shades[i]
+                    unsafe { row.set_unchecked(x + i, (f_r * shade) as u8, (f_g * shade) as u8, (f_b * shade) as u8) }
+                }
             }
-            pixel += ia
-            pixel *= contrast
-            let mut r = leaf.r * pixel
-            let mut g = leaf.g * pixel
-            let mut b = leaf.b * pixel
-            normalize(&mut r, &mut g, &mut b)
-            row.set(ix, r as u8, g as u8, b as u8)
+            x += run
+        }
+    }
+}
+
+priv struct BrightPalette : Copy, Clone {
+    entries: [[f64; 3]; 18],
+    other: [f64; 3],
+}
+
+BrightPalette {
+    priv fn new(palette: Palette): BrightPalette {
+        let mut entries: [[f64; 3]; 18] = [[0.0; 3]; 18]
+        for i in 0..(18 as usize) {
+            entries[i] = bright_color(ext_color_with(palette, i as u16))
+        }
+        BrightPalette {
+            entries: entries,
+            other: bright_color(OTHER),
+        }
+    }
+
+    priv fn get(&self, ext: u16): [f64; 3] {
+        let ix = ext as usize
+        if ix < 18 {
+            self.entries[ix]
+        } else {
+            self.other
         }
     }
 }
@@ -963,6 +1037,8 @@ priv fn collect_leaves(
     w_px: usize,
     h_px: usize,
     opts: &RenderOptions,
+    bright_pal: &BrightPalette,
+    has_highlight: bool,
     change: Option<&ScanDiff>,
     out: &mut List<Leaf>,
 ) {
@@ -978,10 +1054,16 @@ priv fn collect_leaves(
     let children = tree.children(node)
     let subdivide = node.is_dir() && size > 0 && !children.is_empty() && rc.w() >= min_cell && rc.h() >= min_cell
     if !subdivide {
-        let ext = tree.dominant_ext(node)
-        let mut color = shade_node(tree, node, node.ext, opts, change)
-        if is_dimmed(tree, ext, owner, opts) {
-            color = dim_color(color)
+        let mut color = if opts.color_mode == ColorMode.Extension && !node.is_special() {
+            bright_pal.get(node.ext)
+        } else {
+            shade_node(tree, node, node.ext, opts, change)
+        }
+        if has_highlight {
+            let ext = tree.dominant_ext(node)
+            if is_dimmed(tree, ext, owner, opts) {
+                color = dim_color(color)
+            }
         }
         let leaf_rc = if opts.borders && rc.w() > 2.0 && rc.h() > 2.0 {
             Rect {
@@ -1032,6 +1114,8 @@ priv fn collect_leaves(
                 w_px,
                 h_px,
                 opts,
+                bright_pal,
+                has_highlight,
                 change,
                 out,
             )
@@ -1106,24 +1190,49 @@ priv fn render_picture(
         x1: w as f64,
         y1: h as f64,
     }
-    let mut leaves = List<Leaf>.new()
+    let mut leaves = List<Leaf>.with_capacity(1024)
     let start_h = HEIGHT * (opts.cushion_strength.clamp(0.0, 2.0) as f64)
-    collect_leaves(tree, root, opts.root_owner, rc, Surface.zero(), start_h, true, w, h, opts, change, &mut leaves)
+    let bright_pal = BrightPalette.new(opts.palette)
+    let has_highlight = opts.highlight_owner.is_some() || opts.highlight_category.is_some() || opts.highlight.is_some()
+    collect_leaves(
+        tree,
+        root,
+        opts.root_owner,
+        rc,
+        Surface.zero(),
+        start_h,
+        true,
+        w,
+        h,
+        opts,
+        &bright_pal,
+        has_highlight,
+        change,
+        &mut leaves,
+    )
 
-    let mut picture = plain_picture(w, h, background)
-    let canvas = Canvas.new(&mut picture, w, h)
     let cushion = opts.cushion
     if !parallel || total_pixels <= 4096 || leaves.len() < 16 {
+        let mut picture = plain_picture(w, h, background)
+        let canvas = Canvas.new(&mut picture, w, h)
         for leaf in leaves.iter() {
             shade_leaf_into(&canvas, leaf.y0, leaf.y1, &leaf, &light, cushion)
         }
         return picture
     }
 
+    let mut picture = plain_picture(w, h, background)
+    let canvas = Canvas.new(&mut picture, w, h)
     let strip_h = strip_height(h)
-    let mut parts = List<TreemapStrip>.new()
-    for (from, to) in strips(h).into_iter() {
-        parts.push(TreemapStrip { y_start: from, y_end: to, leaf_indices: List<usize>.new() })
+    let strip_ranges = strips(h)
+    let est_per_strip = leaves.len() / strip_ranges.len().max(1) + 16
+    let mut parts = List<TreemapStrip>.with_capacity(strip_ranges.len())
+    for (from, to) in strip_ranges.into_iter() {
+        parts.push(TreemapStrip {
+            y_start: from,
+            y_end: to,
+            leaf_indices: List<usize>.with_capacity(est_per_strip),
+        })
     }
     for (idx, leaf) in leaves.iter().enumerate() {
         for s in leaf.y0 / strip_h..(leaf.y1 - 1) / strip_h + 1 {

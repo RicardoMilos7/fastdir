@@ -33,7 +33,8 @@
 ///   [dir]       varint    child count, then that many child records
 /// ```
 
-use std.rw.{BufReader, Read, Write}
+use std.encoding
+use std.rw.{Read, Write}
 
 use export.{ExportError, ExportOptions, ImportedScan}
 use filter.{Filter, FilterView}
@@ -172,7 +173,7 @@ priv fn export_binary_with_view<W: Write>(
     out.write_all(header.as_slice()).map_err(|e| ExportError.io(e))?
 
     let mut count: usize = 0
-    let mut scratch = List<u8>.with_capacity(64)
+    let mut scratch = List<u8>.with_capacity(65536)
     let mut stack = List<(Node, u16, usize)>.new()
     stack.push((root_node, tree.owner_at(root), 0))
     while let Option.Some((node, owner, depth)) = stack.pop() {
@@ -201,8 +202,13 @@ priv fn export_binary_with_view<W: Write>(
                 stack.push((*child, tree.child_owner(&node, i), depth + 1))
             }
         }
-        scratch.clear()
         encode_record(&mut scratch, tree, &node, owner, child_count)
+        if scratch.len() >= 65536 {
+            out.write_all(scratch.as_slice()).map_err(|e| ExportError.io(e))?
+            scratch.clear()
+        }
+    }
+    if !scratch.is_empty() {
         out.write_all(scratch.as_slice()).map_err(|e| ExportError.io(e))?
     }
     out.flush().map_err(|e| ExportError.io(e))?
@@ -241,24 +247,44 @@ priv fn encode_record(buf: &mut List<u8>, tree: &Tree, node: &Node, owner: u16, 
     }
 }
 
+priv const DECODER_BUF_CAP: usize = 65536
+
 priv struct Decoder<R: Read> {
-    inner: BufReader<R>,
+    source: R,
+    buf: List<u8>,
+    pos: usize,
+    eof: bool,
+    scratch: List<u8>,
 }
 
 Decoder<R> where R: Read {
     fn new(source: R): Decoder<R> {
         Decoder {
-            inner: BufReader.with_capacity(65536, source),
+            source: source,
+            buf: List<u8>.with_capacity(DECODER_BUF_CAP),
+            pos: 0,
+            eof: false,
+            scratch: List<u8>.with_capacity(256),
         }
     }
 
-    fn read_exact_vec(&mut self, count: usize): Result<List<u8>, ExportError> {
-        let mut buf = List<u8>.with_capacity(count)
-        let mut left = count
-        while left > 0 {
-            match self.inner.read(&mut buf, left) {
-                Result.Ok(0) => return Result.Err(ExportError.unexpected_eof("truncated binary scan document")),
-                Result.Ok(n) => { left -= n }
+    /// Refill `self.buf` so at least 1 more byte is available, or return `false` at EOF.
+    fn fill(&mut self): Result<bool, ExportError> {
+        if self.pos < self.buf.len() {
+            return Result.Ok(true)
+        }
+        self.buf.clear()
+        self.pos = 0
+        if self.eof {
+            return Result.Ok(false)
+        }
+        loop {
+            match self.source.read(&mut self.buf, DECODER_BUF_CAP) {
+                Result.Ok(0) => {
+                    self.eof = true
+                    return Result.Ok(false)
+                }
+                Result.Ok(_) => return Result.Ok(true),
                 Result.Err(e) => {
                     if e.kind() == io.IoErrorKind.Interrupted {
                         continue
@@ -267,41 +293,83 @@ Decoder<R> where R: Read {
                 }
             }
         }
-        Result.Ok(buf)
     }
 
     fn read_u8(&mut self): Result<u8, ExportError> {
-        let mut buf = List<u8>.with_capacity(1)
-        loop {
-            match self.inner.read(&mut buf, 1) {
-                Result.Ok(0) => return Result.Err(ExportError.unexpected_eof("truncated binary scan document")),
-                Result.Ok(_) => return Result.Ok(buf[0]),
-                Result.Err(e) => {
-                    if e.kind() == io.IoErrorKind.Interrupted {
-                        continue
-                    }
-                    return Result.Err(ExportError.io(e))
-                }
-            }
+        if self.pos < self.buf.len() {
+            let b = self.buf[self.pos]
+            self.pos += 1
+            return Result.Ok(b)
         }
+        if !self.fill()? {
+            return Result.Err(ExportError.unexpected_eof("truncated binary scan document"))
+        }
+        let b = self.buf[self.pos]
+        self.pos += 1
+        Result.Ok(b)
+    }
+
+    fn read_exact_into(&mut self, count: usize, out: &mut List<u8>): Result<(), ExportError> {
+        out.clear()
+        let mut left = count
+        while left > 0 {
+            let avail = self.buf.len() - self.pos
+            if avail == 0 {
+                if !self.fill()? {
+                    return Result.Err(ExportError.unexpected_eof("truncated binary scan document"))
+                }
+                continue
+            }
+            let take = if avail < left { avail } else { left }
+            out.extend_from_slice(self.buf.as_slice()[self.pos..self.pos + take])
+            self.pos += take
+            left -= take
+        }
+        Result.Ok(())
     }
 
     fn read_u16_le(&mut self): Result<u16, ExportError> {
-        let bs = self.read_exact_vec(2)?
-        Result.Ok((bs[0] as u16) | ((bs[1] as u16) << 8))
+        if self.pos + 2 <= self.buf.len() {
+            let b0 = self.buf[self.pos] as u16
+            let b1 = self.buf[self.pos + 1] as u16
+            self.pos += 2
+            return Result.Ok(b0 | (b1 << 8))
+        }
+        let b0 = self.read_u8()? as u16
+        let b1 = self.read_u8()? as u16
+        Result.Ok(b0 | (b1 << 8))
     }
 
     fn read_u32_le(&mut self): Result<u32, ExportError> {
-        let bs = self.read_exact_vec(4)?
-        Result.Ok(
-            (bs[0] as u32) | ((bs[1] as u32) << 8) | ((bs[2] as u32) << 16) | ((bs[3] as u32) << 24),
-        )
+        if self.pos + 4 <= self.buf.len() {
+            let p = self.pos
+            let v =
+                (self.buf[p] as u32) |
+                ((self.buf[p + 1] as u32) << 8) |
+                ((self.buf[p + 2] as u32) << 16) |
+                ((self.buf[p + 3] as u32) << 24)
+            self.pos = p + 4
+            return Result.Ok(v)
+        }
+        let b0 = self.read_u8()? as u32
+        let b1 = self.read_u8()? as u32
+        let b2 = self.read_u8()? as u32
+        let b3 = self.read_u8()? as u32
+        Result.Ok(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
     }
 
     fn read_varint(&mut self): Result<u64, ExportError> {
         let mut value: u64 = 0
         let mask7: u8 = 127
         let cont: u8 = 128
+        let buf_len = self.buf.len()
+        if self.pos < buf_len {
+            let b0 = self.buf[self.pos]
+            if (b0 & cont) == 0 {
+                self.pos += 1
+                return Result.Ok(b0 as u64)
+            }
+        }
         for index in 0..10 {
             let byte = self.read_u8()?
             if index == 9 && byte > 1 {
@@ -316,32 +384,91 @@ Decoder<R> where R: Read {
         Result.Err(ExportError.invalid("varint too long"))
     }
 
-    fn read_string(&mut self, max_len: usize): Result<String, ExportError> {
+    /// Decode a length-prefixed UTF-8 string into `out` (reusing its capacity).
+    fn read_str_into(&mut self, max_len: usize, out: &mut String): Result<(), ExportError> {
+        out.clear()
         let len_u64 = self.read_varint()?
         if len_u64 > (max_len as u64) {
             return Result.Err(ExportError.invalid("string too long"))
         }
         let len = len_u64 as usize
-        let bs = self.read_exact_vec(len)?
-        match String.from_utf8(bs) {
-            Result.Ok(s) => Result.Ok(s),
+        if len == 0 {
+            return Result.Ok(())
+        }
+        if self.pos + len <= self.buf.len() {
+            let start = self.pos
+            let end = start + len
+            self.pos = end
+            let bytes = self.buf.as_slice()[start..end]
+            let mut ascii = true
+            for b in bytes {
+                if b >= 128 {
+                    ascii = false
+                    break
+                }
+            }
+            if ascii {
+                for b in bytes {
+                    out.push(b as char)
+                }
+                return Result.Ok(())
+            }
+            match encoding.from_utf8(bytes) {
+                Result.Ok(s) => {
+                    out.push_str(s.as_str())
+                    return Result.Ok(())
+                }
+                Result.Err(_) => return Result.Err(ExportError.invalid("string is not valid UTF-8")),
+            }
+        }
+        let mut scratch = mem.take(&mut self.scratch)
+        let res = self.read_exact_into(len, &mut scratch)
+        if let Result.Err(e) = res {
+            self.scratch = scratch
+            return Result.Err(e)
+        }
+        let bytes = scratch.as_slice()
+        let mut ascii = true
+        for b in bytes {
+            if b >= 128 {
+                ascii = false
+                break
+            }
+        }
+        if ascii {
+            for b in bytes {
+                out.push(b as char)
+            }
+            self.scratch = scratch
+            return Result.Ok(())
+        }
+        let decoded = encoding.from_utf8(bytes)
+        self.scratch = scratch
+        match decoded {
+            Result.Ok(s) => {
+                out.push_str(s.as_str())
+                Result.Ok(())
+            }
             Result.Err(_) => Result.Err(ExportError.invalid("string is not valid UTF-8")),
         }
     }
 
+    fn read_string(&mut self, max_len: usize): Result<String, ExportError> {
+        let mut s = String.new()
+        self.read_str_into(max_len, &mut s)?
+        Result.Ok(s)
+    }
+
     fn at_end(&mut self): Result<bool, ExportError> {
-        let mut buf = List<u8>.with_capacity(1)
-        match self.inner.read(&mut buf, 1) {
-            Result.Ok(0) => Result.Ok(true),
-            Result.Ok(_) => Result.Ok(false),
-            Result.Err(e) => Result.Err(ExportError.io(e)),
+        if self.pos < self.buf.len() {
+            return Result.Ok(false)
         }
+        Result.Ok(!self.fill()?)
     }
 }
 
-priv struct Record {
+priv struct RecordMeta : Copy, Clone {
     kind: NodeKind,
-    name: String,
     size: u64,
     disk_size: u64,
     modified: i64,
@@ -360,21 +487,26 @@ priv struct Frame {
 }
 
 Frame {
-    fn new(record: &Record): Frame {
-        let mut builder = DirBuilder.new(record.modified)
+    fn new(record: &RecordMeta, name: str): Frame {
+        let mut builder = DirBuilder.with_capacity(record.modified, record.child_count as usize)
         if record.is_error {
             builder.set_error()
         }
         Frame {
             builder: builder,
-            name: record.name.clone(),
+            name: name.to_string(),
             owner: record.owner,
             remaining: record.child_count,
         }
     }
 }
 
-priv fn read_record<R: Read>(input: &mut Decoder<R>, owner_map: [u16], version: u16): Result<Record, ExportError> {
+priv fn read_record<R: Read>(
+    input: &mut Decoder<R>,
+    owner_map: [u16],
+    version: u16,
+    name_buf: &mut String,
+): Result<RecordMeta, ExportError> {
     let flags = input.read_u8()?
     let (kind, error_bit, hard_link_bit, owner_bit) = if version == 1 {
         let k = match flags & V1_KIND_MASK {
@@ -399,8 +531,8 @@ priv fn read_record<R: Read>(input: &mut Decoder<R>, owner_map: [u16], version: 
     let hard_link = (flags & hard_link_bit) != 0
     let cloud = version >= 2 && (flags & FLAG_CLOUD) != 0
     let has_owner = (flags & owner_bit) != 0
-    let name = input.read_string(MAX_NAME_LEN)?
-    if name.is_empty() {
+    input.read_str_into(MAX_NAME_LEN, name_buf)?
+    if name_buf.is_empty() {
         return Result.Err(ExportError.invalid("node without a name"))
     }
     let size = input.read_varint()?
@@ -430,9 +562,8 @@ priv fn read_record<R: Read>(input: &mut Decoder<R>, owner_map: [u16], version: 
     } else {
         0
     }
-    Result.Ok(Record {
+    Result.Ok(RecordMeta {
         kind: kind,
-        name: name,
         size: size,
         disk_size: disk_size,
         modified: modified,
@@ -447,7 +578,8 @@ priv fn read_record<R: Read>(input: &mut Decoder<R>, owner_map: [u16], version: 
 /// Read a binary scan document written by `export_binary` (version 1 or 2).
 fn import_binary<R: Read>(source: R): Result<ImportedScan, ExportError> {
     let mut input = Decoder.new(source)
-    let magic = input.read_exact_vec(MAGIC.len())?
+    let mut magic = List<u8>.with_capacity(MAGIC.len())
+    input.read_exact_into(MAGIC.len(), &mut magic)?
     for i in 0..MAGIC.len() {
         if magic[i] != MAGIC[i] {
             return Result.Err(ExportError.invalid("not a FastDir binary scan"))
@@ -470,18 +602,19 @@ fn import_binary<R: Read>(source: R): Result<ImportedScan, ExportError> {
     }
     let mut owners = OwnerTable.new()
     let mut owner_map = List<u16>.with_capacity(owner_count as usize)
+    let mut name_buf = String.with_capacity(128)
     for _ in 0..(owner_count as usize) {
-        let oname = input.read_string(MAX_OWNER_BYTES)?
-        owner_map.push(owners.intern(oname.as_str()))
+        input.read_str_into(MAX_OWNER_BYTES, &mut name_buf)?
+        owner_map.push(owners.intern(name_buf.as_str()))
     }
 
-    let first = read_record(&mut input, owner_map.as_slice(), version)?
+    let first = read_record(&mut input, owner_map.as_slice(), version, &mut name_buf)?
     if first.kind != NodeKind.Dir {
         return Result.Err(ExportError.invalid("binary scan root must be a folder"))
     }
     let mut arena = Arena.new()
     let mut frames = List<Frame>.new()
-    frames.push(Frame.new(&first))
+    frames.push(Frame.new(&first, name_buf.as_str()))
     let mut root_done: Option<(Node, String, u16)> = Option.None
 
     while !frames.is_empty() {
@@ -498,18 +631,19 @@ fn import_binary<R: Read>(source: R): Result<ImportedScan, ExportError> {
             }
             continue
         }
-        let record = read_record(&mut input, owner_map.as_slice(), version)?
+        let record = read_record(&mut input, owner_map.as_slice(), version, &mut name_buf)?
         if record.kind == NodeKind.Dir {
-            frames.push(Frame.new(&record))
+            frames.push(Frame.new(&record, name_buf.as_str()))
         } else {
             let p_idx = frames.len() - 1
+            let name = name_buf.as_str()
             match record.kind {
                 NodeKind.File => {
                     if record.hard_link {
-                        frames[p_idx].builder.add_hard_link_owned(record.name.as_str(), record.modified, record.owner)
+                        frames[p_idx].builder.add_hard_link_owned(name, record.modified, record.owner)
                     } else if record.cloud {
                         frames[p_idx].builder.add_cloud_file_owned(
-                            record.name.as_str(),
+                            name,
                             record.size,
                             record.disk_size,
                             record.modified,
@@ -517,7 +651,7 @@ fn import_binary<R: Read>(source: R): Result<ImportedScan, ExportError> {
                         )
                     } else {
                         frames[p_idx].builder.add_file_owned(
-                            record.name.as_str(),
+                            name,
                             record.size,
                             record.disk_size,
                             record.modified,
@@ -528,7 +662,7 @@ fn import_binary<R: Read>(source: R): Result<ImportedScan, ExportError> {
                 k => {
                     frames[p_idx].builder.add_special(
                         k,
-                        record.name.as_str(),
+                        name,
                         record.size,
                         record.disk_size,
                         record.modified,

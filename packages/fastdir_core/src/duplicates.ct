@@ -269,21 +269,29 @@ priv fn resolve_threads(requested: Option<usize>): usize {
     }
 }
 
-/// Hash a batch of candidates on OS threads using a dynamic thread pool.
+/// Hash a batch of candidates on OS threads using a work-stealing pool with
+/// one reusable I/O buffer per worker thread (zero per-file buffer allocations).
 priv fn hash_batch(
     items: &List<Candidate>,
     threads: Option<usize>,
     progress: &Shared<DuplicateProgress>,
     errors: &Shared<atomic.AtomicU64>,
     full: bool,
-): List<(u64, String, Candidate)> {
-    let workers = resolve_threads(threads)
-    let mut out = List<(u64, String, Candidate)>.new()
-    if workers == 1 || items.len() < 2 {
-        for cand in items.iter() {
-            let outcome = if full { full_hash(&cand, progress.get()) } else { sample_hash(&cand, progress.get()) }
+): List<(usize, String)> {
+    let n = items.len()
+    let workers = resolve_threads(threads).min(n)
+    let buf_cap = if full { READ_CHUNK } else { SAMPLE_BYTES as usize }
+    if workers <= 1 || n < 2 {
+        let mut buf = List<u8>.with_capacity(buf_cap)
+        let mut out = List<(usize, String)>.new()
+        for (i, cand) in items.iter().enumerate() {
+            let outcome = if full {
+                full_hash(cand, progress.get(), &mut buf)
+            } else {
+                sample_hash(cand, progress.get(), &mut buf)
+            }
             match outcome {
-                HashOutcome.Done(hex) => out.push((cand.size, hex, cand.clone())),
+                HashOutcome.Done(hex) => out.push((i, hex)),
                 HashOutcome.Cancelled => {}
                 HashOutcome.Error => {
                     let _ = errors.get().fetch_add(1)
@@ -292,32 +300,81 @@ priv fn hash_batch(
         }
         return out
     }
-    let pool = thread.pool(workers)
-    let prog = progress.clone()
-    let errs = errors.clone()
-    let outcomes = pool.map(items, |cand: &Candidate|: HashOutcome {
-        let outcome = if full { full_hash(cand, prog.get()) } else { sample_hash(cand, prog.get()) }
-        if let HashOutcome.Error = outcome {
-            let _ = errs.get().fetch_add(1)
+    let next = atomic.AtomicUsize.new(0)
+    let results = Mutex.new(List<(usize, String)>.with_capacity(n))
+    let items_slice = items.as_slice()
+    let prog_ref = progress.get()
+    let errs_ref = errors.get()
+    thread.scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let mut buf = List<u8>.with_capacity(buf_cap)
+                let mut mine = List<(usize, String)>.new()
+                let mut local_errs: u64 = 0
+                loop {
+                    let i = next.fetch_add(1)
+                    if i >= n {
+                        break
+                    }
+                    let cand = &items_slice[i]
+                    let outcome = if full {
+                        full_hash(cand, prog_ref, &mut buf)
+                    } else {
+                        sample_hash(cand, prog_ref, &mut buf)
+                    }
+                    match outcome {
+                        HashOutcome.Done(hex) => mine.push((i, hex)),
+                        HashOutcome.Cancelled => {}
+                        HashOutcome.Error => { local_errs += 1 }
+                    }
+                }
+                if local_errs > 0 {
+                    let _ = errs_ref.fetch_add(local_errs)
+                }
+                if !mine.is_empty() {
+                    let mut slot = Option.Some(mine)
+                    results.lock(|out: &mut List<(usize, String)>| {
+                        if let Option.Some(m) = mem.take(&mut slot) {
+                            out.append(m)
+                        }
+                    })
+                }
+            })
         }
-        outcome
     })
-    for (i, outcome) in outcomes.into_iter().enumerate() {
-        if let HashOutcome.Done(hex) = outcome {
-            let cand = items[i].clone()
-            out.push((cand.size, hex, cand))
-        }
-    }
-    out
+    results.into_inner()
 }
 
-/// Keep only candidates belonging to groups of 2 or more with the same `(size, hash)`.
-priv fn filter_hash_groups(hashed: List<(u64, String, Candidate)>): Map<String, List<Candidate>> {
-    let mut by_key = Map<String, List<Candidate>>.new()
-    for (size, hex, cand) in hashed.into_iter() {
+priv fn cmp_ascii_icase(a: str, b: str): Ordering {
+    if !a.is_ascii() || !b.is_ascii() {
+        return a.to_lowercase().cmp(&b.to_lowercase())
+    }
+    let ab = a.as_bytes()
+    let bb = b.as_bytes()
+    let min_l = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let mut i: usize = 0
+    while i < min_l {
+        let ca = if ab[i] >= 65 && ab[i] <= 90 { ab[i] + 32 } else { ab[i] }
+        let cb = if bb[i] >= 65 && bb[i] <= 90 { bb[i] + 32 } else { bb[i] }
+        if ca != cb {
+            return if ca < cb { Ordering.Less } else { Ordering.Greater }
+        }
+        i += 1
+    }
+    ab.len().cmp(&bb.len())
+}
+
+/// Group hashed candidates by `(size, hash)`.
+priv fn group_by_size_and_hash(
+    items: &List<Candidate>,
+    hashed: List<(usize, String)>,
+): Map<String, List<usize>> {
+    let mut by_key = Map<String, List<usize>>.new()
+    for (idx, hex) in hashed.into_iter() {
+        let size = items[idx].size
         let key = "{size}:{hex}"
-        let group = by_key.get_or_insert(key, List<Candidate>.new())
-        group.push(cand)
+        let group = by_key.get_or_insert(key, List<usize>.new())
+        group.push(idx)
     }
     by_key
 }
@@ -362,57 +419,86 @@ fn find_candidates(
         return report
     }
 
-    let by_sample = filter_hash_groups(sampled)
+    let by_sample = group_by_size_and_hash(&same_size, sampled)
+    let mut groups = List<DuplicateGroup>.new()
     let mut still_matching = List<Candidate>.new()
-    for (_, group) in by_sample.into_iter() {
-        if group.len() >= 2 {
-            still_matching.append(group)
+    for (key, idxs) in by_sample.into_iter() {
+        if idxs.len() < 2 {
+            continue
+        }
+        let size = same_size[idxs[0]].size
+        if size <= SAMPLE_BYTES {
+            // Stage 2 already hashed the entire file (`0..size`), so no Stage 3 re-read is needed.
+            let mut files = List<Candidate>.with_capacity(idxs.len())
+            for idx in idxs.into_iter() {
+                files.push(same_size[idx].clone())
+            }
+            files.sort_unstable_by(|a: &Candidate, b: &Candidate|: Ordering {
+                cmp_ascii_icase(a.path_str.as_str(), b.path_str.as_str())
+            })
+            let colon = key.find(':').unwrap()
+            let hash_hex = key[colon + 1..key.len()].to_string()
+            let mut dup_files = List<DuplicateFile>.with_capacity(files.len())
+            for cand in files.into_iter() {
+                dup_files.push(DuplicateFile {
+                    path: path.Path.new(cand.path_str),
+                    modified: cand.modified,
+                })
+            }
+            groups.push(DuplicateGroup {
+                size: size,
+                hash: hash_hex,
+                files: dup_files,
+            })
+        } else {
+            for idx in idxs.into_iter() {
+                still_matching.push(same_size[idx].clone())
+            }
         }
     }
-    if still_matching.len() < 2 {
-        report.bytes_hashed = progress.get().bytes()
-        report.hash_errors = errors.get().load()
-        report.elapsed = start.elapsed()
-        return report
-    }
 
-    // Stage 3: the whole file.
-    let full = hash_batch(&still_matching, options.threads, &progress, &errors, true)
+    // Stage 3: the whole file (only for files larger than SAMPLE_BYTES).
+    if still_matching.len() >= 2 {
+        let full = hash_batch(&still_matching, options.threads, &progress, &errors, true)
+        if progress.get().cancelled() {
+            report.bytes_hashed = progress.get().bytes()
+            report.hash_errors = errors.get().load()
+            report.cancelled = true
+            report.elapsed = start.elapsed()
+            return report
+        }
+        let by_content = group_by_size_and_hash(&still_matching, full)
+        for (key, idxs) in by_content.into_iter() {
+            if idxs.len() < 2 {
+                continue
+            }
+            let mut files = List<Candidate>.with_capacity(idxs.len())
+            for idx in idxs.into_iter() {
+                files.push(still_matching[idx].clone())
+            }
+            files.sort_unstable_by(|a: &Candidate, b: &Candidate|: Ordering {
+                cmp_ascii_icase(a.path_str.as_str(), b.path_str.as_str())
+            })
+            let colon = key.find(':').unwrap()
+            let size = files[0].size
+            let hash_hex = key[colon + 1..key.len()].to_string()
+            let mut dup_files = List<DuplicateFile>.with_capacity(files.len())
+            for cand in files.into_iter() {
+                dup_files.push(DuplicateFile {
+                    path: path.Path.new(cand.path_str),
+                    modified: cand.modified,
+                })
+            }
+            groups.push(DuplicateGroup {
+                size: size,
+                hash: hash_hex,
+                files: dup_files,
+            })
+        }
+    }
 
     report.bytes_hashed = progress.get().bytes()
     report.hash_errors = errors.get().load()
-    if progress.get().cancelled() {
-        report.cancelled = true
-        report.elapsed = start.elapsed()
-        return report
-    }
-
-    let by_content = filter_hash_groups(full)
-    let mut groups = List<DuplicateGroup>.new()
-    for (key, files_in) in by_content.into_iter() {
-        if files_in.len() < 2 {
-            continue
-        }
-        let mut files = files_in
-        files.sort_unstable_by(|a: &Candidate, b: &Candidate|: Ordering {
-            a.path_str.to_lowercase().cmp(&b.path_str.to_lowercase())
-        })
-        let colon = key.find(':').unwrap()
-        let size = files[0].size
-        let hash_hex = key[colon + 1..key.len()].to_string()
-        let mut dup_files = List<DuplicateFile>.with_capacity(files.len())
-        for cand in files.into_iter() {
-            dup_files.push(DuplicateFile {
-                path: path.Path.new(cand.path_str),
-                modified: cand.modified,
-            })
-        }
-        groups.push(DuplicateGroup {
-            size: size,
-            hash: hash_hex,
-            files: dup_files,
-        })
-    }
 
     groups.sort_unstable_by(|a: &DuplicateGroup, b: &DuplicateGroup|: Ordering {
         let word = b.wasted().cmp(&a.wasted())
@@ -445,6 +531,26 @@ fn find_candidates(
     report
 }
 
+priv fn join_dup_path(parent: str, name: str): String {
+    if target.os == target.Os.Windows {
+        if parent.is_empty() {
+            name.to_string()
+        } else if parent.ends_with("\\") || parent.ends_with("/") {
+            "{parent}{name}"
+        } else {
+            "{parent}\\{name}"
+        }
+    } else {
+        if parent.is_empty() {
+            name.to_string()
+        } else if parent.ends_with("/") {
+            "{parent}{name}"
+        } else {
+            "{parent}/{name}"
+        }
+    }
+}
+
 priv fn collect_candidates(
     tree: &Tree,
     root: [u32],
@@ -455,25 +561,27 @@ priv fn collect_candidates(
     let Option.Some(root_node) = tree.get(root) else {
         return out
     }
-    let mut stack = List<(NodePath, Node)>.new()
-    let mut start = List<u32>.with_capacity(root.len())
-    start.extend_from_slice(root)
-    stack.push((start, *root_node))
-    while let Option.Some((cur_path, dir)) = stack.pop() {
-        for (index, child) in tree.children(&dir).iter().enumerate() {
-            let mut child_path = cur_path.clone()
-            child_path.push(index as u32)
+    let Option.Some(start_fs) = tree.fs_path(root) else {
+        return out
+    }
+    let filter_exts = !extensions.is_empty()
+    let min_size = options.min_size
+    let mut stack = List<(String, Node)>.new()
+    stack.push((start_fs.as_str().to_string(), *root_node))
+    while let Option.Some((cur_dir, dir)) = stack.pop() {
+        let cur_str = cur_dir.as_str()
+        for child in tree.children(&dir) {
             if child.is_dir() {
-                stack.push((child_path, child))
+                stack.push((join_dup_path(cur_str, tree.name(&child)), child))
                 continue
             }
             if child.is_special() || child.hard_link() || child.cloud() {
                 continue
             }
-            if child.size == 0 || child.size < options.min_size {
+            if child.size == 0 || child.size < min_size {
                 continue
             }
-            if !extensions.is_empty() {
+            if filter_exts {
                 let Option.Some(ext) = tree.ext_name(&child) else {
                     continue
                 }
@@ -482,13 +590,11 @@ priv fn collect_candidates(
                     continue
                 }
             }
-            if let Option.Some(fs_path) = tree.fs_path(child_path.as_slice()) {
-                out.push(Candidate {
-                    path_str: fs_path.as_str().to_string(),
-                    size: child.size,
-                    modified: child.modified(),
-                })
-            }
+            out.push(Candidate {
+                path_str: join_dup_path(cur_str, tree.name(&child)),
+                size: child.size,
+                modified: child.modified(),
+            })
         }
     }
     out
@@ -512,33 +618,33 @@ priv fn normalise_extensions(input: [String]): Set<String> {
     out
 }
 
-/// Hash the first and last `SAMPLE_BYTES` of a file.
-priv fn sample_hash(candidate: &Candidate, progress: &DuplicateProgress): HashOutcome {
+/// Hash the first and last `SAMPLE_BYTES` of a file, reusing `buffer`.
+priv fn sample_hash(candidate: &Candidate, progress: &DuplicateProgress, buffer: &mut List<u8>): HashOutcome {
     if progress.cancelled() {
         return HashOutcome.Cancelled
     }
     set_current(progress, candidate.path_str)
-    let Result.Ok(meta) = fs.metadata(candidate.path_str) else {
+    let Result.Ok(mut file) = fs.File.open(candidate.path_str) else {
         return HashOutcome.Error
     }
-    if meta.size != candidate.size {
+    let Result.Ok(actual_size) = file.seek(SeekFrom.End(0)) else {
+        return HashOutcome.Error
+    }
+    if actual_size != candidate.size {
         // The file changed since the scan; its scanned size no longer
         // describes it, so it cannot be compared with its old twins.
         return HashOutcome.Cancelled
     }
-    let Result.Ok(mut file) = fs.File.open(candidate.path_str) else {
-        return HashOutcome.Error
-    }
     let mut hasher = Blake3.new()
     let first_len = if candidate.size < SAMPLE_BYTES { candidate.size } else { SAMPLE_BYTES }
-    match hash_span(&mut file, 0, first_len, &mut hasher, progress) {
+    match hash_span(&mut file, 0, first_len, &mut hasher, progress, buffer) {
         Result.Ok(true) => {}
         Result.Ok(false) => return HashOutcome.Cancelled,
         Result.Err(_) => return HashOutcome.Error,
     }
     if candidate.size > SAMPLE_BYTES {
         let last = if candidate.size < SAMPLE_BYTES { candidate.size } else { SAMPLE_BYTES }
-        match hash_span(&mut file, candidate.size - last, last, &mut hasher, progress) {
+        match hash_span(&mut file, candidate.size - last, last, &mut hasher, progress, buffer) {
             Result.Ok(true) => {}
             Result.Ok(false) => return HashOutcome.Cancelled,
             Result.Err(_) => return HashOutcome.Error,
@@ -548,23 +654,23 @@ priv fn sample_hash(candidate: &Candidate, progress: &DuplicateProgress): HashOu
     HashOutcome.Done(hasher.finish().to_hex())
 }
 
-/// Hash the whole file.
-priv fn full_hash(candidate: &Candidate, progress: &DuplicateProgress): HashOutcome {
+/// Hash the whole file, reusing `buffer`.
+priv fn full_hash(candidate: &Candidate, progress: &DuplicateProgress, buffer: &mut List<u8>): HashOutcome {
     if progress.cancelled() {
         return HashOutcome.Cancelled
     }
     set_current(progress, candidate.path_str)
-    let Result.Ok(meta) = fs.metadata(candidate.path_str) else {
-        return HashOutcome.Error
-    }
-    if meta.size != candidate.size {
-        return HashOutcome.Cancelled
-    }
     let Result.Ok(mut file) = fs.File.open(candidate.path_str) else {
         return HashOutcome.Error
     }
+    let Result.Ok(actual_size) = file.seek(SeekFrom.End(0)) else {
+        return HashOutcome.Error
+    }
+    if actual_size != candidate.size {
+        return HashOutcome.Cancelled
+    }
     let mut hasher = Blake3.new()
-    match hash_span(&mut file, 0, candidate.size, &mut hasher, progress) {
+    match hash_span(&mut file, 0, candidate.size, &mut hasher, progress, buffer) {
         Result.Ok(true) => {}
         Result.Ok(false) => return HashOutcome.Cancelled,
         Result.Err(_) => return HashOutcome.Error,
@@ -581,35 +687,33 @@ priv fn hash_span(
     len: u64,
     hasher: &mut Blake3,
     progress: &DuplicateProgress,
+    buffer: &mut List<u8>,
 ): Result<bool, io.IoError> {
     if len == 0 {
         return Result.Ok(true)
     }
     let _ = file.seek(SeekFrom.Start(offset))?
-    let chunk_cap = if (len as usize) < READ_CHUNK {
-        if len == 0 {
-            1 as usize
-        } else {
-            len as usize
-        }
-    } else {
-        READ_CHUNK
-    }
-    let mut buffer = List<u8>.with_capacity(chunk_cap)
     let mut remaining = len
+    let mut hashed_here: u64 = 0
     while remaining > 0 {
         if progress.cancelled() {
+            if hashed_here > 0 {
+                let _ = progress.bytes_hashed.fetch_add(hashed_here)
+            }
             return Result.Ok(false)
         }
-        let want = if remaining < (chunk_cap as u64) { remaining as usize } else { chunk_cap }
+        let want = if remaining < (READ_CHUNK as u64) { remaining as usize } else { READ_CHUNK }
         buffer.clear()
-        let read = file.read(&mut buffer, want)?
+        let read = file.read(buffer, want)?
         if read == 0 {
             break
         }
         hasher.update(buffer.as_slice()[0..read])
         remaining -= read as u64
-        let _ = progress.bytes_hashed.fetch_add(read as u64)
+        hashed_here += read as u64
+    }
+    if hashed_here > 0 {
+        let _ = progress.bytes_hashed.fetch_add(hashed_here)
     }
     Result.Ok(true)
 }

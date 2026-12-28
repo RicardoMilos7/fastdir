@@ -1,8 +1,7 @@
 # Building from source
 
 FastDir is written in [Carrot](https://github.com/RicardoMilos7/carrot) with its
-UI toolkit Radish. It needs a Carrot newer than 0.12.1 (until the next release
-is out, build the compiler from its `main` branch).
+UI toolkit Radish. It needs Carrot 0.13.2 or newer.
 
 ```sh
 carrot run . --release

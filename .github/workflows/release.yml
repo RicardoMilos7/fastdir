@@ -11,9 +11,9 @@ permissions:
   contents: write
 
 env:
-  # The Carrot release to build with; empty means the latest stable one. It has
-  # to be newer than 0.12.1. Pin it here once such a release is out.
-  CARROT_VERSION: ""
+  # The Carrot release to build with, 0.13.2 or newer. It has to be the one that
+  # wrote carrot.lock, which holds the checksums of its official packages.
+  CARROT_VERSION: "0.13.2"
 
 jobs:
   windows:

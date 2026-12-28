@@ -447,13 +447,92 @@ NoObserver : ScanObserver {
 // Hard-link tracking
 // ---------------------------------------------------------------------------
 
-/// File IDs already seen during a scan. Hard links share their ID, so only
-/// the first link adds bytes to the tree; the rest are marked as duplicates.
+/// The file IDs are split over this many locks, a power of two.
+priv const ID_SHARDS: usize = 16
+/// File IDs that share a page of `IdPages`.
+priv const ID_PAGE: usize = 64
+/// Pages of one shard that can be addressed: enough for record numbers up to
+/// 134 million, and little memory when IDs are scattered over that range.
+priv const MAX_ID_PAGES: usize = 131072
+/// `IdPages.index` of a page that was not made yet.
+priv const NO_PAGE: u32 = 4294967295
+
+/// The part of the seen file IDs that one lock guards.
 ///
-/// The set is sharded so the parallel scan threads rarely contend. Entries are
-/// only inserted for files that can actually contribute bytes.
+/// The low 48 bits of an NTFS file ID are its record number in the MFT, and the
+/// high 16 bits count how often that record was reused. Record numbers are
+/// dense, as inode numbers mostly are, so a table by number with only the high
+/// bits in it is several times smaller than a hash set, and needs no hashing.
+struct IdPages {
+    /// Which page of `marks` holds the numbers of a page of numbers.
+    index: List<u32>,
+    /// Pages of `ID_PAGE` places. A place holds the high bits plus one, or 0
+    /// when the number was not seen.
+    marks: List<u16>,
+    /// Numbers seen in `marks`.
+    used: usize,
+    /// The numbers are too scattered: make no more pages.
+    scattered: bool,
+    /// The IDs that have no place in `marks`.
+    others: Set<u64>,
+}
+
+IdPages {
+    priv fn new(): IdPages {
+        IdPages {
+            index: List<u32>.new(),
+            marks: List<u16>.new(),
+            used: 0,
+            scattered: false,
+            others: Set<u64>.new(),
+        }
+    }
+
+    /// Remember `id`, whose number is in the page `page_no` of this shard.
+    /// `false` when it was there already.
+    priv fn insert(&mut self, id: u64, page_no: usize): bool {
+        let mark = ((id >> 48) as u16).wrapping_add(1)
+        if mark == 0 || page_no >= MAX_ID_PAGES {
+            return self.others.insert(id)
+        }
+        if page_no >= self.index.len() {
+            self.index.resize(page_no + 1, NO_PAGE)
+        }
+        if self.index[page_no] == NO_PAGE {
+            let pages = self.marks.len() / ID_PAGE
+            // With fewer than 4 IDs per page a hash set is smaller. This is
+            // final, because IDs without a page are in `others` from then on.
+            if pages >= 4096 && self.used < pages * 4 {
+                self.scattered = true
+            }
+            if self.scattered {
+                return self.others.insert(id)
+            }
+            self.index[page_no] = pages as u32
+            self.marks.resize((pages + 1) * ID_PAGE, 0)
+        }
+        let place = (self.index[page_no] as usize) * ID_PAGE + (id as usize) % ID_PAGE
+        let seen = self.marks[place]
+        if seen == 0 {
+            self.marks[place] = mark
+            self.used += 1
+            true
+        } else if seen == mark {
+            false
+        } else {
+            // The same number on another volume, or a record reused meanwhile.
+            self.others.insert(id)
+        }
+    }
+}
+
+/// Remembers the file IDs of a scan, to count hard-linked files only once.
+/// The parallel scan threads rarely wait for each other, because the 64-bit IDs
+/// of NTFS and Unix are split over several locks. The 128-bit ones of ReFS go
+/// into `wide`.
 struct LinkTracker {
-    shards: [Mutex<Set<u128>>; 16],
+    shards: List<Mutex<IdPages>>,
+    wide: Mutex<Set<u128>>,
 }
 
 LinkTracker : Default {
@@ -464,25 +543,13 @@ LinkTracker : Default {
 
 LinkTracker {
     fn new(): LinkTracker {
+        let mut shards: List<Mutex<IdPages>> = .with_capacity(ID_SHARDS)
+        for _ in 0..ID_SHARDS {
+            shards.push(Mutex<IdPages>.new(IdPages.new()))
+        }
         LinkTracker {
-            shards: [
-                Mutex<Set<u128>>.new(Set<u128>.new()),
-                Mutex<Set<u128>>.new(Set<u128>.new()),
-                Mutex<Set<u128>>.new(Set<u128>.new()),
-                Mutex<Set<u128>>.new(Set<u128>.new()),
-                Mutex<Set<u128>>.new(Set<u128>.new()),
-                Mutex<Set<u128>>.new(Set<u128>.new()),
-                Mutex<Set<u128>>.new(Set<u128>.new()),
-                Mutex<Set<u128>>.new(Set<u128>.new()),
-                Mutex<Set<u128>>.new(Set<u128>.new()),
-                Mutex<Set<u128>>.new(Set<u128>.new()),
-                Mutex<Set<u128>>.new(Set<u128>.new()),
-                Mutex<Set<u128>>.new(Set<u128>.new()),
-                Mutex<Set<u128>>.new(Set<u128>.new()),
-                Mutex<Set<u128>>.new(Set<u128>.new()),
-                Mutex<Set<u128>>.new(Set<u128>.new()),
-                Mutex<Set<u128>>.new(Set<u128>.new()),
-            ],
+            shards: shards,
+            wide: Mutex<Set<u128>>.new(Set<u128>.new()),
         }
     }
 
@@ -493,10 +560,13 @@ LinkTracker {
         if id == 0 {
             return false
         }
-        let folded = (id as u64) ^ ((id >> 64) as u64)
-        let golden: u64 = 11400714819323198485
-        let shard = (folded.wrapping_mul(golden) >> 60) as usize
-        !self.shards[shard].lock(|s: &mut Set<u128>|: bool { s.insert(id) })
+        let hi = (id >> 64) as u64
+        if hi != 0 {
+            return !self.wide.lock(|s: &mut Set<u128>|: bool { s.insert(id) })
+        }
+        let lo = id as u64
+        let page = ((lo & 0x0000_FFFF_FFFF_FFFF) as usize) / ID_PAGE
+        !self.shards[page % ID_SHARDS].lock(|s: &mut IdPages|: bool { s.insert(lo, page / ID_SHARDS) })
     }
 }
 
@@ -852,8 +922,50 @@ priv fn path_key(p: str): String {
     }
 }
 
+priv fn ascii_lower(b: u8): u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn matches_glob_ascii(p: [u8], n: [u8]): bool {
+    let plen = p.len()
+    let nlen = n.len()
+    let mut pi: usize = 0
+    let mut ni: usize = 0
+    let mut has_star = false
+    let mut star: usize = 0
+    let mut mark: usize = 0
+    while ni < nlen {
+        if pi < plen && (p[pi] == 63 || ascii_lower(p[pi]) == ascii_lower(n[ni])) {
+            pi += 1
+            ni += 1
+        } else if pi < plen && p[pi] == 42 {
+            has_star = true
+            star = pi
+            pi += 1
+            mark = ni
+        } else if has_star {
+            pi = star + 1
+            mark += 1
+            ni = mark
+        } else {
+            return false
+        }
+    }
+    while pi < plen && p[pi] == 42 {
+        pi += 1
+    }
+    pi == plen
+}
+
 /// Case-insensitive `*` / `?` wildcard match of `pattern` against `name`.
 fn matches_glob(pattern: str, name: str): bool {
+    if pattern.is_ascii() && name.is_ascii() {
+        return matches_glob_ascii(pattern.as_bytes(), name.as_bytes())
+    }
     let p_lower = pattern.to_lowercase()
     let n_lower = name.to_lowercase()
     let p: List<char> = p_lower.chars().to_list()
@@ -1377,9 +1489,73 @@ priv fn effective_thread_count(opt: Option<usize>): usize {
 // Directory entries & listing (Win32 batched + fallback + Unix fallback)
 // ---------------------------------------------------------------------------
 
+priv fn wide_z_into(p: str, out: &mut List<u16>) {
+    out.clear()
+    let bs: u16 = 92
+    let slash: u16 = 47
+    let q: u16 = 63
+    if p.is_ascii() {
+        let bytes = p.as_bytes()
+        let has_unc = bytes.len() >= 2 && bytes[0] == 92 && bytes[1] == 92
+        if !has_unc {
+            out.push(bs)
+            out.push(bs)
+            out.push(q)
+            out.push(bs)
+        }
+        for b in bytes {
+            if b == 47 {
+                out.push(bs)
+            } else {
+                out.push(b as u16)
+            }
+        }
+        out.push(0 as u16)
+        return
+    }
+    let raw = encoding.to_utf16(p)
+    let has_unc = raw.len() >= 2 && raw[0] == bs && raw[1] == bs
+    if !has_unc {
+        out.push(bs)
+        out.push(bs)
+        out.push(q)
+        out.push(bs)
+    }
+    for c in raw.iter() {
+        if c == slash {
+            out.push(bs)
+        } else {
+            out.push(c)
+        }
+    }
+    out.push(0 as u16)
+}
+
+priv unsafe fn read_wide_into(base: CPtr<u8>, off: usize, count: usize, out: &mut String, tmp: &mut List<u16>) {
+    out.clear()
+    let waddr = (base as usize) + off
+    let mut i: usize = 0
+    while i < count {
+        let wp = (waddr + i * 2) as CPtr<u16>
+        let u = *wp
+        if u >= 128 {
+            tmp.clear()
+            for k in 0..count {
+                let kp = (waddr + k * 2) as CPtr<u16>
+                tmp.push(*kp)
+            }
+            out.clear()
+            let decoded = encoding.from_utf16_lossy(tmp.as_slice())
+            out.push_str(decoded.as_str())
+            return
+        }
+        out.push((u as u8) as char)
+        i += 1
+    }
+}
+
 priv enum Entry {
     File {
-        name: String,
         size: u64,
         disk_size: u64,
         modified: i64,
@@ -1389,13 +1565,11 @@ priv enum Entry {
         uid: u32,
     },
     Dir {
-        name: String,
         modified: i64,
         hidden: bool,
         uid: u32,
     },
     Link {
-        name: String,
         modified: i64,
         hidden: bool,
         uid: u32,
@@ -1408,14 +1582,28 @@ priv enum ById {
     Failed,
 }
 
-/// Reusable per-worker listing buffer (avoids allocating 128 KiB per folder).
+/// Reusable per-worker listing buffers (avoids allocating 128 KiB + per-entry strings).
 priv struct ListScratch {
     buf: List<u64>,
+    wide_path: List<u16>,
+    name_buf: String,
+    wide_name: List<u16>,
+    dirs_seen: u32,
+    /// Collects the folder being listed. Folders without sub-folders are stored
+    /// right from here; the others go on in a copy of just the right size.
+    builder: DirBuilder,
 }
 
 ListScratch {
     priv fn new(): ListScratch {
-        ListScratch { buf: List<u64>.new() }
+        ListScratch {
+            buf: List<u64>.new(),
+            wide_path: List<u16>.with_capacity(260),
+            name_buf: String.with_capacity(260),
+            wide_name: List<u16>.with_capacity(260),
+            dirs_seen: 0,
+            builder: DirBuilder.new(0),
+        }
     }
 
     priv fn ensure_buf(&mut self) {
@@ -1429,7 +1617,7 @@ ListScratch {
     }
 }
 
-priv fn list_dir<F: FnMut(Entry)>(p: str, volume: &Volume, scratch: &mut ListScratch, f: F): bool {
+priv fn list_dir<F: FnMut(str, Entry)>(p: str, volume: &Volume, scratch: &mut ListScratch, f: F): bool {
     let mut cb = f
     if target.os == target.Os.Windows {
         if volume.by_id.load() {
@@ -1445,13 +1633,13 @@ priv fn list_dir<F: FnMut(Entry)>(p: str, volume: &Volume, scratch: &mut ListScr
     }
 }
 
-priv fn list_dir_by_id<F: FnMut(Entry)>(p: str, cluster: u64, scratch: &mut ListScratch, cb: &mut F): ById {
-    let wide = wide_z(p)
+priv fn list_dir_by_id<F: FnMut(str, Entry)>(p: str, cluster: u64, scratch: &mut ListScratch, cb: &mut F): ById {
+    wide_z_into(p, &mut scratch.wide_path)
     let bad = invalid_handle_val()
     let handle_raw = unsafe {
         let null_sec = 0 as CPtr<CVoid>
         let h = CreateFileW(
-            &wide[0] as CPtr<u16>,
+            &scratch.wide_path[0] as CPtr<u16>,
             FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             null_sec,
@@ -1465,14 +1653,16 @@ priv fn list_dir_by_id<F: FnMut(Entry)>(p: str, cluster: u64, scratch: &mut List
         return ById.Failed
     }
     scratch.ensure_buf()
-    let result = read_by_id(handle_raw, &mut scratch.buf, p, cluster, cb)
+    let result = read_by_id(handle_raw, &mut scratch.buf, &mut scratch.name_buf, &mut scratch.wide_name, p, cluster, cb)
     let _ = unsafe { CloseHandle(handle_raw as CPtr<CVoid>) }
     result
 }
 
-priv fn read_by_id<F: FnMut(Entry)>(
+priv fn read_by_id<F: FnMut(str, Entry)>(
     handle_raw: usize,
     buf: &mut List<u64>,
+    name_buf: &mut String,
+    wide_name: &mut List<u16>,
     p: str,
     cluster: u64,
     cb: &mut F,
@@ -1526,35 +1716,41 @@ priv fn read_by_id<F: FnMut(Entry)>(
 
         let mut offset: usize = 0
         loop {
-            let next = unsafe { read_u32_raw(&buf[0] as CPtr<u64> as CPtr<u8>, offset) } as usize
-            let name_bytes = unsafe { read_u32_raw(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 60) } as usize
+            let base_ptr = unsafe { &buf[0] as CPtr<u64> as CPtr<u8> }
+            let next = unsafe { read_u32_raw(base_ptr, offset) } as usize
+            let name_bytes = unsafe { read_u32_raw(base_ptr, offset + 60) } as usize
             let name_units = name_bytes / 2
-            let is_dot = unsafe { read_wide_is_dot(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 88, name_units) }
+            let is_dot = unsafe { read_wide_is_dot(base_ptr, offset + 88, name_units) }
             if !is_dot {
-                let name = unsafe { read_wide_to_string(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 88, name_units) }
-                let last_write = unsafe { read_i64_raw(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 24) }
+                unsafe { read_wide_into(base_ptr, offset + 88, name_units, name_buf, wide_name) }
+                let name = name_buf.as_str()
+                let last_write = unsafe { read_i64_raw(base_ptr, offset + 24) }
                 let modified = filetime_i64_to_unix(last_write)
-                let attrs = unsafe { read_u32_raw(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 56) }
+                let attrs = unsafe { read_u32_raw(base_ptr, offset + 56) }
                 let hidden = (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0
                 if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
                     if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                        cb(Entry.Link {
-                            name: name,
-                            modified: modified,
-                            hidden: hidden,
-                            uid: 0,
-                        })
+                        cb(
+                            name,
+                            Entry.Link {
+                                modified: modified,
+                                hidden: hidden,
+                                uid: 0,
+                            },
+                        )
                     } else {
-                        cb(Entry.Dir {
-                            name: name,
-                            modified: modified,
-                            hidden: hidden,
-                            uid: 0,
-                        })
+                        cb(
+                            name,
+                            Entry.Dir {
+                                modified: modified,
+                                hidden: hidden,
+                                uid: 0,
+                            },
+                        )
                     }
                 } else {
-                    let eof = unsafe { read_i64_raw(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 40) }
-                    let alloc_raw = unsafe { read_i64_raw(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 48) }
+                    let eof = unsafe { read_i64_raw(base_ptr, offset + 40) }
+                    let alloc_raw = unsafe { read_i64_raw(base_ptr, offset + 48) }
                     let size: u64 = if eof > 0 { eof as u64 } else { 0 }
                     let alloc: u64 = if alloc_raw > 0 { alloc_raw as u64 } else { 0 }
                     let special =
@@ -1582,18 +1778,20 @@ priv fn read_by_id<F: FnMut(Entry)>(
                     } else {
                         round_up(size, cluster)
                     }
-                    let raw_id = unsafe { read_u128_raw(&buf[0] as CPtr<u64> as CPtr<u8>, offset + 72) }
+                    let raw_id = unsafe { read_u128_raw(base_ptr, offset + 72) }
                     let file_id = if raw_id == max_u128 { 0 as u128 } else { raw_id }
-                    cb(Entry.File {
-                        name: name,
-                        size: size,
-                        disk_size: disk_size,
-                        modified: modified,
-                        file_id: file_id,
-                        hidden: hidden,
-                        cloud: cloud,
-                        uid: 0,
-                    })
+                    cb(
+                        name,
+                        Entry.File {
+                            size: size,
+                            disk_size: disk_size,
+                            modified: modified,
+                            file_id: file_id,
+                            hidden: hidden,
+                            cloud: cloud,
+                            uid: 0,
+                        },
+                    )
                 }
             }
             if next == 0 || offset + next >= buf_bytes {
@@ -1604,7 +1802,7 @@ priv fn read_by_id<F: FnMut(Entry)>(
     }
 }
 
-priv fn list_dir_find<F: FnMut(Entry)>(p: str, cluster: u64, cb: &mut F): bool {
+priv fn list_dir_find<F: FnMut(str, Entry)>(p: str, cluster: u64, cb: &mut F): bool {
     let mut wide = wide_extended(p)
     let bs: u16 = 92
     let star: u16 = 42
@@ -1662,19 +1860,23 @@ priv fn list_dir_find<F: FnMut(Entry)>(p: str, cluster: u64, cb: &mut F): bool {
             let hidden = (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0
             if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
                 if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                    cb(Entry.Link {
-                        name: name,
-                        modified: modified,
-                        hidden: hidden,
-                        uid: 0,
-                    })
+                    cb(
+                        name.as_str(),
+                        Entry.Link {
+                            modified: modified,
+                            hidden: hidden,
+                            uid: 0,
+                        },
+                    )
                 } else {
-                    cb(Entry.Dir {
-                        name: name,
-                        modified: modified,
-                        hidden: hidden,
-                        uid: 0,
-                    })
+                    cb(
+                        name.as_str(),
+                        Entry.Dir {
+                            modified: modified,
+                            hidden: hidden,
+                            uid: 0,
+                        },
+                    )
                 }
             } else {
                 let size: u64 = ((data.n_file_size_high as u64) << 32) | (data.n_file_size_low as u64)
@@ -1685,7 +1887,7 @@ priv fn list_dir_find<F: FnMut(Entry)>(p: str, cluster: u64, cb: &mut F): bool {
                     attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_REPARSE_POINT)
                 ) !=
                     0 {
-                    let full = join_path_str(p, name)
+                    let full = join_path_str(p, name.as_str())
                     match compressed_size(full) {
                         Option.Some(s) => s,
                         Option.None => round_up(size, cluster),
@@ -1693,16 +1895,18 @@ priv fn list_dir_find<F: FnMut(Entry)>(p: str, cluster: u64, cb: &mut F): bool {
                 } else {
                     round_up(size, cluster)
                 }
-                cb(Entry.File {
-                    name: name,
-                    size: size,
-                    disk_size: disk_size,
-                    modified: modified,
-                    file_id: 0,
-                    hidden: hidden,
-                    cloud: cloud,
-                    uid: 0,
-                })
+                cb(
+                    name.as_str(),
+                    Entry.File {
+                        size: size,
+                        disk_size: disk_size,
+                        modified: modified,
+                        file_id: 0,
+                        hidden: hidden,
+                        cloud: cloud,
+                        uid: 0,
+                    },
+                )
             }
         }
         let more = unsafe { FindNextFileW(handle_raw as CPtr<CVoid>, &mut data as CPtr<Win32FindDataW> as CPtr<CVoid>) }
@@ -1714,7 +1918,7 @@ priv fn list_dir_find<F: FnMut(Entry)>(p: str, cluster: u64, cb: &mut F): bool {
     true
 }
 
-priv fn list_dir_unix<F: FnMut(Entry)>(p: str, cb: &mut F): bool {
+priv fn list_dir_unix<F: FnMut(str, Entry)>(p: str, cb: &mut F): bool {
     let mut rd = match fs.read_dir_entries(p) {
         Result.Ok(r) => r,
         Result.Err(_) => return false,
@@ -1738,31 +1942,37 @@ priv fn list_dir_unix<F: FnMut(Entry)>(p: str, cb: &mut F): bool {
             let hidden = nm.starts_with(".")
             let max_u32: u32 = 4294967295
             if is_link {
-                cb(Entry.Link {
-                    name: nm,
-                    modified: 0,
-                    hidden: hidden,
-                    uid: max_u32,
-                })
+                cb(
+                    nm.as_str(),
+                    Entry.Link {
+                        modified: 0,
+                        hidden: hidden,
+                        uid: max_u32,
+                    },
+                )
             } else if is_dir {
-                cb(Entry.Dir {
-                    name: nm,
-                    modified: 0,
-                    hidden: hidden,
-                    uid: max_u32,
-                })
+                cb(
+                    nm.as_str(),
+                    Entry.Dir {
+                        modified: 0,
+                        hidden: hidden,
+                        uid: max_u32,
+                    },
+                )
             } else {
                 let sz = file_size_unix(full)
-                cb(Entry.File {
-                    name: nm,
-                    size: sz,
-                    disk_size: sz,
-                    modified: 0,
-                    file_id: 0,
-                    hidden: hidden,
-                    cloud: false,
-                    uid: max_u32,
-                })
+                cb(
+                    nm.as_str(),
+                    Entry.File {
+                        size: sz,
+                        disk_size: sz,
+                        modified: 0,
+                        file_id: 0,
+                        hidden: hidden,
+                        cloud: false,
+                        uid: max_u32,
+                    },
+                )
             }
         }
     }
@@ -1794,11 +2004,15 @@ priv fn list_one(
     volume: &Volume,
     scratch: &mut ListScratch,
 ): Listing {
-    let mut node = DirBuilder.new(modified)
-    let _ = progress.current.try_lock(|cur: &mut String| {
-        cur.clear()
-        cur.push_str(p)
-    })
+    let mut node = mem.replace(&mut scratch.builder, DirBuilder.new(0))
+    node.reset(modified)
+    if (scratch.dirs_seen & 15) == 0 {
+        let _ = progress.current.try_lock(|cur: &mut String| {
+            cur.clear()
+            cur.push_str(p)
+        })
+    }
+    scratch.dirs_seen = scratch.dirs_seen.wrapping_add(1)
 
     let mut subdirs: List<Subdir> = .new()
     let mut files: u64 = 0
@@ -1811,13 +2025,16 @@ priv fn list_one(
     let cross_volumes = ctx.options.cross_volumes
     let is_win = target.os == target.Os.Windows
 
-    let ok = list_dir(p, volume, scratch, |entry: Entry| {
+    let has_globs = !ctx.options.excluded_globs.is_empty()
+    let has_excl_dirs = !ctx.excluded_dirs.is_empty()
+
+    let ok = list_dir(p, volume, scratch, |name: str, entry: Entry| {
         match entry {
-            Entry.File { name, size, disk_size, modified, file_id, hidden, cloud, uid } => {
+            Entry.File { size, disk_size, modified, file_id, hidden, cloud, uid } => {
                 if hidden && skip_hidden {
                     return
                 }
-                if ctx.options.is_excluded(name) {
+                if has_globs && ctx.options.is_excluded(name) {
                     return
                 }
                 files += 1
@@ -1839,11 +2056,11 @@ priv fn list_one(
                     }
                 }
             }
-            Entry.Dir { name, modified, hidden, uid } => {
+            Entry.Dir { modified, hidden, uid } => {
                 if hidden && skip_hidden {
                     return
                 }
-                if ctx.options.is_excluded(name) || ctx.is_excluded_dir(p, name) {
+                if (has_globs && ctx.options.is_excluded(name)) || (has_excl_dirs && ctx.is_excluded_dir(p, name)) {
                     return
                 }
                 let owner = if collect_owners { ctx.owner_for(p, name, uid) } else { NO_OWNER }
@@ -1851,25 +2068,25 @@ priv fn list_one(
                     node.add_empty_dir_owned(name, modified, owner)
                 } else {
                     subdirs.push(Subdir {
-                        name: name,
+                        name: name.to_string(),
                         modified: modified,
                         volume: Option.None,
                         owner: owner,
                     })
                 }
             }
-            Entry.Link { name, modified, hidden, uid } => {
+            Entry.Link { modified, hidden, uid } => {
                 if hidden && skip_hidden {
                     return
                 }
-                if ctx.options.is_excluded(name) || ctx.is_excluded_dir(p, name) {
+                if (has_globs && ctx.options.is_excluded(name)) || (has_excl_dirs && ctx.is_excluded_dir(p, name)) {
                     return
                 }
                 let owner = if collect_owners { ctx.owner_for(p, name, uid) } else { NO_OWNER }
                 let target_vol = if follow_junctions { ctx.follow_dir(p, name) } else { Option.None }
                 match target_vol {
                     Option.Some(vol) => subdirs.push(Subdir {
-                        name: name,
+                        name: name.to_string(),
                         modified: modified,
                         volume: Option.Some(vol),
                         owner: owner,
@@ -1884,13 +2101,22 @@ priv fn list_one(
         let _ = progress.errors.fetch_add(1)
     }
     node.add_streams(streams.size, streams.disk_size)
-    let _ = progress.files.fetch_add(files)
-    let _ = progress.bytes.fetch_add(bytes + streams.size)
-    let _ = progress.dirs.fetch_add(subdirs.len() as u64)
+    if files > 0 {
+        let _ = progress.files.fetch_add(files)
+    }
+    let total_bytes = bytes + streams.size
+    if total_bytes > 0 {
+        let _ = progress.bytes.fetch_add(total_bytes)
+    }
+    if !subdirs.is_empty() {
+        let _ = progress.dirs.fetch_add(subdirs.len() as u64)
+    }
     Listing { node: node, subdirs: subdirs }
 }
 
-/// Slot for an in-progress directory in the bottom-up parallel walker.
+/// Slot for an in-progress parent directory in the bottom-up parallel walker.
+/// Only allocated when a directory actually has subdirectories, and recycled
+/// via `WorkState.free_slots` as soon as all its children finish.
 priv struct DirSlot {
     parent: Option<usize>,
     dir_path: String,
@@ -1906,7 +2132,6 @@ priv struct DirSlot {
 priv struct DirTask {
     /// Which of the scan's roots it is below, and so which arena it ends up in.
     root: usize,
-    dir_id: usize,
     parent: Option<usize>,
     dir_path: String,
     name: String,
@@ -1920,11 +2145,26 @@ priv struct WorkState {
     /// folders wait for each other, so every worker stays in its own part of the tree.
     queues: List<List<DirTask>>,
     slots: List<DirSlot>,
+    free_slots: List<usize>,
     in_flight: usize,
     done: bool,
 }
 
 WorkState {
+    priv fn alloc_slot(&mut self, slot: DirSlot): usize {
+        match self.free_slots.pop() {
+            Option.Some(id) => {
+                self.slots[id] = slot
+                id
+            }
+            Option.None => {
+                let id = self.slots.len()
+                self.slots.push(slot)
+                id
+            }
+        }
+    }
+
     /// The next folder for a worker: the newest one of its own queue. When that is empty it takes
     /// over the older half of the queue whose oldest folder has the fewest workers beside it.
     priv fn take(&mut self, worker: usize): Option<DirTask> {
@@ -2022,25 +2262,13 @@ priv fn scan_roots<O: ScanObserver, D: Fn(usize, Node) + Sync>(
 ) {
     let n_threads = effective_thread_count(ctx.options.threads).max(1)
     let count = roots.len()
-    let mut slots: List<DirSlot> = .new()
     let mut queues: List<List<DirTask>> = .new()
     for _ in 0..n_threads {
         queues.push(List<DirTask>.new())
     }
     for (i, root) in roots.into_iter().enumerate() {
-        slots.push(DirSlot {
-            parent: Option.None,
-            dir_path: root.path.clone(),
-            name: String.new(),
-            owner: root.owner,
-            builder: Option.None,
-            pending: 0,
-            busy: 0,
-            done_children: List<(String, Node, u16)>.new(),
-        })
         let task = DirTask {
             root: i,
-            dir_id: i,
             parent: Option.None,
             dir_path: root.path,
             name: String.new(),
@@ -2052,7 +2280,8 @@ priv fn scan_roots<O: ScanObserver, D: Fn(usize, Node) + Sync>(
     }
     let state = Mutex<WorkState>.new(WorkState {
         queues: queues,
-        slots: slots,
+        slots: List<DirSlot>.new(),
+        free_slots: List<usize>.new(),
         in_flight: count,
         done: false,
     })
@@ -2088,6 +2317,7 @@ priv fn worker_loop<O: ScanObserver, D: Fn(usize, Node) + Sync>(
     scratch: &mut ListScratch,
 ) {
     let mut local_task: Option<DirTask> = Option.None
+    let keep_dir_path = observer.is_some()
     loop {
         let task = match mem.take(&mut local_task) {
             Option.Some(t) => t,
@@ -2135,7 +2365,6 @@ priv fn worker_loop<O: ScanObserver, D: Fn(usize, Node) + Sync>(
                 state,
                 cond,
                 task.root,
-                task.dir_id,
                 task.parent,
                 task.name,
                 task.owner,
@@ -2164,7 +2393,6 @@ priv fn worker_loop<O: ScanObserver, D: Fn(usize, Node) + Sync>(
         }
 
         if subdirs.is_empty() {
-            let tmod = task.modified
             let mut b = builder
             b.finish()
             if let Option.Some(obs) = observer {
@@ -2172,12 +2400,12 @@ priv fn worker_loop<O: ScanObserver, D: Fn(usize, Node) + Sync>(
                     ctx.report_done(task.dir_path, b.node(), task.owner, obs)
                 }
             }
-            let node = b.commit_shared(arena)
+            let node = b.commit_reusing(arena)
+            scratch.builder = b
             complete_chain(
                 state,
                 cond,
                 task.root,
-                task.dir_id,
                 task.parent,
                 task.name,
                 task.owner,
@@ -2191,55 +2419,59 @@ priv fn worker_loop<O: ScanObserver, D: Fn(usize, Node) + Sync>(
             )
         } else {
             let count = subdirs.len()
-            let parent_path = task.dir_path
-            let parent_id = task.dir_id
             let root = task.root
+            let above = task.parent
+            let owner = task.owner
             let parent_vol = task.volume
-            let mut b_slot: Option<DirBuilder> = Option.Some(builder)
-            let mut sd_slot: Option<List<Subdir>> = Option.Some(subdirs)
-            let next_local = state.lock(|st: &mut WorkState|: Option<DirTask> {
-                st.slots[parent_id].builder = mem.take(&mut b_slot)
-                st.slots[parent_id].pending = count
-                let above = st.slots[parent_id].parent
-                st.leave(above)
-                st.enter(Option.Some(parent_id))
-                let Option.Some(sd_list) = mem.take(&mut sd_slot) else {
-                    return Option.None
-                }
-                let mut first: Option<DirTask> = Option.None
-                let mut pushed: usize = 0
-                for sub in sd_list.into_iter() {
-                    let child_id = st.slots.len()
-                    let child_path = join_path_str(parent_path, sub.name)
-                    let child_vol = match sub.volume {
+            // Everything that allocates happens before taking the lock.
+            let mut name_bytes: usize = 0
+            let mut tasks: List<DirTask> = .with_capacity(count)
+            for sub in subdirs.into_iter() {
+                name_bytes += sub.name.len()
+                tasks.push(DirTask {
+                    root: root,
+                    parent: Option.None,
+                    dir_path: join_path_str(task.dir_path, sub.name.as_str()),
+                    name: sub.name,
+                    modified: sub.modified,
+                    owner: sub.owner,
+                    volume: match sub.volume {
                         Option.Some(v) => v,
                         Option.None => parent_vol.clone(),
-                    }
-                    st.slots.push(DirSlot {
-                        parent: Option.Some(parent_id),
-                        dir_path: child_path.clone(),
-                        name: sub.name.clone(),
-                        owner: sub.owner,
-                        builder: Option.None,
-                        pending: 0,
-                        busy: 0,
-                        done_children: List<(String, Node, u16)>.new(),
-                    })
-                    let t = DirTask {
-                        root: root,
-                        dir_id: child_id,
-                        parent: Option.Some(parent_id),
-                        dir_path: child_path,
-                        name: sub.name,
-                        modified: sub.modified,
-                        owner: sub.owner,
-                        volume: child_vol,
-                    }
+                    },
+                })
+            }
+            let kept = builder.compact_copy(count, name_bytes)
+            scratch.builder = builder
+            let mut slot: Option<DirSlot> = Option.Some(DirSlot {
+                parent: above,
+                dir_path: if keep_dir_path { task.dir_path } else { String.new() },
+                name: task.name,
+                owner: owner,
+                builder: Option.Some(kept),
+                pending: count,
+                busy: 1,
+                done_children: List<(String, Node, u16)>.with_capacity(count),
+            })
+            let mut tasks_slot: Option<List<DirTask>> = Option.Some(tasks)
+            let next_local = state.lock(|st: &mut WorkState|: Option<DirTask> {
+                let Option.Some(new_slot) = mem.take(&mut slot) else {
+                    return Option.None
+                }
+                let Option.Some(new_tasks) = mem.take(&mut tasks_slot) else {
+                    return Option.None
+                }
+                let parent_id = st.alloc_slot(new_slot)
+                st.leave(above)
+                let mut first: Option<DirTask> = Option.None
+                let pushed = count - 1
+                for new_task in new_tasks.into_iter() {
+                    let mut t = new_task
+                    t.parent = Option.Some(parent_id)
                     if first.is_none() {
                         first = Option.Some(t)
                     } else {
                         st.queues[worker].push(t)
-                        pushed += 1
                     }
                 }
                 // Net change: -1 (finished listing parent) + count (new subdirs).
@@ -2262,7 +2494,6 @@ priv fn complete_chain<O: ScanObserver, D: Fn(usize, Node) + Sync>(
     state: &Mutex<WorkState>,
     cond: &Condvar,
     root: usize,
-    start_id: usize,
     start_parent: Option<usize>,
     start_name: String,
     start_owner: u16,
@@ -2274,13 +2505,11 @@ priv fn complete_chain<O: ScanObserver, D: Fn(usize, Node) + Sync>(
     observer: Option<&O>,
     finished: &D,
 ) {
-    let mut cur_id = start_id
     let mut cur_parent = start_parent
     let mut cur_name = start_name
     let mut cur_owner = start_owner
     let mut cur_node = start_node
     let mut decrement_in_flight = true
-    let _ = cur_id
 
     loop {
         let dec = decrement_in_flight
@@ -2291,7 +2520,7 @@ priv fn complete_chain<O: ScanObserver, D: Fn(usize, Node) + Sync>(
         let owner_copy = cur_owner
         let (ready, notify) = state.lock(
             |st: &mut WorkState|: (
-                Option<(usize, Option<usize>, String, String, u16, DirBuilder, List<(String, Node, u16)>)>,
+                Option<(Option<usize>, String, String, u16, DirBuilder, List<(String, Node, u16)>)>,
                 bool,
             ) {
                 if dec {
@@ -2318,7 +2547,8 @@ priv fn complete_chain<O: ScanObserver, D: Fn(usize, Node) + Sync>(
                             let p_path = mem.take(&mut st.slots[pid].dir_path)
                             let p_name = mem.take(&mut st.slots[pid].name)
                             let p_owner = st.slots[pid].owner
-                            (Option.Some((pid, p_grand, p_path, p_name, p_owner, b, kids)), false)
+                            st.free_slots.push(pid)
+                            (Option.Some((p_grand, p_path, p_name, p_owner, b, kids)), false)
                         } else {
                             if st.in_flight == 0 {
                                 st.done = true
@@ -2339,7 +2569,7 @@ priv fn complete_chain<O: ScanObserver, D: Fn(usize, Node) + Sync>(
         }
         match ready {
             Option.None => return,
-            Option.Some((pid, p_grand, p_path, p_name, p_owner, mut builder, kids)) => {
+            Option.Some((p_grand, p_path, p_name, p_owner, mut builder, kids)) => {
                 for (cname, cnode, cowner) in kids.into_iter() {
                     builder.add_dir_owned(cname, cnode, cowner)
                 }
@@ -2352,7 +2582,6 @@ priv fn complete_chain<O: ScanObserver, D: Fn(usize, Node) + Sync>(
                     }
                 }
                 let node = builder.commit_shared(arena)
-                cur_id = pid
                 cur_parent = p_grand
                 cur_name = p_name
                 cur_owner = p_owner
@@ -3202,4 +3431,25 @@ test "alternate_data_streams_are_counted_only_when_asked" {
 
     let _ = fs.remove_dir_all(dir.as_str())
     return Result.Ok(())
+}
+
+test "link_tracker_knows_every_id_it_has_seen" {
+    // Dense numbers, reused records, numbers all over the place, the reserved
+    // sequence number and IDs of 128 bits, against a plain set.
+    let links = LinkTracker.new()
+    let mut expected = Set<u128>.new()
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15
+    for i in 0..60000 {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        let id: u128 = match i % 6 {
+            0 | 1 | 2 => (state % 20000) as u128,
+            3 => ((state % 20000) | ((state >> 40) % 3 << 48)) as u128,
+            4 => if state % 2 == 0 { (state | 0xFFFF_0000_0000_0000) as u128 } else { (state % 4000 * 1000003) as u128 }
+            _ => ((state % 5000) as u128) << 60,
+        }
+        let first = id == 0 || expected.insert(id)
+        assert_eq(links.is_duplicate(id), !first)?
+    }
 }

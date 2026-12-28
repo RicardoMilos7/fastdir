@@ -465,7 +465,7 @@ FastDir {
         )
         rows.push(Entry.Rule)
         rows.push(
-            item(self.tr_fmt("tb.version", [("version", fastdir_updater.CURRENT_VERSION)]), Msg.Noop)
+            item(self.tr_fmt("tb.version", [("version", fastdir_updater.current_version())]), Msg.Noop)
                 .disabled(true)
                 .row(),
         )
