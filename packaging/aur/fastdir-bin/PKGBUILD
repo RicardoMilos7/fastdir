@@ -10,7 +10,7 @@ arch=('x86_64')
 url="https://github.com/enekocm7/fastdir"
 license=('GPL-3.0-or-later')
 depends=('glibc' 'fontconfig' 'freetype2' 'harfbuzz' 'libx11' 'libxcursor' 'libxi'
-         'libxkbcommon' 'wayland')
+         'libxkbcommon' 'openssl' 'wayland')
 provides=('fastdir')
 conflicts=('fastdir')
 options=('!strip' '!debug')
