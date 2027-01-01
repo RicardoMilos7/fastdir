@@ -11,9 +11,9 @@ permissions:
   contents: write
 
 env:
-  # The Carrot release to build with, 0.13.2 or newer. It has to be the one that
+  # The Carrot release to build with, 0.15.0 or newer. It has to be the one that
   # wrote carrot.lock, which holds the checksums of its official packages.
-  CARROT_VERSION: "0.13.2"
+  CARROT_VERSION: "0.15.0"
 
 jobs:
   windows:
@@ -181,7 +181,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The macOS build of Carrot 0.13.2 loads Homebrew's Z3 library. OpenSSL is
+      # The macOS build of Carrot loads Homebrew's Z3 library. OpenSSL is
       # linked statically, since Macs do not come with it: a folder with only
       # the static libraries leaves the linker no choice.
       - name: Install Z3 and OpenSSL

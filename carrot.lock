@@ -20,7 +20,7 @@ dependencies = ["charset", "compress", "crypto"]
 name = "audio"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:6623de0e11d84e2adb148d5a5da25d1cb48b60ac3839f8969d4b8f4cbc489e00"
+checksum = "sha256:fab88527ca81248de8919c8134581f63056a26146a5998d123392ae7903fce79"
 dependencies = ["linux", "macos", "windows"]
 
 [[package]]
@@ -109,21 +109,21 @@ dependencies = ["linux", "macos", "windows"]
 name = "fonts"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:d283cb5fd8aae05584e4894f5628a99a828a62c52bb57358af536ed72632e113"
+checksum = "sha256:bbdfa3ed601b6ebf2763e7f657f23d6ae5600143d909c2b3e09f24b179d11442"
 dependencies = ["collections", "unicode"]
 
 [[package]]
 name = "gpu"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:307e52d6840fa96c07a2aa5733ca9f8ae6fbe8886191eb0cbb9300b175e89a3b"
+checksum = "sha256:ef82ee80b81dfb40bbaa258fd064c77499355381d11ea185d3254ca45531dac5"
 dependencies = ["window_handles"]
 
 [[package]]
 name = "graphics"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:18c16d55fbe8ac4fd8ed9929ed57604fc6bbf8b444426e42c299c9738675b56c"
+checksum = "sha256:7bd6f6e63ee3a23f1172f38d6e84e126a1ae04f3b839c72e60e68b3a41949042"
 dependencies = ["gpu", "images", "math", "xml"]
 
 [[package]]
@@ -141,24 +141,31 @@ checksum = "sha256:d37a92f63e65b55557a7e764329429119e0a10a43e3a74aad1c27d5ad81a2
 dependencies = ["proxy", "quic", "tls"]
 
 [[package]]
+name = "i18n"
+version = "0.1.0"
+source = "official"
+checksum = "sha256:a6d03ba73b0e1a22dea7d48d5bf536cd39ffdc81597103aa3c73dcf758dd928a"
+dependencies = ["datetime", "unicode"]
+
+[[package]]
 name = "images"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:a6e758d439d3ced7dd184ec7fb91e4dcb580dcbffbb3499e6ec435555297f676"
-dependencies = ["compress", "gpu"]
+checksum = "sha256:23e7aa1c8a9c64ecabe2fa8d5724f90e04ad6b5d61a7d549a8ea34ffe787b7bb"
+dependencies = ["compress", "gpu", "subprocess"]
 
 [[package]]
 name = "javascript"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:11d166eda3e15cef278c18dde8fd24ccf568c797b1bfac32c0817d7bfdd8c13d"
+checksum = "sha256:952e910388ba330bc470d88ef9916a90a782b6d6d2224c06c845ef1e6fccee7a"
 dependencies = ["json", "subprocess", "tempfile"]
 
 [[package]]
 name = "json"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:d0c028d854e04a92bb6c2b96d925864918ebcc1f24a6c6e38d975a990a33ef10"
+checksum = "sha256:3f4a1c47f187efd0bc6c4d43012067cf00c11584b96f4939eb2fc9d8142e6551"
 dependencies = []
 
 [[package]]
@@ -205,15 +212,15 @@ dependencies = []
 name = "quic"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:fd87e9c7969792e14e4fcc928366ba506767d7b34c23205036fcc3c3ba78f008"
-dependencies = ["crypto"]
+checksum = "sha256:132cee5e17cd7595debc3885d4fad02c7adc3aef212375e9a663783d0055e179"
+dependencies = ["crypto", "json"]
 
 [[package]]
 name = "radish"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:28a37cece8cb5ca8bbe5218577ce59dfda62cb1c31ea5665e9e0cf9968028812"
-dependencies = ["appdirs", "audio", "collections", "datetime", "filelock", "fonts", "gpu", "graphics", "html", "images", "javascript", "json", "markdown", "semver", "subprocess", "tempfile", "toml", "unicode", "url", "window", "windows"]
+checksum = "sha256:0ee2f3843c8546d70e6d170d6315ca47a2fcfb1e228d85cf6c227017a2555fe7"
+dependencies = ["appdirs", "audio", "collections", "datetime", "filelock", "fonts", "gpu", "graphics", "html", "i18n", "images", "javascript", "json", "markdown", "semver", "subprocess", "tempfile", "toml", "unicode", "url", "window", "windows"]
 
 [[package]]
 name = "semver"
@@ -226,21 +233,21 @@ dependencies = []
 name = "simd"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:89d3aa0375a91c1febb91bf4b443441a30ffdfa4023d51a96e7e4487c175af3e"
+checksum = "sha256:6c7156c800f1fc4b68ff7cf50d16ce4df5a0b710726554d55659f496b006e294"
 dependencies = []
 
 [[package]]
 name = "subprocess"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2205e2b217a00d9704adbf51599878fcf3e7842156b79283cb22d5200467ed35"
+checksum = "sha256:780c689a87573681a8dab049feae61a81cc6ca87b702c9cf9485773f9ea54edb"
 dependencies = []
 
 [[package]]
 name = "tempfile"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:2b2213f723a942920845c3c012af14b82d3d577c0a176798ec5d21a1f0574dbc"
+checksum = "sha256:e55e2301c8b3eba19642704038da75b8919c0bda22e19dc9c4b04b68627fa95c"
 dependencies = ["linux", "macos", "windows"]
 
 [[package]]
@@ -275,7 +282,7 @@ dependencies = ["json"]
 name = "window"
 version = "0.1.0"
 source = "official"
-checksum = "sha256:94ab8f0d2edb39917005f61b5d2609fab43c98b3da8e919e77ad0b8ddfb650e4"
+checksum = "sha256:23009c1a83a3c4a46f4a036245246723a1879955f332ac3be5cf3ad1984c5799"
 dependencies = ["window_handles"]
 
 [[package]]

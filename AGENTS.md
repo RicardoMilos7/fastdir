@@ -28,7 +28,7 @@ keep everything else GUI-free so it builds and tests quickly.
 
 ## Building, running and testing
 
-Needs [Carrot](https://github.com/RicardoMilos7/carrot) 0.13.2 or newer.
+Needs [Carrot](https://github.com/RicardoMilos7/carrot) 0.15.0 or newer.
 
 ```sh
 # Format everything

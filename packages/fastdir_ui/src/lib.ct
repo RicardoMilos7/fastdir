@@ -52,6 +52,7 @@ priv use radish.{
     RunOptions,
     Runner,
     Source,
+    WindowCorners,
     WindowHitRegion,
     WindowHitRole,
 }
@@ -136,10 +137,13 @@ priv fn open_window(settings: Settings, initial: Option<String>, later: Option<C
     let mut model = FastDir.new(settings, true)
     model.window_changed(width, height, 1.0, false)
     model.sync_integration()
+    let border = model.ui.c.border
     let mut runner = RunOptions<FastDir, Msg>
         .new("FastDir")
         .logical_size(width as i32, height as i32)
         .decorations(false)
+        .corners(WindowCorners.Round)
+        .outline(border)
         .render_mode(RenderMode.Auto)
         .open(model)?
     let scale = runner.desktop().metrics()?.scale
@@ -166,7 +170,13 @@ priv fn event_loop(runner: &mut Runner<FastDir, Msg>): Result<()> {
     let mut frame: Option<(i32, i32, bool)> = Option.None
     let mut title = "FastDir".to_string()
     let mut last = Option<WindowState>.None
+    let mut outline = runner.program.model.ui.c.border
     loop {
+        let border = runner.program.model.ui.c.border
+        if border != outline {
+            outline = border
+            let _ = runner.desktop().set_outline(Option.Some(outline))
+        }
         let m = runner.desktop().metrics()?
         if m.width > 0 && m.height > 0 {
             let s = m.state
