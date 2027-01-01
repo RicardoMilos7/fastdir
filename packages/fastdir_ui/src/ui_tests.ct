@@ -368,8 +368,18 @@ test "the list of unreadable folders shows its rows and scrolls" {
     let last = d.find_key("unreadable-39")
     assert(last.is_none())?
     let _ = d.scroll("unreadable-list", 0.0, 1000.0)
-    show(&mut d)
-    let last = d.find_key("unreadable-39") orelse panic("does not scroll")
+    // The wheel eases the list toward its target over a few frames.
+    let mut last: Option<usize> = Option.None
+    for _ in 0..60 {
+        time.sleep(time.Duration.from_millis(16))
+        send(&mut d, Msg.Noop)
+        show(&mut d)
+        last = d.find_key("unreadable-39")
+        if last.is_some() {
+            break
+        }
+    }
+    let last = last orelse panic("does not scroll")
     assert(d.point(last).is_some())?
 }
 

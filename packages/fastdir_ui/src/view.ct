@@ -8,6 +8,7 @@ use app.{FastDir, Focus, Msg, Phase, Split, TITLE_BAR_H, act}
 use colors.fade
 use icon.Icon
 use kit.{Btn, Look, Size, gap, leaf, tall}
+use scroll.clock
 
 /// Smallest and largest sizes of the resizable panels.
 priv const LISTS_MIN: f64 = 120.0
@@ -47,6 +48,7 @@ FastDir {
     fn window_view(&self): Element<Msg> {
         let ui = &self.ui
         let (width, height) = (self.width, self.height)
+        ui.scroll_tick(clock())
         let mut root = Element<Msg>.new(Kind.Stack)
         let bg = ui.c.background
         root.children.push(

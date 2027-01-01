@@ -16,6 +16,11 @@ priv const IDLE_MS: u64 = 2000
 priv const ENTER_MS: u64 = 300
 priv const EXIT_MS: u64 = 500
 
+/// Time constant of the wheel scroll easing, in milliseconds.
+priv const EASE_MS: f64 = 40.0
+/// Distance from the target at which the easing snaps to it.
+priv const SNAP: f64 = 0.05
+
 /// Thickness of the scrollbar's track.
 const BAR_W: f64 = 16.0
 
@@ -29,7 +34,12 @@ enum Place : Copy, Clone, Eq, Debug {
 
 /// One scrolling area.
 struct Scroller : Copy, Clone, Debug {
+    /// Where the content is drawn now; the wheel eases it toward `goal`.
     offset: f64,
+    /// Where the wheel last asked the content to go.
+    goal: f64,
+    /// When `offset` was last eased.
+    eased: u64,
     view: f64,
     content: f64,
     /// When the area last moved; zero before the first time.
@@ -46,6 +56,8 @@ Scroller {
     fn new(): Scroller {
         Scroller {
             offset: 0.0,
+            goal: 0.0,
+            eased: 0,
             view: 0.0,
             content: 0.0,
             touched: 0,
@@ -60,12 +72,56 @@ Scroller {
         (self.content - self.view).max(0.0)
     }
 
-    priv fn move_to(&mut self, offset: f64, now: u64) {
-        self.offset = offset.clamp(0.0, self.limit())
+    /// Keep both ends inside the content after its height or the viewport changes.
+    priv fn fit(&mut self) {
+        let limit = self.limit()
+        self.offset = self.offset.clamp(0.0, limit)
+        self.goal = self.goal.clamp(0.0, limit)
+    }
+
+    fn moving(&self): bool {
+        (self.goal - self.offset).abs() > SNAP
+    }
+
+    /// Move the offset toward the wheel's goal by one frame.
+    priv fn ease(&mut self, now: u64): bool {
+        if !self.moving() {
+            self.offset = self.goal
+            return false
+        }
+        let dt = now.saturating_sub(self.eased).max(1) as f64
+        self.eased = now
+        let step = 1.0 - (-dt / EASE_MS).exp()
+        self.offset += (self.goal - self.offset) * step
+        if (self.goal - self.offset).abs() <= SNAP {
+            self.offset = self.goal
+        }
+        self.offset = self.offset.clamp(0.0, self.limit())
+        self.moving()
+    }
+
+    priv fn touch(&mut self, now: u64) {
         if self.opacity(now) <= 0.0 {
             self.shown = now
         }
         self.touched = now
+    }
+
+    priv fn move_to(&mut self, offset: f64, now: u64) {
+        let to = offset.clamp(0.0, self.limit())
+        self.offset = to
+        self.goal = to
+        self.eased = now
+        self.touch(now)
+    }
+
+    /// The wheel sets a target, and the next frames ease toward it.
+    priv fn slide_to(&mut self, offset: f64, now: u64) {
+        if self.offset == self.goal {
+            self.eased = now
+        }
+        self.goal = offset.clamp(0.0, self.limit())
+        self.touch(now)
     }
 
     priv fn held(&self): bool {
@@ -86,6 +142,9 @@ Scroller {
 
     /// Milliseconds until the bar looks different, if it will by itself.
     fn wake(&self, now: u64): Option<u64> {
+        if self.moving() {
+            return Option.Some(16)
+        }
         if self.touched == 0 || self.content <= self.view {
             return Option.None
         }
@@ -155,9 +214,27 @@ Ui {
     fn scroll_by(&self, key: str, delta: f64) {
         let now = clock()
         self.change_scroller(key, |s: &mut Scroller| {
-            let next = s.offset + delta
-            s.move_to(next, now)
+            let goal = s.goal + delta
+            s.slide_to(goal, now)
         })
+    }
+
+    /// Ease every wheel scroll one frame toward its target.
+    fn scroll_tick(&self, now: u64) {
+        let names: List<String> = self.scrolls.get().lock(|all| {
+                let mut names = List<String>.new()
+                for (name, s) in all.iter() {
+                    if s.moving() {
+                        names.push((*name).clone())
+                    }
+                }
+                names
+            })
+        for name in names.iter() {
+            self.change_scroller(name.as_str(), |s: &mut Scroller| {
+                let _ = s.ease(now)
+            })
+        }
     }
 
     /// Bring an item of a virtual list into view.
@@ -175,13 +252,18 @@ Ui {
                 Place.Top => top,
                 Place.Nearest => if top < s.offset { top } else { top + row - view }
             }
-            s.offset = next.clamp(0.0, s.limit())
+            let to = next.clamp(0.0, s.limit())
+            s.offset = to
+            s.goal = to
         })
     }
 
     /// Scroll an area back to its start.
     fn scroll_home(&self, key: str) {
-        self.change_scroller(key, |s: &mut Scroller| { s.offset = 0.0 })
+        self.change_scroller(key, |s: &mut Scroller| {
+            s.offset = 0.0
+            s.goal = 0.0
+        })
     }
 
     /// When the next scrollbar animation frame is due.
@@ -220,7 +302,7 @@ Ui {
         let content = count as f64 * row
         self.change_scroller(key, |s: &mut Scroller| {
             s.content = content
-            s.offset = s.offset.min(s.limit())
+            s.fit()
         })
         let s = self.scroller(key)
         let offset = self.px(s.offset)
@@ -238,7 +320,7 @@ Ui {
     fn scroll_box(&self, key: str, content: Element<Msg>, width: f64, height: f64): Element<Msg> {
         self.change_scroller(key, |s: &mut Scroller| {
             s.content = height
-            s.offset = s.offset.min(s.limit())
+            s.fit()
         })
         let s = self.scroller(key)
         let mut parts = List<Element<Msg>>.new()
@@ -258,7 +340,7 @@ Ui {
             if (ui.scroller(name).view - r.height).abs() > 0.01 {
                 ui.change_scroller(name, |s: &mut Scroller| {
                     s.view = r.height
-                    s.offset = s.offset.min(s.limit())
+                    s.fit()
                 })
             }
         }
@@ -348,6 +430,39 @@ Ui {
         el.event_handler = Option.Some(EventHandler.Bounds(handler))
         el
     }
+}
+
+test "wheel scrolling eases toward its target and wakes until settled" {
+    let mut s = Scroller.new()
+    s.view = 200.0
+    s.content = 1000.0
+    s.slide_to(120.0, 1000)
+    assert_eq(s.offset, 0.0)?
+    assert_eq(s.goal, 120.0)?
+    assert_eq(s.wake(1000), Option.Some(16 as u64))?
+    assert(s.ease(1016))?
+    let first = s.offset
+    assert(first > 0.0 && first < 120.0)?
+    assert(s.ease(1032))?
+    assert(s.offset > first && s.offset < 120.0)?
+    assert(!s.ease(1500))?
+    assert_eq(s.offset, 120.0)?
+}
+
+test "wheel deltas add up and stay inside the content" {
+    let mut s = Scroller.new()
+    s.view = 200.0
+    s.content = 1000.0
+    s.slide_to(100.0, 1000)
+    let next = s.goal + 50.0
+    s.slide_to(next, 1010)
+    assert_eq(s.goal, 150.0)?
+    let far = s.goal + 10000.0
+    s.slide_to(far, 1020)
+    assert_eq(s.goal, 800.0)?
+    s.content = 300.0
+    s.fit()
+    assert_eq(s.goal, 100.0)?
 }
 
 test "scrollbar fades after two idle seconds and its thumb tracks the offset" {
