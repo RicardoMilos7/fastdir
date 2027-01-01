@@ -79,7 +79,7 @@ Install [Inno Setup 6](https://jrsoftware.org/isinfo.php), then:
 ```powershell
 carrot build --release
 bash packaging/accesskit.sh windows    # Git Bash
-& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=0.5.1 installer\fastdir.iss
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DAppVersion=0.6.0 installer\fastdir.iss
 ```
 
 The installer is written to `dist\`.
